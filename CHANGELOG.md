@@ -1,5 +1,10 @@
 # Legion LLM Changelog
 
+## [0.16.39] - 2026-12-04
+
+### Fixed
+- Preserve settled unpinned routing rejections when unrelated publications are initializing: known context failures remain HTTP 400 and consumed targets remain service-unavailable failures instead of becoming retryable startup errors. Keep pinned publication, cold-catalog, and genuinely unknown candidate behavior unchanged. Add router and synchronous/streaming API regressions across all three client dialects. Refs #233.
+
 ## [0.16.38] - 2026-11-22
 
 ### Fixed

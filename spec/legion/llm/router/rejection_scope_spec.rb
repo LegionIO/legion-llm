@@ -34,6 +34,19 @@ RSpec.describe Legion::LLM::Router, :ssot_v3 do
   end
 
   describe 'known context failures' do
+    it 'keeps an unpinned context rejection terminal while another provider initializes' do
+      publish_scope_lane(context: 8192)
+      publish_scope_lane(provider: :ollama, instance: 'secondary', context: 16_384)
+      router = scope_router(max: 64_000)
+      expect_rejection(router, kind: :context_rejected, status: 400)
+
+      claim_only(provider_family: 'openai', instance_id: 'starting')
+
+      result = expect_rejection(router, kind: :context_rejected, status: 400)
+      expect(result.candidate_counts).to include(context_rejected: 2, availability_available: 2,
+                                                 publication_complete: 2, publication_initializing: 1)
+    end
+
     it 'keeps a pinned known context rejection terminal despite unrelated unknown and initializing providers' do
       publish_scope_lane
       add_unrelated_inventory
@@ -81,6 +94,26 @@ RSpec.describe Legion::LLM::Router, :ssot_v3 do
       mark_unavailable(provider_family: 'ollama', instance_id: 'offline', publisher_token_id: token.publisher_token_id)
 
       expect_rejection(scope_router(routing: { provider: :vllm }), kind: :context_rejected, status: 400)
+    end
+  end
+
+  describe 'consumed candidates' do
+    it 'keeps an unpinned unavailable rejection after all targets are consumed while another provider initializes' do
+      publish_scope_lane(context: 200_000)
+      publish_scope_lane(instance: 'secondary', context: 200_000)
+      router = scope_router(max: 4096)
+      2.times do
+        selection = router.next_lane
+        expect(selection).to be_a(Legion::Extensions::Llm::Routing::Selection)
+        router.consume!(selection)
+      end
+      expect_rejection(router, kind: :service_unavailable, status: 503)
+
+      claim_only(provider_family: 'openai', instance_id: 'starting')
+
+      result = expect_rejection(router, kind: :service_unavailable, status: 503)
+      expect(result.candidate_counts).to include(exclusion_excluded: 2, availability_available: 2,
+                                                 publication_complete: 2, publication_initializing: 1)
     end
   end
 

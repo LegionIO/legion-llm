@@ -465,7 +465,10 @@ module Legion
           c.operation_state == :unknown || c.capability_state == :unknown || c.context_state == :unknown ||
             c.dimension_state == :unknown || c.availability_state == :unknown || c.fleet_contract_state == :unknown
         end
-        if has_any_unknown || pub_statuses.any? { |status| status.state == :initializing }
+        # An initializing publication can defer a pinned target. Unpinned
+        # requests need actual unknown candidate evidence to remain retryable;
+        # a cold catalog has already been handled above.
+        if has_any_unknown || (pins.any? && pub_statuses.any? { |status| status.state == :initializing })
           return rejection_of(:too_early, 425,
                               'some candidates have unknown evidence; system may still be initializing',
                               gen, counts, pins)
