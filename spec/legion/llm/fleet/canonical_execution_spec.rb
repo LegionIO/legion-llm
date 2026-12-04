@@ -20,6 +20,7 @@ RSpec.describe 'Canonical exact execution across clients, providers and fleet', 
   let(:worker) { Legion::Extensions::Llm::Fleet::WorkerExecution }
 
   before do
+    Legion::Settings.register_library(:crypt, Legion::Crypt::Settings.default)
     allow(Legion::Crypt).to receive(:cluster_secret).and_return('offline-fleet-signing-key-0123456789')
     Legion::Settings[:llm][:fleet][:dispatch][:require_auth] = true
     Legion::Settings[:extensions][:llm][:fleet] = {

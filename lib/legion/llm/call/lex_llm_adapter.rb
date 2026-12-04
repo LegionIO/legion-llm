@@ -394,10 +394,12 @@ module Legion
             accumulator[:tool_calls][call_id] << delta
 
             chunk_class = lex_llm_namespace::Canonical::Chunk
-            block&.call(chunk_class.tool_call_delta(
-              tool_call:  { id: call_id, name: '', arguments: delta },
-              request_id: request_id
-            ))
+            block&.call(
+              chunk_class.tool_call_delta(
+                tool_call:  { id: call_id, name: '', arguments: delta },
+                request_id: request_id
+              )
+            )
           when 'response.completed'
             response = parsed['response'] || {}
             accumulator[:completed] = response
