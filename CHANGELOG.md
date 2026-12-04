@@ -1,5 +1,10 @@
 # Legion LLM Changelog
 
+## [0.16.40] - 2026-12-04
+
+### Fixed
+- Preserve HTTP 424 for unpinned requests when every eligible published candidate conclusively lacks the required operation or capability, even while unrelated publications initialize. Keep explicit-pin completeness checks and genuinely unknown candidate behavior intact. Add real-registry and synchronous/streaming API regressions across all three client dialects. Fixes #233.
+
 ## [0.16.39] - 2026-12-04
 
 ### Fixed

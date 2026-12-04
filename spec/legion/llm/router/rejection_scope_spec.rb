@@ -97,6 +97,32 @@ RSpec.describe Legion::LLM::Router, :ssot_v3 do
     end
   end
 
+  describe 'settled unpinned dependency failures' do
+    it 'preserves an unsupported capability rejection while another provider initializes' do
+      publish_scope_lane(context: 200_000, capabilities: { tools: :unsupported })
+      tools = [Legion::LLM::Types::ToolDefinition.build(name: 'lookup')]
+      router = scope_router(max: 4096, tools: tools)
+      expect_rejection(router, kind: :failed_dependency, status: 424)
+
+      claim_only(provider_family: 'openai', instance_id: 'starting')
+
+      result = expect_rejection(router, kind: :failed_dependency, status: 424)
+      expect(result.candidate_counts).to include(capability_unsupported: 1, publication_complete: 1, publication_initializing: 1)
+    end
+
+    it 'preserves an unsupported operation rejection despite incidental unknown context while another provider initializes' do
+      publish_scope_lane(supported: [:embed], context: nil)
+      router = scope_router(max: 4096)
+      expect_rejection(router, kind: :failed_dependency, status: 424)
+
+      claim_only(provider_family: 'openai', instance_id: 'starting')
+
+      result = expect_rejection(router, kind: :failed_dependency, status: 424)
+      expect(result.candidate_counts).to include(operation_unsupported: 1, context_unknown: 1,
+                                                 publication_complete: 1, publication_initializing: 1)
+    end
+  end
+
   describe 'consumed candidates' do
     it 'keeps an unpinned unavailable rejection after all targets are consumed while another provider initializes' do
       publish_scope_lane(context: 200_000)
@@ -118,6 +144,23 @@ RSpec.describe Legion::LLM::Router, :ssot_v3 do
   end
 
   describe 'genuinely incomplete publication authority' do
+    it 'keeps mixed unsupported and unknown unpinned capability evidence retryable' do
+      publish_scope_lane(context: 200_000, capabilities: { tools: :unsupported })
+      publish_scope_lane(instance: 'unknown', context: 200_000, capabilities: { tools: :unknown })
+      claim_only(provider_family: 'openai', instance_id: 'starting')
+      tools = [Legion::LLM::Types::ToolDefinition.build(name: 'lookup')]
+
+      expect_rejection(scope_router(max: 4096, tools: tools), kind: :too_early, status: 425)
+    end
+
+    it 'keeps a pinned unsupported capability retryable while a matching provider initializes' do
+      publish_scope_lane(context: 200_000, capabilities: { tools: :unsupported })
+      claim_only(provider_family: 'vllm', instance_id: 'starting')
+      tools = [Legion::LLM::Types::ToolDefinition.build(name: 'lookup')]
+
+      expect_rejection(scope_router(routing: { provider: :vllm }, max: 4096, tools: tools), kind: :too_early, status: 425)
+    end
+
     it 'keeps a matching provider initializing scope retryable' do
       publish_scope_lane
       claim_only(provider_family: 'vllm', instance_id: 'starting')

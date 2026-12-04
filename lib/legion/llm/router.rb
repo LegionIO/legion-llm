@@ -405,7 +405,8 @@ module Legion
 
         # Step 4 — failed_dependency 424. Fires when EVERY policy-eligible lane
         # conclusively lacks the request (operation :unsupported OR capability
-        # :unsupported) under complete scopes. An incidental :unknown on the OTHER
+        # :unsupported). Unpinned requests settle against published candidates;
+        # explicit pins also require complete scopes. An incidental :unknown on the OTHER
         # axis of an already-conclusively-unsupported lane does not soften this: a
         # lane that cannot perform the operation is a settled dependency failure
         # regardless of its capability evidence. A lane that is merely :unknown
@@ -414,7 +415,7 @@ module Legion
         all_scopes_complete    = pub_statuses.empty? || pub_statuses.all? { |s| s.state == :complete }
         all_op_cap_unsupported = policy_eligible.all? { |c| c.operation_state == :unsupported || c.capability_state == :unsupported }
 
-        if all_scopes_complete && all_op_cap_unsupported
+        if all_op_cap_unsupported && (pins.empty? || all_scopes_complete)
           return rejection_of(:failed_dependency, 424,
                               'all eligible candidates conclusively lack required operation or capability',
                               gen, counts, pins)
