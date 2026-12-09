@@ -90,11 +90,29 @@ RSpec.describe Legion::LLM::Context::Curator, 'confirmed archival' do
         end
       end
 
-      it 'retains history when ingest raises an operational error' do
-        allow(receiver).to receive(ingest_method).and_raise(IOError, 'archival connection failed')
+      [IOError, ArgumentError, TypeError, NoMethodError].each do |error_class|
+        it "retains history when the backend raises #{error_class}" do
+          allow(receiver).to receive(ingest_method).and_raise(error_class, 'archival backend failed')
+          plan = curator.prepare_archive(messages: messages, conversation_id: conversation_id)
+          expect(curator.persist_archive(payload: plan[:payload], backend: plan[:backend])).to be false
+          expect(plan[:retained_messages]).to eq(messages.last(1))
+        end
+      end
+
+      it 'propagates owner invariant failures instead of classifying them as unavailable persistence' do
+        error = Legion::LLM::Inference::Conversation::InvariantError.new(message: 'invalid owner state')
+        allow(receiver).to receive(ingest_method).and_raise(error)
         plan = curator.prepare_archive(messages: messages, conversation_id: conversation_id)
-        expect(curator.persist_archive(payload: plan[:payload], backend: plan[:backend])).to be false
-        expect(plan[:retained_messages]).to eq(messages.last(1))
+
+        expect { curator.persist_archive(payload: plan[:payload], backend: plan[:backend]) }.to raise_error(error)
+      end
+
+      it 'propagates local acknowledgment interpretation failures outside the backend boundary' do
+        plan = curator.prepare_archive(messages: messages, conversation_id: conversation_id)
+        allow(curator).to receive(:archive_persisted?).and_raise(NoMethodError, 'broken acknowledgment interpreter')
+
+        expect { curator.persist_archive(payload: plan[:payload], backend: plan[:backend]) }
+          .to raise_error(NoMethodError, 'broken acknowledgment interpreter')
       end
     end
   end

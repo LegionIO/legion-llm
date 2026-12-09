@@ -93,6 +93,25 @@ RSpec.describe '[matrix] history replay and confirmed archival', type: :request 
 
   %i[chat responses messages].each do |dialect|
     [false, true].each do |streaming|
+      [ArgumentError, TypeError, NoMethodError].each do |error_class|
+        it "returns the completed #{dialect} response after a curation admission #{error_class}, stream=#{streaming}" do
+          Legion::Settings[:llm][:context_curation][:enabled] = true
+          allow(Legion::LLM::Inference::Background).to receive(:post).and_wrap_original do |original, workload:, **kwargs, &task|
+            raise error_class, 'curation admission unavailable' if workload == :curation
+
+            original.call(workload: workload, **kwargs, &task)
+          end
+
+          expect(history_request(dialect: dialect, streaming: streaming, messages: [{ role: :user, content: 'complete this turn' }]))
+            .to eq('Hello there.')
+          rows = Legion::LLM::Inference::Conversation.messages(conversation_id)
+          expect(rows.map { |row| row.values_at(:role, :content) }).to eq(
+            [[:user, 'complete this turn'], [:assistant, 'Hello there.']]
+          )
+          expect(FakeProvider.calls.size).to eq(1)
+        end
+      end
+
       it "stores eight growing full histories once through #{dialect}, stream=#{streaming} (R01)" do
         history = []
         original_ids = []

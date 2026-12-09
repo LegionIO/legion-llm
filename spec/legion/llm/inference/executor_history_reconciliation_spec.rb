@@ -109,6 +109,32 @@ RSpec.describe Legion::LLM::Inference::Executor, 'history reconciliation' do
     end
   end
 
+  [ArgumentError, TypeError, NoMethodError].each do |error_class|
+    it "keeps inference available across repeated escaping archive #{error_class} failures" do
+      enable_archival
+      seed_messages(messages: 4.times.map { |index| message(role: :user, content: "original-#{index}") })
+      original_ids = stored_messages.map { |row| row[:id] }
+      submissions = []
+      allow(Legion::Apollo::Local).to receive(:ingest) do |**payload|
+        submissions << payload
+        raise error_class, 'backend unavailable'
+      end
+
+      3.times do |index|
+        response = FakeProvider.with_scenario(:text) { executor_for(messages: [message(role: :user, content: "next-#{index}")]).call }
+        expect(response.message[:content]).to eq('Hello there.')
+      end
+
+      expect(FakeProvider.calls.size).to eq(3)
+      expect(submissions.size).to eq(3)
+      expect(submissions).to all(eq(submissions.first))
+      expect(stored_messages.map { |row| row[:id] }).to include(*original_ids)
+      expect(stored_messages.select { |row| row[:role] == :user }.map { |row| row[:content] })
+        .to include('next-0', 'next-1', 'next-2')
+      expect(stored_messages.count { |row| row[:role] == :assistant }).to eq(3)
+    end
+  end
+
   it 'preserves same-name client tool calls, ordered arguments and result linkage across full replay' do
     calls = %w[first second].map do |suffix|
       Legion::Extensions::Llm::Canonical::ToolCall.build(id: "call-#{suffix}", name: 'read_file', arguments: { path: "#{suffix}.rb" }, source: :client)

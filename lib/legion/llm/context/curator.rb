@@ -117,41 +117,45 @@ module Legion
 
         # Only persistence acknowledgment belongs here; the owner publishes its receipt next.
         def persist_archive(payload:, backend:, **)
-          unless archive_backend_available?(backend: backend)
+          content = payload[:content]
+          tags = payload[:tags]
+          metadata = payload[:metadata]
+          arguments = case backend
+                      when :local
+                        { content: content, tags: tags, source_channel: 'llm_context_curator', confidence: 0.75, metadata: metadata }
+                      when :facade
+                        { content: content, content_type: 'conversation_turn', tags: tags, source_channel: 'llm_context_curator',
+                          knowledge_domain: 'conversation_history', context: metadata }
+                      when :runner
+                        { content: content, content_type: 'conversation_turn', tags: tags, source_agent: 'legion-llm',
+                          source_channel: 'llm_context_curator', knowledge_domain: 'conversation_history', context: metadata }
+                      else
+                        raise ArgumentError, "Unknown archive backend: #{backend}"
+                      end
+
+          begin
+            available = archive_backend_available?(backend: backend)
+            result = if available
+                       case backend
+                       when :local then ::Legion::Apollo::Local.ingest(**arguments)
+                       when :facade then ::Legion::Apollo.ingest(**arguments)
+                       when :runner then ::Legion::Extensions::Apollo::Runners::Knowledge.handle_ingest(**arguments)
+                       end
+                     end
+          rescue Legion::LLM::Inference::Conversation::InvariantError, Legion::LLM::Inference::Conversation::PendingArchiveError
+            raise
+          rescue StandardError => e
+            handle_exception(e, level: :warn, operation: 'llm.context_curator.persist_archive', backend: backend)
+            return false
+          end
+          unless available
             log.warn "[llm][context_curator] action=archive_unconfirmed backend=#{backend} reason=apollo_unavailable policy=retain_history"
             return false
           end
-
-          result = case backend
-                   when :local
-                     ::Legion::Apollo::Local.ingest(
-                       content: payload[:content], tags: payload[:tags], source_channel: 'llm_context_curator',
-                       confidence: 0.75, metadata: payload[:metadata]
-                     )
-                   when :facade
-                     ::Legion::Apollo.ingest(
-                       content: payload[:content], content_type: 'conversation_turn', tags: payload[:tags],
-                       source_channel: 'llm_context_curator', knowledge_domain: 'conversation_history',
-                       context: payload[:metadata]
-                     )
-                   when :runner
-                     ::Legion::Extensions::Apollo::Runners::Knowledge.handle_ingest(
-                       content: payload[:content], content_type: 'conversation_turn', tags: payload[:tags],
-                       source_agent: 'legion-llm', source_channel: 'llm_context_curator',
-                       knowledge_domain: 'conversation_history', context: payload[:metadata]
-                     )
-                   end
           return true if archive_persisted?(result)
 
-          log.warn("[llm][context_curator] action=archive_unconfirmed conversation_id=#{payload[:metadata][:conversation_id]} " \
+          log.warn("[llm][context_curator] action=archive_unconfirmed conversation_id=#{metadata[:conversation_id]} " \
                    "result_type=#{result.class} policy=retain_history")
-          false
-        rescue Legion::LLM::Inference::Conversation::InvariantError,
-               Legion::LLM::Inference::Conversation::PendingArchiveError,
-               ArgumentError, TypeError, NameError, IndexError, FrozenError, LocalJumpError
-          raise
-        rescue StandardError => e
-          handle_exception(e, level: :warn, operation: 'llm.context_curator.persist_archive')
           false
         end
 

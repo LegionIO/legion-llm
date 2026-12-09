@@ -7,6 +7,7 @@
 - Commit compaction and archival projections without losing concurrent messages or internal records. Retry uncertain acknowledgments with frozen payloads and coverage; publish confirmation interruption-safely and finish local cleanup before bookkeeping. Fixes #207.
 - Fence delayed curation by conversation generation and substitute summaries only by source UUID. Preserve parent/group ordering, branch identity, tombstone visibility, and active records under LRU pressure.
 - Pin sticky and skill-state readers through reset/recreation. Reuse the active lease for same-record nested reads/appends, defer their LRU bookkeeping, and reject nested maintenance while allowing child-conversation writes.
+- Isolate escaping failures at the optional archive backend boundary without suppressing owner invariants or acknowledgment-parser defects. Keep optional curation admission failures nonfatal after the provider response and conversation turn have been stored.
 - Add replay, snapshot, lifecycle, interruption, and real SQLite regression coverage across Chat Completions, Responses, and Messages in synchronous and streaming modes. Existing live E2Es remain unchanged.
 
 ## [0.16.40] - 2026-12-04

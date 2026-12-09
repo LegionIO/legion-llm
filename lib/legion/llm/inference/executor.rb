@@ -1136,7 +1136,7 @@ module Legion
         def trigger_async_curation(conversation_id:, turn_messages:, assistant_response:, generation:)
           Legion::LLM::Context::Curator.new(conversation_id: conversation_id)
                                        .curate_turn(turn_messages: turn_messages, assistant_response: assistant_response, generation: generation)
-        rescue Legion::LLM::Inference::Conversation::InvariantError, Legion::LLM::Inference::Conversation::PendingArchiveError, ArgumentError, TypeError, NoMethodError
+        rescue Legion::LLM::Inference::Conversation::InvariantError, Legion::LLM::Inference::Conversation::PendingArchiveError
           raise
         rescue StandardError => e
           @warnings << "context_curation trigger failed: #{e.message}"
