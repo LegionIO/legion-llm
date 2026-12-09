@@ -1,0 +1,402 @@
+# frozen_string_literal: true
+
+require_relative '../api/matrix/matrix_helper'
+require 'legion/apollo'
+require 'sequel'
+require 'sequel/extensions/migration'
+require 'timeout'
+
+RSpec.describe Legion::LLM::Inference::Executor, 'history reconciliation' do
+  let(:conversation_id) { SecureRandom.uuid }
+  let(:db) { Sequel.sqlite }
+
+  before do
+    MatrixHelper.configure_for_fake!
+    Legion::LLM::Inference::Conversation.reset!
+    Legion::Settings[:llm][:rag][:enabled] = false
+    Legion::Settings[:llm][:conversation][:auto_compact] = false
+    Legion::Settings[:llm][:context_curation][:enabled] = false
+    Legion::Settings[:llm][:context_curation][:archive_dropped_turns] = false
+    Legion::Settings[:llm][:context_curation][:llm_assisted] = false
+    Legion::Settings[:llm][:context_curation][:exchange_folding] = false
+    Legion::Settings[:llm][:context_curation][:dedup_enabled] = false
+    Legion::Settings[:llm][:context_curation][:superseded_eviction] = false
+    Legion::Settings[:llm][:context_curation][:harness_noise_strip] = false
+    Legion::Settings.register_library(:apollo, Legion::Apollo::Settings.default)
+    allow(Legion::Apollo::Local).to receive(:started?).and_return(true)
+    allow(Legion::Apollo::Local).to receive(:db).and_return(db)
+    allow(Legion::Apollo::Local).to receive(:generate_embedding).and_return([nil, nil])
+    Sequel::Migrator.run(db, Legion::Apollo::Local::MIGRATION_PATH, table: :schema_migrations_apollo_local)
+  end
+
+  after do
+    Legion::LLM::Inference::Background.shutdown
+    Legion::LLM::Inference::Background.start
+    Legion::LLM::Inference::Conversation.reset!
+    MatrixHelper.unregister_legion_tool!
+    MatrixHelper.restore_started_state!
+    db.disconnect
+  end
+
+  def message(role:, content:, **attrs)
+    Legion::Extensions::Llm::Canonical::Message.build(role: role, content: content, **attrs)
+  end
+
+  def executor_for(messages:, history_mode: :replay)
+    request = Legion::LLM::Inference::Request.build(
+      messages: messages, history_mode: history_mode, conversation_id: conversation_id, routing: { provider: :fake, model: 'fake-default' }
+    )
+    described_class.new(request)
+  end
+
+  def stored_messages
+    Legion::LLM::Inference::Conversation.messages(conversation_id)
+  end
+
+  def seed_messages(messages:)
+    Legion::LLM::Inference::Conversation.ingest_turn(
+      conversation_id: conversation_id, messages: messages, generated_messages: [], assistant_message: nil
+    )
+  end
+
+  def tool_turn(number:, result:)
+    call_id = "call_#{number}"
+    [
+      message(role: :user, content: "question-#{number}"),
+      message(role: :assistant, content: nil, tool_calls: [
+                Legion::Extensions::Llm::Canonical::ToolCall.build(id: call_id, name: 'read_file', arguments: { path: "file-#{number}.rb" }, source: :client)
+              ]),
+      message(role: :tool, content: result, tool_call_id: call_id, name: 'read_file'),
+      message(role: :assistant, content: "answer-#{number}")
+    ]
+  end
+
+  def summarized_source_ids
+    Legion::LLM::Inference::Conversation.raw_messages(conversation_id).filter_map do |row|
+      row[:source_id] if row[:role] == :__curated__ && row[:source_id]
+    end
+  end
+
+  def enable_archival
+    Legion::Settings[:llm][:context_curation][:archive_dropped_turns] = true
+    Legion::Settings[:llm][:context_curation][:target_context_tokens] = 1
+    Legion::Settings[:llm][:context_curation][:archive_preserve_recent] = 2
+  end
+
+  def enable_compaction
+    Legion::Settings[:llm][:conversation][:auto_compact] = true
+    Legion::Settings[:llm][:conversation][:summarize_threshold] = 1
+    Legion::Settings[:llm][:conversation][:target_tokens] = 100
+    Legion::Settings[:llm][:conversation][:preserve_recent] = 2
+    allow(Legion::LLM).to receive(:chat_direct).and_return(Struct.new(:content).new('Earlier context summarized.'))
+  end
+
+  it 'preserves full provider input and assistant attribution while reconciling successive executions' do
+    history = []
+    ids = []
+    4.times do |index|
+      history << message(role: :user, content: "request-#{index}", metadata: { client_marker: index })
+      executor = executor_for(messages: history)
+      original = executor.request.messages.map(&:to_h)
+      FakeProvider.with_scenario(:text) { executor.call }
+      expect(executor.request.messages.map(&:to_h)).to eq(original)
+      expect(FakeProvider.calls.last[:messages].last(history.size).map { |msg| [msg.role, msg.text] }).to eq(history.map { |msg| [msg.role, msg.text] })
+      rows = stored_messages
+      expect(rows.first(ids.size).map { |row| row[:id] }).to eq(ids)
+      expect(rows.last).to include(role: :assistant, content: 'Hello there.', provider: :fake, model: 'fake-default', input_tokens: 4, output_tokens: 3)
+      expect(rows.size).to eq((index + 1) * 2)
+      ids = rows.map { |row| row[:id] }
+      history << message(role: :assistant, content: rows.last[:content])
+    end
+  end
+
+  [ArgumentError, TypeError, NoMethodError].each do |error_class|
+    it "keeps inference available across repeated escaping archive #{error_class} failures" do
+      enable_archival
+      seed_messages(messages: 4.times.map { |index| message(role: :user, content: "original-#{index}") })
+      original_ids = stored_messages.map { |row| row[:id] }
+      submissions = []
+      allow(Legion::Apollo::Local).to receive(:ingest) do |**payload|
+        submissions << payload
+        raise error_class, 'backend unavailable'
+      end
+
+      3.times do |index|
+        response = FakeProvider.with_scenario(:text) { executor_for(messages: [message(role: :user, content: "next-#{index}")]).call }
+        expect(response.message[:content]).to eq('Hello there.')
+      end
+
+      expect(FakeProvider.calls.size).to eq(3)
+      expect(submissions.size).to eq(3)
+      expect(submissions).to all(eq(submissions.first))
+      expect(stored_messages.map { |row| row[:id] }).to include(*original_ids)
+      expect(stored_messages.select { |row| row[:role] == :user }.map { |row| row[:content] })
+        .to include('next-0', 'next-1', 'next-2')
+      expect(stored_messages.count { |row| row[:role] == :assistant }).to eq(3)
+    end
+  end
+
+  it 'preserves same-name client tool calls, ordered arguments and result linkage across full replay' do
+    calls = %w[first second].map do |suffix|
+      Legion::Extensions::Llm::Canonical::ToolCall.build(id: "call-#{suffix}", name: 'read_file', arguments: { path: "#{suffix}.rb" }, source: :client)
+    end
+    history = [message(role: :user, content: 'Read both files.'), message(role: :assistant, content: nil, tool_calls: calls)]
+    calls.each { |call| history << message(role: :tool, content: "result for #{call.id}", tool_call_id: call.id, name: call.name) }
+    FakeProvider.with_scenario(:text) { executor_for(messages: history).call }
+    original_ids = stored_messages.map { |row| row[:id] }
+    history += [message(role: :assistant, content: 'Hello there.'), message(role: :user, content: 'Compare the files.')]
+    FakeProvider.with_scenario(:text) { executor_for(messages: history).call }
+    rows = stored_messages
+    expect(rows.first(original_ids.size).map { |row| row[:id] }).to eq(original_ids)
+    expect(rows.find { |row| row[:tool_calls] }[:tool_calls].map { |call| [call.id, call.name, call.arguments] }).to eq(calls.map { |call| [call.id, call.name, call.arguments] })
+    expect(rows.select { |row| row[:role] == :tool }.map { |row| row[:tool_call_id] }).to eq(%w[call-first call-second])
+    expect(rows.size).to eq(7)
+  end
+
+  it 'curates only the eligible older turn after a client replays complete tool history' do
+    oldest = tool_turn(number: 1, result: "old file line\n" * 50)
+    recent = [message(role: :user, content: 'question-2'), message(role: :assistant, content: 'answer-2')]
+    current = tool_turn(number: 3, result: "new file line\n" * 50).first(3)
+    seed_messages(messages: oldest + recent)
+    old_tool = stored_messages.find { |row| row[:tool_call_id] == 'call_1' }
+    Legion::Settings[:llm][:context_curation][:enabled] = true
+    Legion::Settings[:llm][:context_curation][:tool_result_max_chars] = 100
+    Legion::Settings[:llm][:context_curation][:preserve_recent_turns] = 2
+    FakeProvider.with_scenario(:text) { executor_for(messages: oldest + recent + current).call }
+    expect(Legion::LLM::Inference::Background.shutdown).to be true
+    new_tool = stored_messages.find { |row| row[:tool_call_id] == 'call_3' }
+    expect(stored_messages.size).to eq(10)
+    expect(summarized_source_ids).to include(old_tool[:id])
+    expect(summarized_source_ids).not_to include(new_tool[:id])
+    expect(new_tool[:content]).to eq(current.last.content)
+  end
+
+  it 'counts actually persisted generated intermediates when preserving the recent curation boundary' do
+    oldest = tool_turn(number: 1, result: "old file line\n" * 50)
+    recent = tool_turn(number: 2, result: "recent file line\n" * 50)
+    seed_messages(messages: oldest + recent)
+    old_tool = stored_messages.find { |row| row[:tool_call_id] == 'call_1' }
+    recent_tool = stored_messages.find { |row| row[:tool_call_id] == 'call_2' }
+    Legion::Settings[:llm][:context_curation][:enabled] = true
+    Legion::Settings[:llm][:context_curation][:tool_result_max_chars] = 100
+    Legion::Settings[:llm][:context_curation][:preserve_recent_turns] = 2
+    MatrixHelper.register_legion_tool!
+    FakeProvider.with_scenario(:server_tool_legion) do
+      executor_for(messages: [message(role: :user, content: 'question-3')]).call
+    end
+    expect(Legion::LLM::Inference::Background.shutdown).to be true
+    expect(stored_messages.size).to eq(11)
+    expect(stored_messages.last(3).map { |row| row[:role] }).to eq(%i[user assistant assistant])
+    expect(stored_messages[-2][:tool_calls].map(&:id)).to eq(['call_fake_legion'])
+    expect(stored_messages.last[:content]).to eq('tool result observed: ping')
+    expect(summarized_source_ids).to include(old_tool[:id])
+    expect(summarized_source_ids).not_to include(recent_tool[:id])
+    expect(stored_messages.find { |row| row[:id] == recent_tool[:id] }[:content]).to eq(recent_tool[:content])
+  end
+
+  it 'keeps compacted-away occurrences recognized while dispatching the full original input' do
+    history = [message(role: :user, content: 'old question ' * 40), message(role: :assistant, content: 'old answer ' * 40),
+               message(role: :user, content: 'recent question'), message(role: :assistant, content: 'recent answer')]
+    seed_messages(messages: history)
+    retained_ids = stored_messages.last(2).map { |row| row[:id] }
+    enable_compaction
+    history << message(role: :user, content: 'next question')
+    FakeProvider.with_scenario(:text) { executor_for(messages: history).call }
+    rows = stored_messages
+    expect(rows.first[:metadata]).to include(original_count: 4, preserved: 2)
+    expect(rows.map { |row| row[:content] }.join).to include('Earlier context summarized.')
+    expect(rows.select { |row| %w[user assistant].include?(row[:role].to_s) }.map { |row| row[:content] }).to eq(['recent question', 'recent answer', 'next question', 'Hello there.'])
+    expect(rows.map { |row| row[:id] }).to include(*retained_ids)
+    expect(FakeProvider.calls.last[:messages].last(history.size).map(&:text)).to eq(history.map(&:text))
+  end
+
+  it 'finishes a follower request from committed history without duplicating a blocked summarizer' do
+    release = nil
+    owner = nil
+    follower = nil
+    release = Queue.new
+    entered = Queue.new
+    seed_messages(messages: [message(role: :user, content: 'old question ' * 40),
+                             message(role: :assistant, content: 'old answer ' * 40),
+                             message(role: :user, content: 'recent question'),
+                             message(role: :assistant, content: 'recent answer')])
+    original_ids = stored_messages.map { |row| row[:id] }
+    enable_compaction
+    first_summary = true
+    allow(Legion::LLM).to receive(:chat_direct) do
+      if first_summary
+        first_summary = false
+        entered << true
+        release.pop
+        Struct.new(:content).new('owner summary')
+      else
+        Struct.new(:content).new('follower prompt summary')
+      end
+    end
+    owner = Thread.new { executor_for(messages: [message(role: :user, content: 'owner request')]).send(:step_context_load) }
+    Timeout.timeout(10) { entered.pop }
+    follower = Thread.new do
+      executor = executor_for(messages: [message(role: :user, content: 'follower request')])
+      response = FakeProvider.with_scenario(:text) { executor.call }
+      [response, FakeProvider.calls.last[:messages].map(&:text).join("\n")]
+    end
+    response, prompt = Timeout.timeout(10) { follower.value }
+    expect(response.message[:content]).to eq('Hello there.')
+    expect(prompt).to include('old question ' * 40, 'old answer ' * 40, 'recent question', 'recent answer')
+    expect(prompt).not_to include('follower prompt summary')
+    expect(Legion::LLM).to have_received(:chat_direct).once
+    expect(stored_messages.first(4).map { |row| row[:id] }).to eq(original_ids)
+    expect(stored_messages.map { |row| row[:content] }).not_to include('follower prompt summary')
+    follower_ids = stored_messages.last(2).map { |row| row[:id] }
+    release << true
+    Timeout.timeout(10) { owner.value }
+    expect(stored_messages.map { |row| row[:content] }).to include('owner summary', 'follower request', 'Hello there.')
+    expect(stored_messages.last(4).map { |row| row[:id] }).to eq(original_ids.last(2) + follower_ids)
+    expect(Legion::LLM).to have_received(:chat_direct).once
+  ensure
+    release << true if release
+    follower&.kill
+    follower&.join
+    owner&.kill
+    owner&.join
+  end
+
+  it 'propagates invalid generated storage after one successful provider call without partial writes or a retry' do
+    seed_messages(messages: [message(role: :user, content: 'previous question'), message(role: :assistant, content: 'previous answer')])
+    original = stored_messages
+    executor = executor_for(messages: [message(role: :user, content: 'new question')])
+    allow(executor).to receive(:context_store_generated_messages).and_return([{ role: :tool, content: 'noncanonical' }])
+    expect { FakeProvider.with_scenario(:text) { executor.call } }.to raise_error(ArgumentError)
+    expect(FakeProvider.calls.size).to eq(1)
+    expect(stored_messages).to eq(original)
+  end
+
+  [false, true].each do |retry_enabled|
+    it "retains the complete pending prompt and freezes retries, archive_enabled=#{retry_enabled} (H06-H08/H13)" do
+      enable_archival
+      original = 4.times.map { |index| message(role: index.even? ? :user : :assistant, content: "retained-original-#{index}") }
+      seed_messages(messages: original)
+      initial_ids = stored_messages.map { |row| row[:id] }
+      submissions = []
+      confirm = false
+      allow(Legion::Apollo::Local).to receive(:ingest).and_wrap_original do |real, **payload|
+        submissions << payload
+        result = real.call(**payload)
+        confirm ? result : { success: true, mode: :async }
+      end
+      executor_for(messages: [message(role: :user, content: 'first server-managed request')]).send(:step_context_load)
+      seed_messages(messages: [message(role: :user, content: 'concurrent pending tail')])
+      before_retry = stored_messages
+      Legion::Settings[:llm][:context_curation][:archive_dropped_turns] = retry_enabled
+      pending = executor_for(messages: [message(role: :user, content: 'next server-managed request')])
+      FakeProvider.with_scenario(:text) { pending.call }
+      expect(pending.enrichments['context:conversation_history'].map { |row| row[:id] }).to eq(before_retry.map { |row| row[:id] })
+      expect(stored_messages.map { |row| row[:id] }).to include(*before_retry.map { |row| row[:id] })
+      expect(submissions.size).to eq(retry_enabled ? 2 : 1)
+      confirm = true
+      Legion::Settings[:llm][:context_curation][:archive_dropped_turns] = true
+      retried = executor_for(messages: [message(role: :user, content: 'confirmation request')])
+      retried.send(:step_context_load)
+      expect(submissions).to all(eq(submissions.first))
+      expect(db[:local_knowledge].count).to eq(1)
+      expect(db[:local_knowledge].first[:content]).not_to include('concurrent pending tail', 'next server-managed request')
+      expect(stored_messages.map { |row| row[:id] }).not_to include(*initial_ids.first(2))
+      expect(stored_messages.map { |row| row[:id] }).to include(*initial_ids.last(2))
+      expect(stored_messages.map { |row| row[:content] }).to include('concurrent pending tail', 'next server-managed request', 'Hello there.')
+      expect(retried.context_accounting[:counts][:archived_history_message_count]).to eq(2)
+    end
+  end
+
+  it 'keeps a successful compaction and its exact pending archive while preserving later appends (H10/H11)' do
+    enable_archival
+    enable_compaction
+    history = [message(role: :user, content: 'old question ' * 40), message(role: :assistant, content: 'old answer ' * 40),
+               message(role: :user, content: 'recent question'), message(role: :assistant, content: 'recent answer')]
+    seed_messages(messages: history)
+    retained_answer_id = stored_messages.last[:id]
+    submissions = []
+    allow(Legion::Apollo::Local).to receive(:ingest).and_wrap_original do |real, **payload|
+      submissions << payload
+      result = real.call(**payload)
+      submissions.size == 1 ? { success: true, mode: :async } : result
+    end
+    executor_for(messages: [message(role: :user, content: 'server-managed request')]).send(:step_context_load)
+    expect(stored_messages.map { |row| row[:content] }.join).to include('Earlier context summarized.')
+    expect(stored_messages.map { |row| row[:content] }).not_to include(history.first.content)
+    compacted_ids = stored_messages.first(2).map { |row| row[:id] }
+    tail = Legion::LLM::Inference::Conversation.append(conversation_id, role: :user, content: 'after compaction')
+    retrying = executor_for(messages: [message(role: :user, content: 'next server-managed request')])
+    retrying.send(:step_context_load)
+    expect(submissions.size).to eq(2)
+    expect(submissions.last).to eq(submissions.first)
+    expect(db[:local_knowledge].count).to eq(1)
+    expect(stored_messages.size).to eq(4)
+    expect(stored_messages.map { |row| row[:content] }.join).to include('Earlier context summarized.')
+    expect(stored_messages.map { |row| row[:id] } & compacted_ids).to eq([])
+    expect(stored_messages.last(2).map { |row| row[:content] }).to eq(['recent answer', tail[:content]])
+    expect(stored_messages[-2][:id]).to eq(retained_answer_id)
+    expect(stored_messages.last[:id]).to eq(tail[:id])
+    expect(Legion::LLM).to have_received(:chat_direct).once
+  end
+
+  [false, true].each do |retry_enabled|
+    it "continues bounded independent compaction through uncertain archive retries, enabled=#{retry_enabled}" do
+      enable_archival
+      seed_messages(messages: 8.times.map { |index| message(role: :user, content: "original-#{index} " * 40) })
+      original_ids = stored_messages.map { |row| row[:id] }
+      submissions = []
+      confirm = false
+      allow(Legion::Apollo::Local).to receive(:ingest).and_wrap_original do |real, **payload|
+        submissions << payload
+        result = real.call(**payload)
+        confirm ? result : { success: true, mode: :async }
+      end
+      executor_for(messages: [message(role: :user, content: 'prepare archive')]).send(:step_context_load)
+      enable_compaction
+      Legion::Settings[:llm][:conversation][:target_tokens] = 1
+      Legion::Settings[:llm][:context_curation][:archive_dropped_turns] = retry_enabled
+      summary_number = 0
+      allow(Legion::LLM).to receive(:chat_direct) do
+        summary_number += 1
+        Struct.new(:content).new("independent-summary-#{summary_number}")
+      end
+
+      3.times do |index|
+        executor = executor_for(messages: [message(role: :user, content: "pending-turn-#{index}")])
+        FakeProvider.with_scenario(:text) { executor.call }
+        expect(stored_messages.size).to eq(6)
+        expect(executor.enrichments['context:conversation_history'].map { |row| row[:content] })
+          .to include("independent-summary-#{index + 1}")
+        expect(stored_messages.last(2).map { |row| row[:content] }).to eq(["pending-turn-#{index}", 'Hello there.'])
+      end
+      expect(stored_messages.map { |row| row[:id] } & original_ids).to eq([])
+      expect(submissions.size).to eq(retry_enabled ? 4 : 1)
+      tail_ids = stored_messages.last(2).map { |row| row[:id] }
+      confirm = true
+      Legion::Settings[:llm][:context_curation][:archive_dropped_turns] = true
+      executor_for(messages: [message(role: :user, content: 'confirm archive')]).send(:step_context_load)
+      expect(stored_messages.size).to eq(4)
+      expect(stored_messages.map { |row| row[:content] }).to include('independent-summary-4')
+      expect(stored_messages.last(2).map { |row| row[:id] }).to eq(tail_ids)
+      expect(stored_messages.map { |row| row[:id] } & original_ids).to eq([])
+      expect(submissions).to all(eq(submissions.first))
+      expect(db[:local_knowledge].count).to eq(1)
+      expect(db[:local_knowledge].first[:content]).not_to include('pending-turn-', 'independent-summary-')
+      expect(Legion::LLM).to have_received(:chat_direct).exactly(4).times
+    end
+  end
+
+  it 'does not roll back or resubmit confirmed archival when post-commit bookkeeping fails' do
+    enable_archival
+    seed_messages(messages: 4.times.map { |index| message(role: :user, content: "owned-#{index}") })
+    original_ids = stored_messages.map { |row| row[:id] }
+    executor = executor_for(messages: [message(role: :user, content: 'server-managed request')])
+    allow(executor).to receive(:record_history_archive).and_raise(IOError, 'bookkeeping failed')
+    expect { executor.send(:step_context_load) }.to raise_error(IOError, 'bookkeeping failed')
+    expect(stored_messages.map { |row| row[:id] }).to eq(original_ids.last(2))
+    expect(db[:local_knowledge].count).to eq(1)
+    expect(Legion::Apollo::Local).not_to receive(:ingest)
+    executor_for(messages: [message(role: :user, content: 'retry after bookkeeping failure')]).send(:step_context_load)
+    expect(stored_messages.map { |row| row[:id] }).to eq(original_ids.last(2))
+  end
+end

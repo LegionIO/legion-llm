@@ -314,7 +314,14 @@ module Legion
             {}
           end
 
-          def apply_canonical_params_to_inference(request_kwargs, canonical_params)
+          def apply_canonical_params_to_inference(request_kwargs, canonical_params, canonical_metadata:)
+            # Protocol clients normally resend history; only explicit ingress
+            # metadata identifies a server-managed incremental delivery.
+            history_mode = canonical_metadata.fetch(:history_mode, :replay)
+            history_mode = history_mode.to_sym if history_mode.is_a?(String)
+            raise ArgumentError, "history_mode must be :delta or :replay, got #{history_mode.inspect}" unless %i[delta replay].include?(history_mode)
+
+            request_kwargs[:history_mode] = history_mode
             params = normalize_canonical_params(canonical_params)
             return request_kwargs unless params
 

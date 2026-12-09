@@ -21,19 +21,21 @@ module Legion
 
         def initialize(conversation_id:)
           @conversation_id = conversation_id
-          @curated_messages = nil
-          @curation_mutex = Mutex.new
         end
 
         # Called async after each turn completes — zero latency impact.
-        def curate_turn(turn_messages:, assistant_response:)
+        def curate_turn(turn_messages:, assistant_response:, generation:, **)
           return unless Legion::Settings[:llm][:context_curation][:enabled]
 
           current_turn_count = Array(turn_messages).size + (assistant_response ? 1 : 0)
           log.debug "[llm][curator] action=curate_turn conversation_id=#{@conversation_id} turn_messages=#{current_turn_count}"
 
           accepted = Legion::LLM::Inference::Background.post(workload: :curation, key: @conversation_id) do
-            all_messages = Inference::Conversation.messages(@conversation_id)
+            all_messages = Legion::LLM::Inference::Conversation.messages(@conversation_id, expected_generation: generation)
+            if all_messages.nil?
+              log.debug "[llm][curator] action=discard conversation_id=#{@conversation_id} reason=stale_generation"
+              next
+            end
 
             # Determine where the current turn starts in the full message list.
             current_turn_start = if current_turn_count.positive? && all_messages.size > current_turn_count
@@ -59,9 +61,8 @@ module Legion
 
             if older.any?
               curated = older.map { |msg| curate_message(msg, assistant_response) }
-              store_curated(@conversation_id, curated)
+              store_curated(curated_messages: curated, generation: generation)
             end
-            @curation_mutex.synchronize { @curated_messages = nil }
           rescue StandardError => e
             handle_exception(e, level: :warn, operation: 'llm.context_curator.curate_turn')
           end
@@ -71,43 +72,91 @@ module Legion
 
         # Called sync when building next API request.
         # Returns curated messages when available; nil means use raw history.
-        def curated_messages
+        def curated_messages(raw_messages:, **)
           return nil unless Legion::Settings[:llm][:context_curation][:enabled]
 
-          @curation_mutex.synchronize do
-            @curated_messages ||= load_curated(@conversation_id)
-          end
+          load_curated(raw_messages: raw_messages)
         end
 
-        # Drops older conversation turns from the prompt window after archiving
-        # them into Apollo for scoped retrieval on future turns.
-        def drop_and_archive(messages, conversation_id:)
-          return messages unless Legion::Settings[:llm][:context_curation][:archive_dropped_turns]
-          return messages unless messages.is_a?(Array) && messages.any?
+        # Prepare an exact archive submission before the owner installs its intent.
+        def prepare_archive(messages:, conversation_id:, **)
+          raise ArgumentError, 'archive messages must be an Array' unless messages.is_a?(Array)
+          return nil unless Legion::Settings[:llm][:context_curation][:archive_dropped_turns]
+          return nil if messages.empty?
 
           target_tokens = Legion::Settings[:llm][:context_curation][:target_context_tokens]
-          estimated = Context::Compressor.estimate_tokens(messages)
-          return messages if estimated <= target_tokens
+          estimated = Legion::LLM::Context::Compressor.estimate_tokens(messages)
+          return nil if estimated <= target_tokens
 
           preserve_recent = Legion::Settings[:llm][:context_curation][:archive_preserve_recent].to_i
           preserve_recent = 1 unless preserve_recent.positive?
-          return messages if messages.size <= preserve_recent
+          return nil if messages.size <= preserve_recent
+
+          backend = archive_backend
+          return nil unless backend
 
           retained = messages.last(preserve_recent)
           dropped = messages[0...-preserve_recent]
-          return messages if dropped.empty?
+          payload = archived_history_payload(dropped, conversation_id: conversation_id)
+          return nil if payload[:content].empty?
 
-          archived = archive_conversation_history(dropped, conversation_id: conversation_id)
-          return messages unless archived
+          {
+            retained_messages: retained,
+            dropped_messages:  dropped,
+            backend:           backend,
+            payload:           payload,
+            accounting:        {
+              before_tokens: Legion::LLM::Inference::ContextAccounting.estimate_message_tokens(messages),
+              after_tokens:  Legion::LLM::Inference::ContextAccounting.estimate_message_tokens(retained),
+              before_count:  messages.size,
+              after_count:   retained.size,
+              tokens_freed:  estimated - Legion::LLM::Context::Compressor.estimate_tokens(retained)
+            }
+          }
+        end
 
-          tokens_freed = estimated - Context::Compressor.estimate_tokens(retained)
-          log.warn("[llm][curator] action=drop_and_archive conversation_id=#{conversation_id} " \
-                   "messages_dropped=#{dropped.size} retained=#{retained.size} tokens_freed=#{tokens_freed}")
-          retained
-        rescue StandardError => e
-          handle_exception(e, level: :warn, operation: 'llm.context_curator.drop_and_archive',
-                              conversation_id: conversation_id)
-          messages
+        # Only persistence acknowledgment belongs here; the owner publishes its receipt next.
+        def persist_archive(payload:, backend:, **)
+          content = payload[:content]
+          tags = payload[:tags]
+          metadata = payload[:metadata]
+          arguments = case backend
+                      when :local
+                        { content: content, tags: tags, source_channel: 'llm_context_curator', confidence: 0.75, metadata: metadata }
+                      when :facade
+                        { content: content, content_type: 'conversation_turn', tags: tags, source_channel: 'llm_context_curator',
+                          knowledge_domain: 'conversation_history', context: metadata }
+                      when :runner
+                        { content: content, content_type: 'conversation_turn', tags: tags, source_agent: 'legion-llm',
+                          source_channel: 'llm_context_curator', knowledge_domain: 'conversation_history', context: metadata }
+                      else
+                        raise ArgumentError, "Unknown archive backend: #{backend}"
+                      end
+
+          begin
+            available = archive_backend_available?(backend: backend)
+            result = if available
+                       case backend
+                       when :local then ::Legion::Apollo::Local.ingest(**arguments)
+                       when :facade then ::Legion::Apollo.ingest(**arguments)
+                       when :runner then ::Legion::Extensions::Apollo::Runners::Knowledge.handle_ingest(**arguments)
+                       end
+                     end
+          rescue Legion::LLM::Inference::Conversation::InvariantError, Legion::LLM::Inference::Conversation::PendingArchiveError
+            raise
+          rescue StandardError => e
+            handle_exception(e, level: :warn, operation: 'llm.context_curator.persist_archive', backend: backend)
+            return false
+          end
+          unless available
+            log.warn "[llm][context_curator] action=archive_unconfirmed backend=#{backend} reason=apollo_unavailable policy=retain_history"
+            return false
+          end
+          return true if archive_persisted?(result)
+
+          log.warn("[llm][context_curator] action=archive_unconfirmed conversation_id=#{metadata[:conversation_id]} " \
+                   "result_type=#{result.class} policy=retain_history")
+          false
         end
 
         # Heuristic: distill a single tool-result message to a compact summary.
@@ -307,43 +356,36 @@ module Legion
           end
         end
 
-        def store_curated(conversation_id, curated_messages)
-          curated_count = 0
-          curated_messages.each_with_index do |msg, index|
+        def store_curated(curated_messages:, generation:)
+          rows = curated_messages.each_with_index.filter_map do |msg, index|
             next unless msg[:curated]
 
-            Inference::Conversation.append(
-              conversation_id,
+            {
               role:        CURATED_KEY,
               content:     Legion::JSON.dump(curated_message_payload(msg, index)),
               source_id:   msg[:id],
               source_seq:  msg[:seq],
               source_role: msg[:role]
-            )
-            curated_count += 1
+            }
           end
-
-          Inference::Conversation.append(
-            conversation_id,
+          rows << {
             role:            CURATED_KEY,
-            content:         Legion::JSON.dump(type: 'curation_marker', curated_count: curated_count),
+            content:         Legion::JSON.dump(type: 'curation_marker', curated_count: rows.size),
             curation_marker: true,
-            curated_count:   curated_count
+            curated_count:   rows.size
+          }
+          stored = Legion::LLM::Inference::Conversation.append_internal_batch(
+            conversation_id: @conversation_id, generation: generation, messages: rows
           )
-        rescue StandardError => e
-          handle_exception(e, level: :warn)
+          log.debug "[llm][curator] action=discard conversation_id=#{@conversation_id} reason=stale_generation" unless stored
+          stored
         end
 
-        def load_curated(conversation_id)
-          return nil unless Inference::Conversation.conversation_exists?(conversation_id)
-
-          # Use raw_messages so CURATED_ROLE entries are visible even though they
-          # are filtered out of the public-facing Conversation#messages array.
-          raw = Inference::Conversation.raw_messages(conversation_id)
-          curated_entries = raw.select { |m| m[:role] == CURATED_KEY }
+        def load_curated(raw_messages:)
+          curated_entries = raw_messages.select { |m| m[:role] == CURATED_KEY }
           return nil if curated_entries.empty?
 
-          regular = raw.reject { |m| [CURATED_KEY, Inference::Conversation::METADATA_ROLE].include?(m[:role]) }
+          regular = raw_messages.reject { |m| [CURATED_KEY, Legion::LLM::Inference::Conversation::METADATA_ROLE].include?(m[:role]) }
           summaries = normalized_curated_summaries(curated_entries)
           if summaries.empty?
             apply_curation_pipeline(regular)
@@ -402,52 +444,22 @@ module Legion
           messages
         end
 
-        def archive_conversation_history(messages, conversation_id:)
-          payload = archived_history_payload(messages, conversation_id: conversation_id)
-          return false if payload[:content].empty?
+        def archive_backend
+          %i[local facade runner].find { |backend| archive_backend_available?(backend: backend) }
+        end
 
-          result = if defined?(::Legion::Apollo::Local) && ::Legion::Apollo::Local.started?
-                     ::Legion::Apollo::Local.ingest(
-                       content:        payload[:content],
-                       tags:           payload[:tags],
-                       source_channel: 'llm_context_curator',
-                       confidence:     0.75,
-                       metadata:       payload[:metadata]
-                     )
-                   elsif defined?(::Legion::Apollo) && ::Legion::Apollo.respond_to?(:ingest)
-                     ::Legion::Apollo.ingest(
-                       content:          payload[:content],
-                       content_type:     'conversation_turn',
-                       tags:             payload[:tags],
-                       source_channel:   'llm_context_curator',
-                       knowledge_domain: 'conversation_history',
-                       context:          payload[:metadata]
-                     )
-                   elsif defined?(::Legion::Extensions::Apollo::Runners::Knowledge) &&
-                         ::Legion::Extensions::Apollo::Runners::Knowledge.respond_to?(:handle_ingest)
-                     ::Legion::Extensions::Apollo::Runners::Knowledge.handle_ingest(
-                       content:          payload[:content],
-                       content_type:     'conversation_turn',
-                       tags:             payload[:tags],
-                       source_agent:     'legion-llm',
-                       source_channel:   'llm_context_curator',
-                       knowledge_domain: 'conversation_history',
-                       context:          payload[:metadata]
-                     )
-                   else
-                     log.debug("[llm][context_curator] action=drop_and_archive.skipped reason=apollo_unavailable conversation_id=#{conversation_id}")
-                     return false
-                   end
-
-          return true if archive_persisted?(result)
-
-          log.warn("[llm][context_curator] action=archive_unconfirmed conversation_id=#{conversation_id} " \
-                   "result_type=#{result.class} policy=retain_history")
-          false
-        rescue StandardError => e
-          handle_exception(e, level: :warn, operation: 'llm.context_curator.archive_conversation_history',
-                              conversation_id: conversation_id)
-          false
+        def archive_backend_available?(backend:)
+          case backend
+          when :local
+            defined?(::Legion::Apollo::Local) && ::Legion::Apollo::Local.started?
+          when :facade
+            defined?(::Legion::Apollo) && ::Legion::Apollo.respond_to?(:ingest)
+          when :runner
+            defined?(::Legion::Extensions::Apollo::Runners::Knowledge) &&
+              ::Legion::Extensions::Apollo::Runners::Knowledge.respond_to?(:handle_ingest)
+          else
+            raise ArgumentError, "unknown archive backend: #{backend.inspect}"
+          end
         end
 
         def archive_persisted?(result)
@@ -529,14 +541,12 @@ module Legion
         end
 
         def substitute_curated_summaries(messages, summaries)
-          by_id       = summary_index(summaries, :source_id)
-          by_seq      = summary_index(summaries, :source_seq) { |summary| summary_key(summary[:source_role], summary[:source_seq]) }
-          by_original = summary_index(summaries, :original_hash) { |summary| summary_key(summary[:source_role], summary[:original_hash]) }
+          by_id = summaries.each_with_object({}) do |summary, index|
+            index[summary[:source_id]] = summary if summary[:source_id]
+          end
 
           messages.map do |msg|
-            summary = by_id[msg[:id]] ||
-                      by_seq[summary_key(msg[:role], msg[:seq])] ||
-                      by_original[summary_key(msg[:role], content_digest(msg[:content]))]
+            summary = by_id[msg[:id]]
             next msg unless summary
 
             msg.merge(
@@ -545,19 +555,6 @@ module Legion
               original_content: summary[:original_content] || msg[:content]
             )
           end
-        end
-
-        def summary_index(summaries, field)
-          summaries.each_with_object({}) do |summary, index|
-            next unless summary[field]
-
-            key = block_given? ? yield(summary) : summary[field]
-            index[key] = summary
-          end
-        end
-
-        def summary_key(role, value)
-          [role.to_s, value]
         end
 
         def content_digest(content)

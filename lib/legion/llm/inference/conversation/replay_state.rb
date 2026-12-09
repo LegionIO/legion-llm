@@ -1,0 +1,434 @@
+# frozen_string_literal: true
+
+require 'digest'
+require 'legion/json'
+require 'legion/logging/helper'
+require 'legion/extensions/llm/canonical'
+
+module Legion
+  module LLM
+    module Inference
+      module Conversation
+        class ReplayState
+          include Legion::Logging::Helper
+
+          attr_reader :entries
+
+          class << self
+            def signature(message:, **)
+              raise ArgumentError, 'replay requires a Canonical::Message' unless message.is_a?(Legion::Extensions::Llm::Canonical::Message)
+
+              signature_fields(role: message.role, content: message.content, name: message.name,
+                               tool_call_id: message.tool_call_id, tool_calls: message.tool_calls)
+            end
+
+            def legacy_signature(attributes:, **)
+              raise ArgumentError, 'legacy message attributes must be a Hash' unless attributes.is_a?(Hash)
+
+              role = attributes[:role]
+              content = attributes[:content]
+              calls = attributes[:tool_calls]
+              return nil unless Legion::Extensions::Llm::Canonical::Message::ROLES.any? { |value| role == value || role == value.to_s }
+              return nil unless canonical_content?(content: content)
+              return nil unless legacy_value?(value: content_projection(content: content), ancestors: {}.compare_by_identity)
+              return nil unless calls.nil? || (calls.is_a?(Array) && calls.all? { |call| legacy_tool_call?(call: call) })
+              return nil unless [attributes[:name], attributes[:tool_call_id]].all? { |value| value.nil? || value.is_a?(String) }
+
+              signature_fields(role: role, content: content, name: attributes[:name],
+                               tool_call_id: attributes[:tool_call_id], tool_calls: calls)
+            end
+
+            private
+
+            def canonical_content?(content:)
+              content.nil? || content.is_a?(String) || content.is_a?(Legion::Extensions::Llm::Canonical::ContentBlock) ||
+                (content.is_a?(Array) && content.all?(Legion::Extensions::Llm::Canonical::ContentBlock))
+            end
+
+            def signature_fields(role:, content:, name:, tool_call_id:, tool_calls:)
+              raise ArgumentError, 'invalid canonical role' unless Legion::Extensions::Llm::Canonical::Message::ROLES.any? { |value| role == value || role == value.to_s }
+              raise ArgumentError, 'canonical name and tool_call_id must be Strings or nil' unless [name, tool_call_id].all? { |value| value.nil? || value.is_a?(String) }
+              raise ArgumentError, 'canonical tool_calls must be an Array or nil' unless tool_calls.nil? || tool_calls.is_a?(Array)
+
+              calls = (tool_calls || []).map { |call| tool_call_projection(call: call) }
+              fields = { role: role.to_s, content: content_projection(content: content), name: name,
+                         tool_call_id: tool_call_id, tool_calls: calls }
+              Digest::SHA256.hexdigest(Legion::JSON.dump(normalize(value: fields, ancestors: {}.compare_by_identity))).freeze
+            end
+
+            def legacy_tool_call?(call:)
+              return false unless call.is_a?(Legion::Extensions::Llm::Canonical::ToolCall)
+
+              call.id.is_a?(String) && call.name.is_a?(String) && call.arguments.is_a?(Hash) &&
+                legacy_value?(value: call.arguments, ancestors: {}.compare_by_identity)
+            end
+
+            def tool_call_projection(call:)
+              unless call.is_a?(Legion::Extensions::Llm::Canonical::ToolCall) && call.id.is_a?(String) &&
+                     call.name.is_a?(String) && call.arguments.is_a?(Hash)
+                raise ArgumentError, 'invalid canonical tool call'
+              end
+
+              { id: call.id, name: call.name, arguments: call.arguments }
+            end
+
+            def content_projection(content:)
+              raise ArgumentError, 'invalid canonical content' unless canonical_content?(content: content)
+              return content if content.nil? || content.is_a?(String)
+
+              blocks = content.is_a?(Array) ? content : [content]
+              projections = blocks.map do |block|
+                block.members.each_with_object({}) do |member, fields|
+                  next if member == :cache_control
+
+                  value = block.public_send(member)
+                  next if value.nil? || (member == :metadata && value == {})
+
+                  fields[member] = value
+                end
+              end
+              if projections.all? { |fields| fields[:type] == :text && fields[:text].is_a?(String) && (fields.keys - %i[type text]).empty? }
+                projections.map { |fields| fields[:text] }.join
+              else
+                projections
+              end
+            end
+
+            def legacy_value?(value:, ancestors:)
+              case value
+              when Hash
+                return false if ancestors.key?(value)
+
+                ancestors[value] = true
+                begin
+                  keys = value.keys
+                  valid_keys = keys.all? { |key| key.is_a?(String) || key.is_a?(Symbol) }
+                  normalized_keys = keys.map(&:to_s)
+                  valid_keys && normalized_keys.uniq.size == normalized_keys.size &&
+                    value.all? { |key, item| legacy_value?(value: key.to_s, ancestors:) && legacy_value?(value: item, ancestors:) }
+                ensure
+                  ancestors.delete(value)
+                end
+              when Array
+                return false if ancestors.key?(value)
+
+                ancestors[value] = true
+                begin
+                  value.all? { |item| legacy_value?(value: item, ancestors:) }
+                ensure
+                  ancestors.delete(value)
+                end
+              when String, Integer, TrueClass, FalseClass, NilClass, Symbol
+                true
+              when Float
+                value.finite?
+              else
+                false
+              end
+            end
+
+            def normalize(value:, ancestors:)
+              case value
+              when Hash, Array
+                raise ArgumentError, 'cyclic canonical data' if ancestors.key?(value)
+
+                ancestors[value] = true
+                begin
+                  value.is_a?(Hash) ? normalize_hash(value: value, ancestors: ancestors) : value.map { |item| normalize(value: item, ancestors: ancestors) }
+                ensure
+                  ancestors.delete(value)
+                end
+              when String, Integer, TrueClass, FalseClass, NilClass
+                value
+              when Symbol
+                value.to_s
+              when Float
+                raise ArgumentError, 'nonfinite canonical number' unless value.finite?
+
+                value
+              else
+                raise ArgumentError, "unsupported canonical value: #{value.class}"
+              end
+            end
+
+            def normalize_hash(value:, ancestors:)
+              normalized = {}
+              value.each do |key, item|
+                raise ArgumentError, 'canonical object keys must be Strings or Symbols' unless key.is_a?(String) || key.is_a?(Symbol)
+
+                key = key.to_s
+                raise ArgumentError, "conflicting canonical key: #{key}" if normalized.key?(key)
+
+                normalized[key] = normalize(value: item, ancestors: ancestors)
+              end
+              normalized.keys.sort.to_h { |key| [key, normalized.fetch(key)] }
+            end
+          end
+
+          def initialize(entries: [], **)
+            raise ArgumentError, 'journal entries must be an Array' unless entries.is_a?(Array)
+
+            @by_id = {}
+            @signature_positions = {}
+            @entries = entries.map do |entry|
+              unless entry.is_a?(Hash) && entry[:message_id].is_a?(String) &&
+                     (entry[:signature].nil? ? entry[:origin] == :opaque : entry[:signature].is_a?(String) && %i[input generated opaque].include?(entry[:origin]))
+                raise ArgumentError, 'invalid replay binding'
+              end
+              raise ArgumentError, 'duplicate replay message ID' if @by_id.key?(entry[:message_id])
+
+              binding = { message_id: entry[:message_id].dup.freeze, signature: entry[:signature]&.dup&.freeze,
+                          origin: entry[:origin] }.freeze
+              (@signature_positions[binding[:signature]] ||= []) << @by_id.size if binding[:signature]
+              @by_id[binding[:message_id]] = binding
+            end.freeze
+            @by_id.freeze
+            @signature_positions.each_value(&:freeze)
+            @signature_positions.freeze
+            freeze
+          end
+
+          def binding_for(message_id:, **)
+            @by_id[message_id]
+          end
+
+          def align(signatures:, **)
+            raise ArgumentError, 'incoming signatures must be an Array of Strings or nil' unless signatures.is_a?(Array) && signatures.all? { |value| value.nil? || value.is_a?(String) }
+            return [] if signatures.size < 2
+
+            pairs = []
+            prefix = 0
+            while prefix < signatures.size && prefix < entries.size && matching?(signature: signatures[prefix], journal_index: prefix)
+              pairs << [prefix, prefix]
+              prefix += 1
+            end
+            return pairs if prefix == signatures.size
+
+            suffix = rightmost_subsequence(signatures: signatures, start: prefix)
+            if suffix
+              pairs.concat(suffix)
+            else
+              align_ranges(signatures: signatures, incoming_start: prefix, incoming_end: signatures.size,
+                           journal_start: prefix, journal_end: entries.size, pairs: pairs)
+            end
+            pairs
+          end
+
+          def merge(input_bindings:, matches:, generated_bindings:, **)
+            raise ArgumentError, 'merge bindings and matches must be Arrays' unless input_bindings.is_a?(Array) && matches.is_a?(Array) && generated_bindings.is_a?(Array)
+
+            input_bindings.each { |binding| validate_binding!(binding: binding) }
+            generated_bindings.each { |binding| validate_binding!(binding: binding) }
+
+            normalized_matches = matches.map do |pair|
+              raise ArgumentError, 'invalid replay match' unless pair.is_a?(Array) && pair.size == 2 && pair.all?(Integer)
+
+              pair
+            end
+            merged = []
+            input_index = 0
+            journal_index = 0
+            normalized_matches.each do |incoming, existing|
+              unless incoming >= input_index && incoming < input_bindings.size && existing >= journal_index && existing < entries.size &&
+                     input_bindings[incoming] == entries[existing] && entries[existing][:signature]
+                raise ArgumentError, 'unordered or inconsistent replay match'
+              end
+
+              while journal_index < existing
+                merged << entries[journal_index]
+                journal_index += 1
+              end
+              while input_index < incoming
+                merged << input_bindings[input_index]
+                input_index += 1
+              end
+              merged << entries[existing]
+              input_index += 1
+              journal_index += 1
+            end
+            if normalized_matches.empty? || input_index < input_bindings.size
+              while journal_index < entries.size
+                merged << entries[journal_index]
+                journal_index += 1
+              end
+              while input_index < input_bindings.size
+                merged << input_bindings[input_index]
+                input_index += 1
+              end
+              merged.concat(generated_bindings)
+            else
+              merged.concat(generated_bindings)
+              while journal_index < entries.size
+                merged << entries[journal_index]
+                journal_index += 1
+              end
+            end
+            self.class.new(entries: merged)
+          end
+
+          private
+
+          def validate_binding!(binding:)
+            unless binding.is_a?(Hash) && binding[:message_id].is_a?(String) &&
+                   (binding[:signature].nil? ? binding[:origin] == :opaque : binding[:signature].is_a?(String) && %i[input generated opaque].include?(binding[:origin]))
+              raise ArgumentError, 'invalid replay binding'
+            end
+          end
+
+          def matching?(signature:, journal_index:)
+            !signature.nil? && signature == entries[journal_index][:signature]
+          end
+
+          def rightmost_subsequence(signatures:, start:)
+            pairs = []
+            journal = entries.size - 1
+            (signatures.size - 1).downto(start) do |incoming|
+              positions = @signature_positions[signatures[incoming]]
+              next unless positions && positions.last >= start
+
+              journal -= 1 while journal >= start && !matching?(signature: signatures[incoming], journal_index: journal)
+              return nil if journal < start
+
+              pairs << [incoming, journal]
+              journal -= 1
+            end
+            # Every eligible input matched: largest-split Hirschberg chooses this same rightmost embedding.
+            pairs.reverse!
+          end
+
+          def align_ranges(signatures:, incoming_start:, incoming_end:, journal_start:, journal_end:, pairs:)
+            return if incoming_start >= incoming_end || journal_start >= journal_end
+
+            if incoming_end - incoming_start == 1
+              (journal_end - 1).downto(journal_start) do |index|
+                next unless matching?(signature: signatures[incoming_start], journal_index: index)
+
+                pairs << [incoming_start, index]
+                break
+              end
+              return
+            end
+
+            midpoint = (incoming_start + incoming_end) / 2
+            split = journal_split(signatures: signatures, incoming_start: incoming_start, incoming_end: incoming_end,
+                                  midpoint: midpoint, journal_start: journal_start, journal_end: journal_end)
+            align_ranges(signatures: signatures, incoming_start: incoming_start, incoming_end: midpoint,
+                         journal_start: journal_start, journal_end: split, pairs: pairs)
+            align_ranges(signatures: signatures, incoming_start: midpoint, incoming_end: incoming_end,
+                         journal_start: split, journal_end: journal_end, pairs: pairs)
+          end
+
+          def journal_split(signatures:, incoming_start:, incoming_end:, midpoint:, journal_start:, journal_end:)
+            forward = lcs_lengths(signatures: signatures, incoming_start: incoming_start, incoming_end: midpoint,
+                                  journal_start: journal_start, journal_end: journal_end, reverse: false)
+            backward = lcs_lengths(signatures: signatures, incoming_start: midpoint, incoming_end: incoming_end,
+                                   journal_start: journal_start, journal_end: journal_end, reverse: true)
+            width = journal_end - journal_start
+            best = -1
+            split = 0
+            (0..width).each do |offset|
+              score = forward[offset] + backward[width - offset]
+              next if score < best
+
+              best = score
+              split = offset
+            end
+            journal_start + split
+          end
+
+          def lcs_lengths(signatures:, incoming_start:, incoming_end:, journal_start:, journal_end:, reverse:)
+            height = incoming_end - incoming_start
+            width = journal_end - journal_start
+            match_ranges = {}
+            match_count = 0
+            incoming_start.upto(incoming_end - 1) do |incoming|
+              signature = signatures[incoming]
+              positions = @signature_positions[signature]
+              next unless positions
+
+              range = match_ranges[signature] ||= [
+                positions,
+                positions.bsearch_index { |index| index >= journal_start } || positions.size,
+                positions.bsearch_index { |index| index >= journal_end } || positions.size
+              ]
+              match_count += range[2] - range[1]
+            end
+
+            if ((match_count + width) * width.bit_length) + height < height * width
+              sparse_lcs_lengths(signatures: signatures, incoming_start: incoming_start, incoming_end: incoming_end,
+                                 journal_start: journal_start, journal_end: journal_end, reverse: reverse, match_ranges: match_ranges)
+            else
+              dense_lcs_lengths(signatures: signatures, incoming_start: incoming_start, incoming_end: incoming_end,
+                                journal_start: journal_start, journal_end: journal_end, reverse: reverse)
+            end
+          end
+
+          def sparse_lcs_lengths(signatures:, incoming_start:, incoming_end:, journal_start:, journal_end:, reverse:, match_ranges:)
+            width = journal_end - journal_start
+            tree = Array.new(width + 1, 0)
+            (incoming_end - incoming_start).times do |step|
+              incoming = reverse ? incoming_end - step - 1 : incoming_start + step
+              range = match_ranges[signatures[incoming]]
+              next unless range
+
+              positions, first, after = range
+              # Descending traversal prevents a single incoming occurrence from extending itself.
+              if reverse
+                first.upto(after - 1) do |index|
+                  offset = journal_end - positions[index] - 1
+                  sparse_lcs_update(tree: tree, index: offset + 1)
+                end
+              else
+                (after - first - 1).downto(0) do |reverse_index|
+                  offset = positions[first + reverse_index] - journal_start
+                  sparse_lcs_update(tree: tree, index: offset + 1)
+                end
+              end
+            end
+
+            Array.new(width + 1) do |offset|
+              sparse_lcs_query(tree: tree, index: offset)
+            end
+          end
+
+          def sparse_lcs_update(tree:, index:)
+            value = sparse_lcs_query(tree: tree, index: index - 1) + 1
+            while index < tree.size
+              tree[index] = value if tree[index] < value
+              index += index & -index
+            end
+          end
+
+          def sparse_lcs_query(tree:, index:)
+            value = 0
+            while index.positive?
+              value = tree[index] if tree[index] > value
+              index -= index & -index
+            end
+            value
+          end
+
+          def dense_lcs_lengths(signatures:, incoming_start:, incoming_end:, journal_start:, journal_end:, reverse:)
+            width = journal_end - journal_start
+            previous = Array.new(width + 1, 0)
+            current = Array.new(width + 1, 0)
+            (incoming_end - incoming_start).times do |step|
+              incoming = reverse ? incoming_end - step - 1 : incoming_start + step
+              current[0] = 0
+              1.upto(width) do |offset|
+                journal = reverse ? journal_end - offset : journal_start + offset - 1
+                current[offset] = if matching?(signature: signatures[incoming], journal_index: journal)
+                                    previous[offset - 1] + 1
+                                  else
+                                    [previous[offset], current[offset - 1]].max
+                                  end
+              end
+              previous, current = current, previous
+            end
+            previous
+          end
+        end
+      end
+    end
+  end
+end

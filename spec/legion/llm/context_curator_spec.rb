@@ -28,15 +28,18 @@ RSpec.describe Legion::LLM::Context::Curator do
     before { Legion::Settings[:llm][:context_curation][:enabled] = false }
 
     it 'curate_turn returns nil without spawning a thread' do
+      Legion::LLM::Inference::Conversation.append(conversation_id, role: :user, content: 'seed')
+      generation = Legion::LLM::Inference::Conversation.with_history_snapshot(conversation_id: conversation_id, &:generation)
       allow(Thread).to receive(:new)
       result = curator.curate_turn(turn_messages:      [{ role: :user, content: 'hi' }],
-                                   assistant_response: 'hello')
+                                   assistant_response: 'hello',
+                                   generation:         generation)
       expect(result).to be_nil
       expect(Thread).not_to have_received(:new)
     end
 
     it 'curated_messages returns nil' do
-      expect(curator.curated_messages).to be_nil
+      expect(curator.curated_messages(raw_messages: [])).to be_nil
     end
   end
 
@@ -475,9 +478,10 @@ RSpec.describe Legion::LLM::Context::Curator do
 
   describe 'stored curation records' do
     it 'stores a marker when a curation pass does not modify any messages' do
-      curator.send(:store_curated, conversation_id, [{ role: :user, content: 'short message' }])
+      snapshot = Legion::LLM::Inference::Conversation.with_history_snapshot(conversation_id: conversation_id, create: true) { |view| view }
+      curator.send(:store_curated, curated_messages: [{ role: :user, content: 'short message' }],
+                                   generation:       snapshot.generation)
 
-      # CURATED_KEY entries are internal bookkeeping — use raw_messages to inspect them.
       curated_entries = Legion::LLM::Inference::Conversation.raw_messages(conversation_id)
                                                             .select { |msg| msg[:role] == described_class::CURATED_KEY }
       expect(curated_entries.size).to eq(1)
@@ -487,42 +491,82 @@ RSpec.describe Legion::LLM::Context::Curator do
 
     it 'uses stored curated summaries instead of the original verbose message content' do
       original = Legion::LLM::Inference::Conversation.append(
-        conversation_id,
-        role:    :tool,
-        content: 'verbose payload ' * 100
+        conversation_id, role: :tool, content: 'verbose payload ' * 100
       )
+      snapshot = Legion::LLM::Inference::Conversation.with_history_snapshot(conversation_id: conversation_id) { |view| view }
       curator.send(
         :store_curated,
-        conversation_id,
-        [
+        curated_messages: [
           original.merge(
             content:          'stored compact summary',
             original_content: original[:content],
             curated:          true
           )
-        ]
+        ],
+        generation:       snapshot.generation
       )
 
-      result = curator.curated_messages
+      raw = Legion::LLM::Inference::Conversation.raw_messages(conversation_id)
+      result = curator.curated_messages(raw_messages: raw)
 
       expect(result.map { |msg| msg[:content] }).to include('stored compact summary')
       expect(result.map { |msg| msg[:content] }).not_to include(original[:content])
+    end
+
+    it 'uses only source IDs when substituting summaries' do
+      first = Legion::LLM::Inference::Conversation.append(
+        conversation_id, role: :tool, content: 'same tool output'
+      )
+      second = Legion::LLM::Inference::Conversation.append(
+        conversation_id, role: :tool, content: 'same tool output'
+      )
+      generation = Legion::LLM::Inference::Conversation.with_history_snapshot(conversation_id: conversation_id, &:generation)
+      summary = {
+        role:    :__curated__,
+        content: Legion::JSON.dump(
+          type: :curated_message, content: 'summary for first', original_content: first[:content],
+          source_id: first[:id], source_seq: second[:seq], source_role: :tool
+        )
+      }
+      Legion::LLM::Inference::Conversation.append_internal_batch(
+        conversation_id: conversation_id, generation: generation, messages: [summary]
+      )
+      raw = Legion::LLM::Inference::Conversation.raw_messages(conversation_id)
+      result = curator.curated_messages(raw_messages: raw)
+
+      expect(result.find { |msg| msg[:id] == first[:id] }[:content]).to eq('summary for first')
+      expect(result.find { |msg| msg[:id] == second[:id] }[:content]).to eq('same tool output')
+    end
+
+    it 'does not substitute an equal tool message when its source ID is absent' do
+      first = Legion::LLM::Inference::Conversation.append(conversation_id, role: :tool, content: 'same tool output')
+      snapshot = Legion::LLM::Inference::Conversation.with_history_snapshot(conversation_id: conversation_id) { |view| view }
+      summary = first.merge(id: 'missing-source', content: 'summary for another occurrence',
+                            original_content: first[:content], curated: true)
+      curator.send(:store_curated, curated_messages: [summary], generation: snapshot.generation)
+      raw = Legion::LLM::Inference::Conversation.raw_messages(conversation_id)
+      result = curator.curated_messages(raw_messages: raw)
+
+      expect(result.find { |msg| msg[:id] == first[:id] }[:content]).to eq(first[:content])
     end
 
     it 'runs structural curation when a marker exists without per-message summaries' do
       content = 'This is a longer duplicate message about a configuration problem in Legion'
       Legion::LLM::Inference::Conversation.append(conversation_id, role: :user, content: content)
       Legion::LLM::Inference::Conversation.append(conversation_id, role: :user, content: content)
-      curator.send(:store_curated, conversation_id, [{ role: :user, content: 'short message' }])
+      snapshot = Legion::LLM::Inference::Conversation.with_history_snapshot(conversation_id: conversation_id) { |view| view }
+      curator.send(:store_curated, curated_messages: [{ role: :user, content: 'short message' }],
+                                   generation:       snapshot.generation)
 
-      result = curator.curated_messages
+      raw = Legion::LLM::Inference::Conversation.raw_messages(conversation_id)
+      result = curator.curated_messages(raw_messages: raw)
 
       expect(result.count { |msg| msg[:role] == :user && msg[:content] == content }).to eq(1)
     end
   end
 
-  describe '#drop_and_archive' do
-    it 'archives dropped conversation turns to Apollo and returns the retained tail' do
+  describe '#prepare_archive and #persist_archive' do
+    it 'prepares and persists dropped conversation turns to Apollo' do
       ingested = []
       apollo_local = Module.new do
         define_singleton_method(:started?) { true }
@@ -533,8 +577,7 @@ RSpec.describe Legion::LLM::Context::Curator do
       end
       stub_const('Legion::Apollo::Local', apollo_local)
       Legion::Settings[:llm][:context_curation] = Legion::Settings[:llm][:context_curation].merge(
-        target_context_tokens:   5,
-        archive_preserve_recent: 1
+        archive_dropped_turns: true, target_context_tokens: 5, archive_preserve_recent: 1
       )
 
       messages = [
@@ -543,9 +586,10 @@ RSpec.describe Legion::LLM::Context::Curator do
         { seq: 3, role: :user, content: 'new question' }
       ]
 
-      retained = curator.drop_and_archive(messages, conversation_id: conversation_id)
-
-      expect(retained.map { |msg| msg[:seq] }).to eq([3])
+      plan = curator.prepare_archive(messages: messages, conversation_id: conversation_id)
+      expect(plan.keys).to contain_exactly(:retained_messages, :dropped_messages, :backend, :payload, :accounting)
+      expect(plan[:retained_messages].map { |msg| msg[:seq] }).to eq([3])
+      expect(curator.persist_archive(payload: plan[:payload], backend: plan[:backend])).to be true
       expect(ingested.size).to eq(1)
       expect(ingested.first[:tags]).to include('llm_conversation_history', "conversation:#{conversation_id}")
       expect(ingested.first[:content]).to include('old user message', 'old assistant message')
@@ -561,35 +605,40 @@ RSpec.describe Legion::LLM::Context::Curator do
     end
 
     it 'submits work to the async pool without blocking' do
+      Legion::LLM::Inference::Conversation.append(conversation_id, role: :user, content: 'hi')
+      generation = Legion::LLM::Inference::Conversation.with_history_snapshot(conversation_id: conversation_id, &:generation)
       messages = [{ role: :user, content: 'hi' }]
-      expect { curator.curate_turn(turn_messages: messages, assistant_response: 'hello') }.not_to raise_error
+      expect do
+        curator.curate_turn(turn_messages: messages, assistant_response: 'hello', generation: generation)
+      end.not_to raise_error
       expect(Legion::LLM::Inference::Background.shutdown).to be true
     end
 
     it 'never raises even if curation fails internally' do
+      Legion::LLM::Inference::Conversation.append(conversation_id, role: :user, content: 'old question')
+      generation = Legion::LLM::Inference::Conversation.with_history_snapshot(conversation_id: conversation_id, &:generation)
       allow(curator).to receive(:store_curated).and_raise(StandardError, 'storage failure')
       expect do
-        curator.curate_turn(turn_messages: [{ role: :user, content: 'test' }], assistant_response: 'response')
+        curator.curate_turn(turn_messages: [{ role: :user, content: 'test' }],
+                            assistant_response: 'response', generation: generation)
         expect(Legion::LLM::Inference::Background.shutdown).to be true
       end.not_to raise_error
     end
   end
 
-  # --- curated cache invalidation ---
+  describe 'snapshot-driven curation' do
+    it 'does not retain curated results from another raw snapshot' do
+      first = Legion::LLM::Inference::Conversation.append(
+        conversation_id, role: :tool, content: 'first ' * 100
+      )
+      first_snapshot = Legion::LLM::Inference::Conversation.raw_messages(conversation_id)
+      curator.send(:store_curated,
+                   curated_messages: [first.merge(content: 'first summary', original_content: first[:content], curated: true)],
+                   generation:       Legion::LLM::Inference::Conversation.with_history_snapshot(conversation_id: conversation_id, &:generation))
+      second_snapshot = Legion::LLM::Inference::Conversation.raw_messages(conversation_id)
 
-  describe 'cache invalidation after async curation' do
-    after do
-      expect(Legion::LLM::Inference::Background.shutdown).to be true
-      Legion::LLM::Inference::Background.start
-    end
-
-    it 'clears @curated_messages after async work completes' do
-      curator.instance_variable_set(:@curated_messages, [{ role: :user, content: 'stale' }])
-
-      curator.curate_turn(turn_messages: [{ role: :user, content: 'msg' }], assistant_response: 'resp')
-      expect(Legion::LLM::Inference::Background.shutdown).to be true
-
-      expect(curator.instance_variable_get(:@curated_messages)).to be_nil
+      expect(curator.curated_messages(raw_messages: first_snapshot)).to be_nil
+      expect(curator.curated_messages(raw_messages: second_snapshot)).to include(hash_including(content: 'first summary'))
     end
   end
 

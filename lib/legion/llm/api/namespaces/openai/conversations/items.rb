@@ -139,8 +139,7 @@ module Legion
                                                       type: 'invalid_request_error', code: 'conversation_not_found' } })
                   end
 
-                  msgs = Inference::Conversation.raw_messages(conv_id)
-                  msg  = msgs.find { |m| m[:id] == item_id }
+                  msg = Legion::LLM::Inference::Conversation.tombstone_item(conversation_id: conv_id, item_id: item_id)
 
                   unless msg
                     halt 404, { 'Content-Type' => 'application/json' },
@@ -148,8 +147,6 @@ module Legion
                                                       type: 'invalid_request_error', code: 'item_not_found' } })
                   end
 
-                  # Tombstone: mark deleted; item stays in chain but hidden from normal list
-                  msg[:__deleted__] = true
                   log.debug("[llm][api][openai][items] action=delete item_id=#{item_id}")
 
                   content_type :json

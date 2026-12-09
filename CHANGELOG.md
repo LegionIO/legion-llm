@@ -1,5 +1,21 @@
 # Legion LLM Changelog
 
+## [0.16.41] - 2026-12-08
+
+### Fixed
+- Reconcile full, suffix, mixed, compacted, and reordered client histories against a lifetime occurrence journal before appending. Preserve repeated messages, canonical tool identities, and the existing text-only storage projection. Fixes #214.
+- Commit compaction and archival projections without losing concurrent messages or internal records. Retry uncertain acknowledgments with frozen payloads and coverage; publish confirmation interruption-safely and finish local cleanup before bookkeeping. Fixes #207.
+- Fence delayed curation by conversation generation and substitute summaries only by source UUID. Preserve parent/group ordering, branch identity, tombstone visibility, and active records under LRU pressure.
+- Pin sticky and skill-state readers through reset/recreation. Reuse the active lease for same-record nested reads/appends, defer their LRU bookkeeping, and reject nested maintenance while allowing child-conversation writes.
+- Isolate escaping failures at the optional archive backend boundary without suppressing owner invariants or acknowledgment-parser defects. Keep optional curation admission failures nonfatal after the provider response and conversation turn have been stored.
+- Default native and public Ruby delivery to replay for full-history callers such as `legion chat` and Kai. Preserve every explicit delta, including repeated system/user and multi-user turns, without leaking delivery intent into provider parameters.
+- Keep requests moving behind another request's maintenance owner using an immutable read-only view, without repeating optional LLM summarization. Move alignment outside the payload monitor and accelerate changed-prefix/sparse replay without changing deterministic matching.
+- Continue independent compaction while an archive is unconfirmed or disabled. Confirm only the original frozen coverage without resurrecting superseded retained rows or dropping unarchived/current messages.
+- Combine dispatch enrichment with caller instructions in one leading system message without flattening annotated/media blocks or mutating caller input; unsupported provider shapes remain explicit errors. Correct the legacy Anthropic tool-definition lookup exposed by compatibility coverage.
+- Add replay, snapshot, lifecycle, interruption, and real SQLite regression coverage across Chat Completions, Responses, Messages, namespaced native inference, and public Ruby calls in synchronous and streaming modes. Existing live E2Es remain unchanged.
+- Render namespaced native streaming text/thinking from canonical chunk deltas instead of leaking chunk inspection strings. Keep thinking opt-in and separate from response text.
+- Translate namespaced native tool-history envelopes and JSON arguments at ingress, so client tool results can resume inference and replay without duplicating prior calls.
+
 ## [0.16.40] - 2026-12-04
 
 ### Fixed

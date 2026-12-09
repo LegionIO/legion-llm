@@ -78,6 +78,7 @@ module Legion
               metadata:        {
                 client_model:      body[:model],
                 anthropic_version: body[:anthropic_version],
+                history_mode:      :replay,
                 tier:              env['HTTP_X_LEGION_TIER'],
                 routing_explicit:  legion_routing_explicit_from_env(env),
                 external_refs:     external_refs
@@ -125,7 +126,8 @@ module Legion
               metadata:        canonical_request.metadata
             }
 
-            apply_canonical_params_to_inference(request_kwargs, canonical_request.params)
+            apply_canonical_params_to_inference(request_kwargs, canonical_request.params,
+                                                canonical_metadata: canonical_request.metadata)
 
             Legion::LLM::Inference::Request.build(**request_kwargs)
           end

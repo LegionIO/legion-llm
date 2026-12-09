@@ -242,40 +242,64 @@ RSpec.describe Legion::LLM::Inference::Background do
       conversations.append('retained', role: :user, content: 'first question')
       conversations.append('retained', role: :assistant, content: 'first answer')
       before = conversations.raw_messages('retained')
+      generation = conversations.with_history_snapshot(conversation_id: 'retained', &:generation)
       curator = Legion::LLM::Context::Curator.new(conversation_id: 'retained')
-      expect(curator.curate_turn(turn_messages: [], assistant_response: nil)).to be false
+      expect(curator.curate_turn(turn_messages: [], assistant_response: nil, generation: generation)).to be false
       expect(conversations.raw_messages('retained')).to eq(before)
-      expect(curator.curated_messages).to be_nil
+      expect(curator.curated_messages(raw_messages: before)).to be_nil
       release << true
       pool.shutdown
       replacement = described_class.new
       allow(described_class).to receive(:shared).and_return(replacement)
-      expect(curator.curate_turn(turn_messages: [], assistant_response: nil)).to be true
+      expect(curator.curate_turn(turn_messages: [], assistant_response: nil, generation: generation)).to be true
       expect(replacement.shutdown).to be true
       expect(conversations.messages('retained').map { |message| message[:content] }).to eq(['first question', 'first answer'])
     ensure
       replacement&.shutdown
     end
 
-    it 'coalesces queued curation across curator instances for the same conversation' do
+    it 'discards queued curation from a recreated lifetime' do
       block_worker
-      Legion::Settings[:llm][:context_curation].merge!(enabled: true, preserve_recent_turns: 2)
       conversations = Legion::LLM::Inference::Conversation
-      conversations.append('coalesced', role: :user, content: 'old question')
-      conversations.append('coalesced', role: :assistant, content: 'old answer')
+      conversations.append('recreated', role: :user, content: 'old question')
+      generation = conversations.with_history_snapshot(conversation_id: 'recreated', &:generation)
+      curator = Legion::LLM::Context::Curator.new(conversation_id: 'recreated')
+      expect(curator.curate_turn(turn_messages: [], assistant_response: nil, generation: generation)).to be true
+      conversations.reset!
+      release << true
+      pool.shutdown
+
+      expect(conversations.conversation_exists?('recreated')).to be false
+      expect(conversations.raw_messages('recreated')).to eq([])
+    end
+
+    it 'coalesces queued curation across curator instances and stores the latest source summary' do
+      block_worker
+      Legion::Settings[:llm][:context_curation].merge!(enabled: true, preserve_recent_turns: 2,
+                                                       tool_result_max_chars: 20)
+      conversations = Legion::LLM::Inference::Conversation
+      old_question = conversations.append('coalesced', role: :user, content: 'old question')
+      old_tool = conversations.append('coalesced', role: :tool, content: 'long old tool output ' * 20)
       conversations.append('coalesced', role: :user, content: 'previous question')
       conversations.append('coalesced', role: :assistant, content: 'previous answer')
       conversations.append('coalesced', role: :user, content: 'latest question')
       conversations.append('coalesced', role: :assistant, content: 'latest answer')
+      generation = conversations.with_history_snapshot(conversation_id: 'coalesced', &:generation)
       first = Legion::LLM::Context::Curator.new(conversation_id: 'coalesced')
       latest = Legion::LLM::Context::Curator.new(conversation_id: 'coalesced')
-      expect(first).not_to receive(:store_curated)
-      expect(latest).to receive(:store_curated).with('coalesced', anything)
-      expect(first.curate_turn(turn_messages: [{}], assistant_response: 'older')).to be true
-      expect(latest.curate_turn(turn_messages: [{}], assistant_response: 'latest')).to be true
+      expect(first.curate_turn(turn_messages: [], assistant_response: nil, generation: generation)).to be true
+      expect(latest.curate_turn(turn_messages: [{}], assistant_response: 'latest', generation: generation)).to be true
       release << true
       pool.shutdown
       expect(pool.stats[:coalesced_jobs]).to eq(1)
+
+      entries = conversations.raw_messages('coalesced').select { |message| message[:role] == :__curated__ }
+      summaries = entries.filter_map do |entry|
+        payload = Legion::JSON.parse(entry[:content])
+        payload if (payload[:type] || payload['type']) == 'curated_message'
+      end
+      expect(summaries.count { |summary| (summary[:source_id] || summary['source_id']) == old_tool[:id] }).to eq(1)
+      expect(summaries).not_to include(hash_including(source_id: old_question[:id]))
     end
   end
 end

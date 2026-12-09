@@ -316,11 +316,7 @@ module Legion
           # SSOT dispatch boundary: every SSOT message is canonical before it
           # reaches either dispatch branch (direct callable or fleet wire).
           canonical_messages = Legion::LLM::Inference::Request.canonicalize_messages(messages)
-          folded = if system_text.strip.empty?
-                     canonical_messages
-                   else
-                     fold_system_into_messages(messages: canonical_messages, system: system_text)
-                   end
+          folded = fold_system_into_messages(messages: canonical_messages, system: system_text)
           projected = options.slice(*CONTRACT_OPTION_KEYS)
           params = projected[:params]
           params_class = Legion::Extensions::Llm::Canonical::Params
@@ -334,6 +330,31 @@ module Legion
           params = params.with(**extras) unless extras.empty?
           projected[:params] = effective_dispatch_params(params: params)
           [folded, projected]
+        end
+
+        def fold_system_into_messages(messages:, system:)
+          # Every round projects the unmodified loop input. Keep one system
+          # message without flattening blocks that a provider may reject.
+          systems, dialogue = messages.partition { |message| message.role == :system }
+          contents = systems.map(&:content).compact
+          contents.unshift(system) unless system.strip.empty?
+          return messages if contents.empty?
+
+          content = if contents.all?(String)
+                      contents.join("\n\n")
+                    else
+                      contents.each_with_index.with_object([]) do |(part, index), blocks|
+                        blocks << Legion::Extensions::Llm::Canonical::ContentBlock.text("\n\n") unless index.zero?
+                        case part
+                        when String then blocks << Legion::Extensions::Llm::Canonical::ContentBlock.text(part)
+                        when Array then blocks.concat(part)
+                        else blocks << part
+                        end
+                      end
+                    end
+          first = systems.first
+          merged = first ? first.with(content: content) : Legion::Extensions::Llm::Canonical::Message.build(role: :system, content: content)
+          [merged, *dialogue]
         end
 
         # The request's output allowance remains the routing reservation. Each
@@ -358,16 +379,6 @@ module Legion
             }
           )
           effective == requested ? params : params.with(max_tokens: effective)
-        end
-
-        def fold_system_into_messages(messages:, system:)
-          message_class = Legion::Extensions::Llm::Canonical::Message
-          first = messages.first
-          if first.is_a?(message_class) && first.role.to_s == 'system'
-            [first.with(content: system), *messages[1..]]
-          else
-            [message_class.build(role: :system, content: system), *messages]
-          end
         end
 
         # Fleet response rehydration (0.8.0 E3): the v3 response envelope
