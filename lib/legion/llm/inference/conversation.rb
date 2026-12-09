@@ -131,7 +131,6 @@ module Legion
                   record[:replay_state] = next_state
                 end
               end
-              touch_record(record)
             end
             receipt
           end
@@ -154,7 +153,6 @@ module Legion
                 record[:messages] = (record[:messages] + assign_rows(record:, rows:)).freeze
                 result = true
               end
-              touch_record(record) if result
             end
             result
           end
@@ -205,10 +203,9 @@ module Legion
           end
 
           def read_sticky_state(conversation_id, **)
-            record = lookup_record(conversation_id)
-            return {}.freeze unless record
-
-            record[:write_monitor].synchronize { detached(record[:sticky_state] || {}) }
+            with_record(conversation_id, create: false) do |record|
+              record[:write_monitor].synchronize { detached(record[:sticky_state] || {}) }
+            end || {}.freeze
           end
 
           def write_sticky_state(conversation_id, state, **)
@@ -217,22 +214,19 @@ module Legion
 
               copied = detached(state)
               record[:write_monitor].synchronize { record[:sticky_state] = copied.freeze }
-              touch_record(record)
             end
           end
 
           def set_skill_state(conversation_id, skill_key:, resume_at:, **)
             with_record(conversation_id, create: true) do |record|
               record[:write_monitor].synchronize { record[:skill_state] = detached({ skill_key:, resume_at: }) }
-              touch_record(record)
             end
           end
 
           def skill_state(conversation_id, **)
-            record = lookup_record(conversation_id)
-            return nil unless record
-
-            record[:write_monitor].synchronize { detached(record[:skill_state]) }
+            with_record(conversation_id, create: false) do |record|
+              record[:write_monitor].synchronize { detached(record[:skill_state]) }
+            end
           end
 
           def clear_skill_state(conversation_id, **)
@@ -249,8 +243,9 @@ module Legion
           end
 
           def skill_cancelled?(conversation_id, **)
-            record = lookup_record(conversation_id)
-            record && record[:skill_cancelled] == true
+            with_record(conversation_id, create: false) do |record|
+              record[:write_monitor].synchronize { record[:skill_cancelled] == true }
+            end || false
           end
 
           def clear_cancel_flag(conversation_id, **)
@@ -497,6 +492,9 @@ module Legion
           end
 
           def with_record(conversation_id, create:)
+            lease = Thread.current.thread_variable_get(:legion_llm_history_lease)
+            return yield(lease.record) if lease&.active && lease.record[:conversation_id] == conversation_id
+
             record = nil
             ::Thread.handle_interrupt(::Exception => :never) do
               record = acquire_record(conversation_id, create:)
@@ -524,6 +522,12 @@ module Legion
           end
 
           def with_maintenance(conversation_id, create:)
+            if Thread.current.thread_variable_get(:legion_llm_history_lease)&.active
+              return nil unless create || conversation_exists?(conversation_id)
+
+              raise ReentrantHistoryOperationError.new(operation: :maintenance)
+            end
+
             record = nil
             lease = nil
             locked = false
@@ -536,6 +540,7 @@ module Legion
               locked = true
               record[:maintenance_owner] = Thread.current
               lease = HistoryLease.new(record:)
+              Thread.current.thread_variable_set(:legion_llm_history_lease, lease)
               ::Thread.handle_interrupt(::Exception => :immediate) { yield(record, lease) }
             ensure
               begin
@@ -544,7 +549,10 @@ module Legion
                   commit_archive(snapshot: lease.snapshot, intent_id: intent.operation_id) if intent&.status == :confirmed
                 end
               ensure
-                lease.active = false if lease
+                if lease
+                  lease.active = false
+                  Thread.current.thread_variable_set(:legion_llm_history_lease, nil)
+                end
                 if locked
                   record[:maintenance_owner] = nil
                   record[:maintenance_mutex].unlock
@@ -586,10 +594,6 @@ module Legion
 
           def pinned_by_current_thread?(record)
             record[:pin_owners][Thread.current].positive?
-          end
-
-          def touch_record(record)
-            registry.synchronize { record[:lru_tick] = next_tick if conversations[record[:conversation_id]].equal?(record) }
           end
 
           def evict_if_needed

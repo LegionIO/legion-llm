@@ -269,12 +269,62 @@ RSpec.describe Legion::LLM::Inference::Conversation do
     end
   end
 
+  %i[read_sticky_state skill_state skill_cancelled?].each do |reader|
+    %i[reset recreate].each do |operation|
+      it "H17 pins #{reader} until its read finishes before #{operation}" do
+        described_class.create_conversation('state-read')
+        described_class.write_sticky_state('state-read', { tools: ['kept'] })
+        described_class.set_skill_state('state-read', skill_key: 'skill', resume_at: 2)
+        described_class.cancel_skill!('state-read') if reader == :skill_cancelled?
+        state_key = { read_sticky_state: :sticky_state, skill_state: :skill_state, skill_cancelled?: :skill_cancelled }.fetch(reader)
+        expected = { read_sticky_state: { tools: ['kept'] }, skill_state: { skill_key: 'skill', resume_at: 2 }, skill_cancelled?: true }.fetch(reader)
+        empty = { read_sticky_state: {}, skill_state: nil, skill_cancelled?: false }.fetch(reader)
+        entered = Queue.new
+        lifecycle_events = Queue.new
+        release = release_queue
+        record = described_class.send(:lookup_record, 'state-read')
+        pause_read = true
+        allow(record).to receive(:[]).and_wrap_original do |original, key|
+          if pause_read && key == state_key
+            pause_read = false
+            entered << true
+            release.pop
+          end
+          original.call(key)
+        end
+        condition = described_class.send(:registry_cv)
+        allow(condition).to receive(:wait).and_wrap_original do |original, *args|
+          lifecycle_events << :waiting
+          original.call(*args)
+        end
+        reading = start_worker { described_class.public_send(reader, 'state-read') }
+        await_queue(queue: entered)
+        ending = start_worker do
+          operation == :reset ? described_class.reset! : described_class.create_conversation('state-read')
+          lifecycle_events << :finished
+        end
+        expect(await_queue(queue: lifecycle_events)).to eq(:waiting)
+        release << true
+        expect(await_worker(worker: reading)).to eq(expected)
+        await_worker(worker: ending)
+        expect(described_class.public_send(reader, 'state-read')).to eq(empty)
+      end
+    end
+  end
+
   it 'H17 H18 rejects self-reset, recreation and nested maintenance without releasing the outer lease' do
+    described_class.create_conversation('other-lease')
     described_class.with_history_snapshot(conversation_id: 'self', create: true) do |snapshot|
       { reset: -> { described_class.reset! }, recreate: -> { described_class.create_conversation('self') },
         maintenance: -> { described_class.with_history_snapshot(conversation_id: 'self') { raise 'must not yield' } } }.each do |operation, call|
         expect(&call).to raise_error(described_class::ReentrantHistoryOperationError) { |error| expect(error.operation).to eq(operation) }
       end
+      expect do
+        described_class.with_history_snapshot(conversation_id: 'other-lease') { raise 'must not yield' }
+      end.to raise_error(described_class::ReentrantHistoryOperationError) { |error| expect(error.operation).to eq(:maintenance) }
+      expect(described_class.with_history_snapshot(conversation_id: 'absent') { raise 'must not yield' }).to be_nil
+      described_class.append('child-write', role: :user, content: 'nested child write')
+      expect(described_class.messages('child-write').first[:content]).to eq('nested child write')
       expect(described_class.pending_archive(snapshot:)).to be_nil
       described_class.append('self', role: :user, content: 'still active')
     end
@@ -286,6 +336,9 @@ RSpec.describe Legion::LLM::Inference::Conversation do
     expired = described_class.with_history_snapshot(conversation_id: 'expired', create: true) { |view| view }
     expect_token_error(reason: :expired) { described_class.pending_archive(snapshot: expired) }
     described_class.append('tokens', role: :user, content: 'original')
+    foreign = described_class.with_history_snapshot(conversation_id: 'different', create: true) do |other|
+      described_class.prepare_replacement(snapshot: other, messages: [])
+    end
     described_class.with_history_snapshot(conversation_id: 'tokens') do |snapshot|
       expect_token_error(reason: :foreign_row) do
         described_class.prepare_replacement(snapshot:, messages: [{ id: 'foreign-row', role: :user, content: 'wrong' }])
@@ -293,9 +346,7 @@ RSpec.describe Legion::LLM::Inference::Conversation do
       worker = start_worker { described_class.pending_archive(snapshot:) }
       expect_token_error(reason: :foreign) { await_worker(worker:) }
       prepared = described_class.prepare_replacement(snapshot:, messages: snapshot.messages)
-      described_class.with_history_snapshot(conversation_id: 'different', create: true) do |other|
-        expect_token_error(reason: :foreign) { described_class.commit_replacement(snapshot: other, replacement: prepared) }
-      end
+      expect_token_error(reason: :foreign) { described_class.commit_replacement(snapshot:, replacement: foreign) }
       follow_on = described_class.commit_replacement(snapshot:, replacement: prepared)
       expect_token_error(reason: :consumed) { described_class.pending_archive(snapshot:) }
       expect_token_error(reason: :ownership_changed) { described_class.commit_replacement(snapshot: follow_on, replacement: prepared) }
