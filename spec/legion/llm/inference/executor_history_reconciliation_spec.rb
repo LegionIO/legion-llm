@@ -210,7 +210,7 @@ RSpec.describe Legion::LLM::Inference::Executor, 'history reconciliation' do
     expect(FakeProvider.calls.last[:messages].last(history.size).map(&:text)).to eq(history.map(&:text))
   end
 
-  it 'finishes a follower request with prompt-only compaction while another summarizer is blocked' do
+  it 'finishes a follower request from committed history without duplicating a blocked summarizer' do
     release = nil
     owner = nil
     follower = nil
@@ -242,7 +242,9 @@ RSpec.describe Legion::LLM::Inference::Executor, 'history reconciliation' do
     end
     response, prompt = Timeout.timeout(10) { follower.value }
     expect(response.message[:content]).to eq('Hello there.')
-    expect(prompt).to include('follower prompt summary', 'recent question', 'recent answer')
+    expect(prompt).to include('old question ' * 40, 'old answer ' * 40, 'recent question', 'recent answer')
+    expect(prompt).not_to include('follower prompt summary')
+    expect(Legion::LLM).to have_received(:chat_direct).once
     expect(stored_messages.first(4).map { |row| row[:id] }).to eq(original_ids)
     expect(stored_messages.map { |row| row[:content] }).not_to include('follower prompt summary')
     follower_ids = stored_messages.last(2).map { |row| row[:id] }
@@ -250,6 +252,7 @@ RSpec.describe Legion::LLM::Inference::Executor, 'history reconciliation' do
     Timeout.timeout(10) { owner.value }
     expect(stored_messages.map { |row| row[:content] }).to include('owner summary', 'follower request', 'Hello there.')
     expect(stored_messages.last(4).map { |row| row[:id] }).to eq(original_ids.last(2) + follower_ids)
+    expect(Legion::LLM).to have_received(:chat_direct).once
   ensure
     release << true if release
     follower&.kill

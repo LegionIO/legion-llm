@@ -51,12 +51,13 @@ not with repeated presentations of the same history. It is not durable across re
 Queued curation uses the captured generation and discards stale writes without recreating a record.
 
 `Inference::Request#history_mode` is request-local, not an operator setting or provider parameter:
-`:delta` (native/Ruby default) admits every supplied message; `:replay` reconciles contextual history.
-Client translators select the protocol's delivery convention. Explicit delta occurrences remain
-recognizable by later replay.
+`:replay` (native/Ruby default) reconciles contextual history; explicit `:delta` admits every
+supplied message as new. Client translators select the protocol's delivery convention.
+Explicit delta occurrences remain recognizable by later replay.
 
 Request history loading does not wait behind another maintenance owner's I/O. A busy owner causes
-one read-only snapshot and prompt-only curation/compaction, with no competing archive submission.
+one read-only snapshot, reusing existing curated records without another optional summary inference
+or competing archive submission. Final context-budget enforcement still applies.
 The archive owner remains pinned and exclusive. Independent compaction on subsequent loads is not
 disabled by an uncertain archive: retry identity and payload stay frozen while newer projections
 remain authoritative. General replay alignment is serialized with regular journal writers, outside

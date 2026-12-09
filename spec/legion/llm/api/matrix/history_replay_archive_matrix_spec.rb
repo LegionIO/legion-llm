@@ -57,6 +57,35 @@ RSpec.describe '[matrix] history replay and confirmed archival', type: :request 
     MatrixHelper.restore_started_state!
   end
 
+  def native_history_request(surface:, streaming:, messages:)
+    FakeProvider.with_scenario(streaming ? :stream_text : :text) do
+      if surface == :ruby
+        if streaming
+          chunks = []
+          response = Legion::LLM.chat(messages: messages, conversation_id: conversation_id, stream: true) { |chunk| chunks << chunk }
+          expect(chunks.filter_map(&:delta).join).to eq('Hello there.')
+        else
+          response = Legion::LLM.chat(messages: messages, conversation_id: conversation_id)
+        end
+        response.message[:content]
+      else
+        session = Rack::Test::Session.new(Rack::MockSession.new(native_app))
+        session.post('/api/llm/inference', Legion::JSON.dump({ messages: messages, conversation_id: conversation_id, stream: streaming }),
+                     'CONTENT_TYPE' => 'application/json', 'HTTP_ACCEPT' => streaming ? 'text/event-stream' : 'application/json')
+        expect(session.last_response.status).to eq(200), session.last_response.body
+        if streaming
+          events = MatrixHelper.parse_sse(session.last_response.body)
+          expect(events.map(&:first)).not_to include('error')
+          completed = events.select { |event| event.first == 'done' }
+          expect(completed.size).to eq(1)
+          completed.first.last[:content]
+        else
+          Legion::JSON.load(session.last_response.body).dig(:data, :content)
+        end
+      end
+    end
+  end
+
   def history_request(dialect:, streaming:, messages:)
     body = { model: 'fake-default', stream: streaming }
     path = case dialect
@@ -199,8 +228,35 @@ RSpec.describe '[matrix] history replay and confirmed archival', type: :request 
   end
 
   %i[native ruby].each do |surface|
+    [false, true].each do |streaming|
+      it "reconciles default full-history #{surface} delivery before and after archival, stream=#{streaming}" do
+        history = [{ role: :system, content: 'Keep the original conversation instructions.' }]
+        original_ids = []
+        6.times do |index|
+          history << { role: :user, content: "native-full-history-#{index}" }
+          text = native_history_request(surface: surface, streaming: streaming, messages: history)
+          expect(text).to eq('Hello there.')
+          history << { role: :assistant, content: text }
+          stored = Legion::LLM::Inference::Conversation.messages(conversation_id)
+          expect(stored.map { |row| row.values_at(:role, :content) }).to eq(history.map { |row| row.values_at(:role, :content) })
+          expect(stored.first(original_ids.size).map { |row| row[:id] }).to eq(original_ids)
+          original_ids = stored.map { |row| row[:id] }
+        end
+
+        Legion::Settings[:llm][:context_curation][:archive_dropped_turns] = true
+        history << { role: :user, content: 'native-full-history-after-archive' }
+        text = native_history_request(surface: surface, streaming: streaming, messages: history)
+        expect(text).to eq('Hello there.')
+        history << { role: :assistant, content: text }
+        stored = Legion::LLM::Inference::Conversation.messages(conversation_id)
+        expect(stored.map { |row| row.values_at(:role, :content) }).to eq(history.last(4).map { |row| row.values_at(:role, :content) })
+        expect(confirmed_coverage.flatten).to eq(original_ids.first(original_ids.size - 2))
+        expect(db[:local_knowledge].count).to eq(1)
+      end
+    end
+
     %i[system user].each do |prefix_role|
-      it "stores repeated multi-message new turns through #{surface} with a #{prefix_role} prefix" do
+      it "stores explicit delta turns through #{surface} with a #{prefix_role} prefix" do
         allow(Legion::LLM::Call::DaemonClient).to receive(:available?).and_return(false)
         session = Rack::Test::Session.new(Rack::MockSession.new(native_app))
         expected = []
@@ -210,12 +266,12 @@ RSpec.describe '[matrix] history replay and confirmed archival', type: :request 
           original_input = Legion::JSON.dump(messages)
           FakeProvider.with_scenario(:text) do
             if surface == :native
-              session.post('/api/llm/inference', Legion::JSON.dump({ messages: messages, conversation_id: conversation_id }),
+              session.post('/api/llm/inference', Legion::JSON.dump({ messages: messages, conversation_id: conversation_id, history_mode: :delta }),
                            'CONTENT_TYPE' => 'application/json')
               expect(session.last_response.status).to eq(200), session.last_response.body
               expect(Legion::JSON.load(session.last_response.body).dig(:data, :content)).to eq('Hello there.')
             else
-              Legion::LLM.chat(messages: messages, conversation_id: conversation_id)
+              Legion::LLM.chat(messages: messages, conversation_id: conversation_id, history_mode: :delta)
             end
           end
           expected.push([prefix_role, 'Keep every new turn.'], [:user, text])
@@ -235,6 +291,56 @@ RSpec.describe '[matrix] history replay and confirmed archival', type: :request 
           expect(Legion::JSON.dump(messages)).to eq(original_input)
         end
       end
+    end
+  end
+
+  %i[nested flat].product([false, true]).each do |tool_shape, streaming|
+    it "reconciles default native client-tool round replays, tools=#{tool_shape}, stream=#{streaming}" do
+      session = Rack::Test::Session.new(Rack::MockSession.new(native_app))
+      history = [{ role: :system, content: 'Use the declared client tool.' }, { role: :user, content: 'List the directory.' }]
+      payload = {
+        messages: history, conversation_id: conversation_id, stream: streaming, client_tool_passthrough: true,
+        tools: [{ name: 'bash', description: 'Client shell', parameters: { type: 'object', properties: { command: { type: 'string' } } } }]
+      }
+      deliver = lambda do |scenario|
+        FakeProvider.with_scenario(scenario) do
+          session.post('/api/llm/inference', Legion::JSON.dump(payload),
+                       'CONTENT_TYPE' => 'application/json', 'HTTP_ACCEPT' => streaming ? 'text/event-stream' : 'application/json')
+        end
+        expect(session.last_response.status).to eq(200), session.last_response.body
+        if streaming
+          events = MatrixHelper.parse_sse(session.last_response.body)
+          expect(events.map(&:first)).not_to include('error')
+          events.find { |event| event.first == 'done' }.last
+        else
+          Legion::JSON.load(session.last_response.body).fetch(:data)
+        end
+      end
+
+      first = deliver.call(:tool_single)
+      expect(first[:requires_tool_result]).to be true
+      expect(first[:tool_calls].size).to eq(1)
+      tool_id = first[:tool_calls].first[:id]
+      original_ids = Legion::LLM::Inference::Conversation.messages(conversation_id).map { |row| row[:id] }
+      replayed_calls = first[:tool_calls]
+      replayed_calls = replayed_calls.map { |call| { id: call[:id], name: call.dig(:function, :name), arguments: call.dig(:function, :arguments) } } if tool_shape == :flat
+      history << { role: :assistant, content: first[:content], tool_calls: replayed_calls }
+      history << { role: :tool, tool_call_id: tool_id, content: 'directory-result' }
+
+      second = deliver.call(:text)
+      expect(second[:content]).to eq('Hello there.')
+      stored = Legion::LLM::Inference::Conversation.messages(conversation_id)
+      expect(stored.map { |row| row[:role] }).to eq(%i[system user assistant tool assistant])
+      expect(stored.first(original_ids.size).map { |row| row[:id] }).to eq(original_ids)
+      second_ids = stored.map { |row| row[:id] }
+      history << { role: :assistant, content: second[:content] }
+      history << { role: :user, content: 'Acknowledge the result again.' }
+
+      expect(deliver.call(:text)[:content]).to eq('Hello there.')
+      stored = Legion::LLM::Inference::Conversation.messages(conversation_id)
+      expect(stored.map { |row| row[:role] }).to eq(%i[system user assistant tool assistant user assistant])
+      expect(stored.first(second_ids.size).map { |row| row[:id] }).to eq(second_ids)
+      expect(stored.count { |row| row[:role] == :tool && row[:content] == 'directory-result' }).to eq(1)
     end
   end
 

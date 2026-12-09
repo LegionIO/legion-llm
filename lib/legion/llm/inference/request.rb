@@ -49,7 +49,7 @@ module Legion
         # trusted fields are always populated (derived from existing routing kwargs
         # when a caller has not yet migrated), so every Request carries them.
         def self.build(routing_context: nil, **kwargs)
-          history_mode = kwargs.fetch(:history_mode, :delta)
+          history_mode = kwargs.fetch(:history_mode, :replay)
           history_mode = history_mode.to_sym if history_mode.is_a?(String)
           raise ArgumentError, "history_mode must be :delta or :replay, got #{history_mode.inspect}" unless %i[delta replay].include?(history_mode)
 
@@ -154,7 +154,7 @@ module Legion
             tracing:          kwargs[:tracing],
             priority:         kwargs.fetch(:priority, :normal),
             conversation_id:  kwargs[:conversation_id],
-            history_mode:     kwargs.fetch(:history_mode, :delta),
+            history_mode:     kwargs.fetch(:history_mode, :replay),
             idempotency_key:  kwargs[:idempotency_key],
             ttl:              kwargs[:ttl],
             metadata:         kwargs[:metadata] || {},

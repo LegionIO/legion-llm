@@ -99,7 +99,7 @@ RSpec.describe 'Inference endpoint pipeline routing' do
         expect(result).to be_a(Legion::LLM::Inference::Response)
         expect(result.message[:content]).to eq('pipeline response')
       end
-      it 'carries explicit public Ruby replay mode with the complete original message array' do
+      it 'carries explicit public Ruby delta mode with the complete original message array' do
         captured_request = nil
         allow(Legion::LLM::Inference::Executor).to receive(:new).and_wrap_original do |original, request|
           captured_request = request
@@ -112,10 +112,10 @@ RSpec.describe 'Inference endpoint pipeline routing' do
           { role: :user, content: 'yes' }
         ]
 
-        result = Legion::LLM.chat(messages: messages, history_mode: :replay)
+        result = Legion::LLM.chat(messages: messages, history_mode: :delta)
 
         expect(result).to be_a(Legion::LLM::Inference::Response)
-        expect(captured_request.history_mode).to eq(:replay)
+        expect(captured_request.history_mode).to eq(:delta)
         expect(captured_request.messages.map(&:role)).to eq(%i[system user user user])
         expect(captured_request.messages.first.content.first.text).to eq('Keep this annotation.')
       end

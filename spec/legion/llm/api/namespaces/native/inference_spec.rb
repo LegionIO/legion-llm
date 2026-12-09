@@ -68,7 +68,7 @@ RSpec.describe 'Legion::LLM::API::Namespaces::Native::Inference' do
       expect(result[:data][:content]).to eq('Hello, world!')
       expect(result[:data][:model]).to eq('llama3.2')
     end
-    it 'defaults native delivery to delta and preserves every supplied message' do
+    it 'defaults native delivery to replay and preserves every supplied message' do
       captured_request = nil
       allow(Legion::LLM::Inference::Request).to receive(:build).and_wrap_original do |original, **kwargs|
         captured_request = original.call(**kwargs)
@@ -85,23 +85,23 @@ RSpec.describe 'Legion::LLM::API::Namespaces::Native::Inference' do
            'CONTENT_TYPE' => 'application/json'
 
       expect(last_response.status).to eq(200)
-      expect(captured_request.history_mode).to eq(:delta)
+      expect(captured_request.history_mode).to eq(:replay)
       expect(captured_request.messages.map(&:role)).to eq(%i[system user user user])
       expect(captured_request.messages.first.content.first.text).to eq('Keep this annotation.')
     end
 
-    it 'carries explicit native replay mode without putting it in provider extras' do
+    it 'carries explicit native delta mode without putting it in provider extras' do
       captured_request = nil
       allow(Legion::LLM::Inference::Request).to receive(:build).and_wrap_original do |original, **kwargs|
         captured_request = original.call(**kwargs)
       end
 
       post '/api/llm/inference',
-           Legion::JSON.dump(messages: [{ role: 'user', content: 'yes' }], history_mode: 'replay'),
+           Legion::JSON.dump(messages: [{ role: 'user', content: 'yes' }], history_mode: 'delta'),
            'CONTENT_TYPE' => 'application/json'
 
       expect(last_response.status).to eq(200)
-      expect(captured_request.history_mode).to eq(:replay)
+      expect(captured_request.history_mode).to eq(:delta)
       expect(captured_request.extra).not_to have_key(:history_mode)
     end
 
@@ -196,6 +196,40 @@ RSpec.describe 'Legion::LLM::API::Namespaces::Native::Inference' do
            Legion::JSON.dump(valid_body),
            'CONTENT_TYPE' => 'application/json'
       expect(last_response.status).to eq(502)
+    end
+
+    [false, true].each do |include_thinking|
+      it "renders canonical text without leaking thinking, include_thinking=#{include_thinking}" do
+        canonical = Legion::Extensions::Llm::Canonical
+        allow(mock_executor).to receive(:tool_event_handler=)
+        allow(mock_executor).to receive(:call_stream) do |&block|
+          block.call(canonical::Chunk.thinking_delta(delta: 'Private reasoning.', request_id: 'native-stream'))
+          block.call(canonical::Chunk.text_delta(delta: 'Hello, ', request_id: 'native-stream'))
+          block.call(canonical::Chunk.text_delta(delta: 'world!', request_id: 'native-stream'))
+          block.call(canonical::Chunk.done(request_id: 'native-stream', stop_reason: :end_turn))
+          mock_pipeline_response
+        end
+
+        post '/api/llm/inference',
+             Legion::JSON.dump(valid_body.merge(stream: true, include_thinking: include_thinking)),
+             'CONTENT_TYPE' => 'application/json', 'HTTP_ACCEPT' => 'text/event-stream'
+
+        expect(last_response.status).to eq(200)
+        events = last_response.body.split("\n\n").filter_map do |frame|
+          data = frame.lines.find { |line| line.start_with?('data: ') }
+          next unless data
+
+          [frame.lines.first.delete_prefix('event: ').strip, Legion::JSON.load(data.delete_prefix('data: '))]
+        end
+        text = events.filter_map { |name, payload| payload[:delta] if name == 'text-delta' }.join
+        thoughts = events.filter_map { |name, payload| payload[:delta] if name == 'thinking-delta' }.join
+        expect(text).to eq('Hello, world!')
+        expect(thoughts).to eq(include_thinking ? 'Private reasoning.' : '')
+        expect(events.find { |name, _payload| name == 'done' }.last[:content]).to eq(text)
+        expect(events.map(&:first)).not_to include('error')
+        expect(last_response.body).not_to include('Canonical::Chunk')
+        expect(last_response.body).not_to include('Private reasoning.') unless include_thinking
+      end
     end
   end
 end

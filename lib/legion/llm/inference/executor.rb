@@ -399,6 +399,9 @@ module Legion
             result[:curated] = curated
             candidate = curated
           else
+            # Followers reuse committed history instead of paying for a summary they cannot publish.
+            return result.merge(messages: snapshot.messages) unless maintenance
+
             compact = maybe_compact_history(conversation_id, snapshot.messages)
             candidate = compact[:messages]
             if compact[:compacted]
@@ -407,11 +410,9 @@ module Legion
                 before_tokens: Legion::LLM::Context::Compressor.estimate_tokens(snapshot.messages),
                 after_count:   candidate.size
               }
-              if maintenance
-                prepared = Legion::LLM::Inference::Conversation.prepare_replacement(snapshot: snapshot, messages: candidate)
-                snapshot = Legion::LLM::Inference::Conversation.commit_replacement(snapshot: snapshot, replacement: prepared)
-                candidate = snapshot.messages
-              end
+              prepared = Legion::LLM::Inference::Conversation.prepare_replacement(snapshot: snapshot, messages: candidate)
+              snapshot = Legion::LLM::Inference::Conversation.commit_replacement(snapshot: snapshot, replacement: prepared)
+              candidate = snapshot.messages
               result[:compaction] = accounting
             end
           end

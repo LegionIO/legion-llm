@@ -26,7 +26,7 @@ RSpec.describe Legion::LLM::Inference::Request do
       expect(req.messages.first.role).to eq(:user)
       expect(req.messages.first.content).to eq('hello')
       expect(req.routing).to eq({ provider: nil, model: nil })
-      expect(req.history_mode).to eq(:delta)
+      expect(req.history_mode).to eq(:replay)
       expect(req.tokens).to eq({ max: 64_000 })
       expect(req.priority).to eq(:normal)
       expect(req.stream).to eq(false)
@@ -37,9 +37,9 @@ RSpec.describe Legion::LLM::Inference::Request do
     end
 
     it 'validates and stores explicit history modes outside provider extras' do
-      request = described_class.build(history_mode: 'replay', extra: { temperature: 0.2 })
+      request = described_class.build(history_mode: 'delta', extra: { temperature: 0.2 })
 
-      expect(request.history_mode).to eq(:replay)
+      expect(request.history_mode).to eq(:delta)
       expect(request.extra).to eq(temperature: 0.2)
     end
 
@@ -142,9 +142,9 @@ RSpec.describe Legion::LLM::Inference::Request do
       expect(req.extra[:intent]).to eq({ privacy: :strict })
     end
     it 'carries history_mode through public Ruby chat kwargs' do
-      req = described_class.from_chat_args(message: 'hello', history_mode: :replay)
+      req = described_class.from_chat_args(message: 'hello', history_mode: :delta)
 
-      expect(req.history_mode).to eq(:replay)
+      expect(req.history_mode).to eq(:delta)
       expect(req.extra).not_to have_key(:history_mode)
     end
 
