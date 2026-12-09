@@ -186,6 +186,9 @@ RSpec.describe '[matrix] history replay and confirmed archival', type: :request 
   end
 
   it 'preserves a concurrent append while actual SQLite archival is awaiting acknowledgment (H05)' do
+    release = nil
+    worker = nil
+
     Legion::Settings[:llm][:context_curation][:archive_dropped_turns] = true
     4.times { |index| Legion::LLM::Inference::Conversation.append(conversation_id, role: :user, content: "archive-owned-#{index}") }
     request = Legion::LLM::Inference::Request.build(messages: [{ role: :user, content: 'latest request' }], conversation_id: conversation_id)
