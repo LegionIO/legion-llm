@@ -211,10 +211,11 @@ RSpec.describe Legion::LLM::Inference::Executor, 'history reconciliation' do
   end
 
   it 'finishes a follower request with prompt-only compaction while another summarizer is blocked' do
-    release = Queue.new
-    entered = Queue.new
+    release = nil
     owner = nil
     follower = nil
+    release = Queue.new
+    entered = Queue.new
     seed_messages(messages: [message(role: :user, content: 'old question ' * 40),
                              message(role: :assistant, content: 'old answer ' * 40),
                              message(role: :user, content: 'recent question'),
@@ -251,9 +252,9 @@ RSpec.describe Legion::LLM::Inference::Executor, 'history reconciliation' do
     expect(stored_messages.last(4).map { |row| row[:id] }).to eq(original_ids.last(2) + follower_ids)
   ensure
     release << true if release
-    follower.kill if follower&.alive?
+    follower&.kill
     follower&.join
-    owner.kill if owner&.alive?
+    owner&.kill
     owner&.join
   end
 

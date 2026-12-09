@@ -385,7 +385,7 @@ module Legion
         end
 
         def context_history_projection(snapshot:, curator:, conversation_id:, maintenance: true)
-          intent = Legion::LLM::Inference::Conversation.pending_archive(snapshot: snapshot) if maintenance
+          intent = maintenance ? Legion::LLM::Inference::Conversation.pending_archive(snapshot: snapshot) : nil
           return if snapshot.messages.empty? && intent.nil?
 
           result = { curated: nil, compaction: nil, archive: nil }
