@@ -1,8 +1,13 @@
 # frozen_string_literal: true
 
+require 'monitor'
 require 'securerandom'
 
 require 'legion/logging/helper'
+require 'legion/extensions/llm/canonical'
+require 'legion/llm/inference/conversation/history'
+require 'legion/llm/inference/conversation/replay_state'
+
 module Legion
   module LLM
     module Inference
@@ -15,248 +20,736 @@ module Legion
         class << self
           def append(conversation_id, role:, content:, parent_id: nil, sidechain: false,
                      message_group_id: nil, agent_id: nil, **metadata)
-            ensure_conversation(conversation_id)
-            id  = SecureRandom.uuid
-            seq = next_seq(conversation_id)
-            msg = {
-              id:               id,
-              seq:              seq,
-              role:             role,
-              content:          content,
-              parent_id:        parent_id,
-              sidechain:        sidechain,
-              message_group_id: message_group_id,
-              agent_id:         agent_id,
-              created_at:       Time.now,
-              **metadata
-            }
-            conversations[conversation_id][:messages] << msg
-            touch(conversation_id)
-            msg
-          end
-
-          def messages(conversation_id)
-            return [] unless in_memory?(conversation_id)
-
-            touch(conversation_id)
-            raw = conversations[conversation_id][:messages].reject { |m| internal_role?(m[:role]) }
-            chain_or_seq(raw)
-          end
-
-          def raw_messages(conversation_id)
-            return [] unless in_memory?(conversation_id)
-
-            touch(conversation_id)
-            conversations[conversation_id][:messages].dup
-          end
-
-          def build_chain(conversation_id, include_sidechains: false)
-            raw = all_raw_messages(conversation_id)
-            raw = raw.reject { |m| m[:sidechain] } unless include_sidechains
-            raw = raw.reject { |m| internal_role?(m[:role]) }
-            reconstruct_chain(raw)
-          end
-
-          def sidechain_messages(conversation_id, agent_id: nil)
-            raw = all_raw_messages(conversation_id)
-            result = raw.select { |m| m[:sidechain] && !internal_role?(m[:role]) }
-            result = result.select { |m| m[:agent_id] == agent_id } unless agent_id.nil?
-            result.sort_by { |m| m[:seq] }
-          end
-
-          def branch(conversation_id, from_message_id:)
-            raw = all_raw_messages(conversation_id)
-            target = raw.find { |m| m[:id] == from_message_id }
-            raise ArgumentError, "Message #{from_message_id} not found in #{conversation_id}" unless target
-
-            chain = reconstruct_chain(raw)
-            cutoff_seq = target[:seq]
-            prefix = chain.select { |m| m[:seq] <= cutoff_seq }
-
-            new_id = SecureRandom.uuid
-            create_conversation(new_id)
-            prefix.each_with_index do |msg, i|
-              new_msg = msg.merge(seq: i + 1, id: SecureRandom.uuid, parent_id: nil, created_at: Time.now)
-              conversations[new_id][:messages] << new_msg
+            prepared = build_row(role:, content:, parent_id:, sidechain:, message_group_id:, agent_id:, metadata:)
+            signature = ReplayState.legacy_signature(attributes: prepared) unless internal_role?(role)
+            row = nil
+            with_record(conversation_id, create: true) do |record|
+              record[:write_monitor].synchronize do
+                row = prepared.merge(seq: next_seq(record)).freeze
+                next_state = record[:replay_state]
+                unless internal_role?(role)
+                  binding = { message_id: row[:id], signature:, origin: signature ? :input : :opaque }
+                  next_state = ReplayState.new(entries: next_state.entries + [binding])
+                end
+                next_messages = (record[:messages] + [row]).freeze
+                ::Thread.handle_interrupt(::Exception => :never) do
+                  record[:messages] = next_messages
+                  record[:replay_state] = next_state
+                end
+              end
             end
-            touch(new_id)
-            new_id
+            detached(row)
           end
 
-          def store_metadata(conversation_id, title: nil, tags: nil, model: nil)
-            ensure_conversation(conversation_id)
-            payload = { title: title, tags: tags, model: model }.compact
-            msg = {
-              id:               SecureRandom.uuid,
-              seq:              next_seq(conversation_id),
-              role:             METADATA_ROLE,
-              content:          payload.to_json,
-              parent_id:        nil,
-              sidechain:        false,
-              message_group_id: nil,
-              agent_id:         nil,
-              created_at:       Time.now
-            }
-            conversations[conversation_id][:messages] << msg
-            touch(conversation_id)
-            msg
+          def messages(conversation_id, expected_generation: nil, **)
+            result = with_record(conversation_id, create: false) do |record|
+              next if expected_generation && record[:generation] != expected_generation
+
+              record[:write_monitor].synchronize do
+                rows = record[:messages].reject { |message| internal_role?(message[:role]) }
+                detached(chain_or_seq(rows))
+              end
+            end
+            result || (expected_generation ? nil : [])
           end
 
-          def read_metadata(conversation_id, tail_n: Legion::Settings[:llm][:conversation][:metadata_tail_messages])
+          def raw_messages(conversation_id, expected_generation: nil, **)
+            result = with_record(conversation_id, create: false) do |record|
+              next if expected_generation && record[:generation] != expected_generation
+
+              record[:write_monitor].synchronize { detached(record[:messages]) }
+            end
+            result || (expected_generation ? nil : [])
+          end
+
+          def build_chain(conversation_id, include_sidechains: false, **)
             raw = all_raw_messages(conversation_id)
-            tail = raw.last(tail_n).select { |m| m[:role] == METADATA_ROLE }
+            raw = raw.reject { |message| message[:sidechain] } unless include_sidechains
+            raw = raw.reject { |message| internal_role?(message[:role]) }
+            detached(reconstruct_chain(raw))
+          end
+
+          def sidechain_messages(conversation_id, agent_id: nil, **)
+            raw = all_raw_messages(conversation_id)
+            result = raw.select { |message| message[:sidechain] && !internal_role?(message[:role]) }
+            result = result.select { |message| message[:agent_id] == agent_id } unless agent_id.nil?
+            detached(result.sort_by { |message| message[:seq] })
+          end
+
+          def ingest_turn(conversation_id:, messages:, generated_messages:, assistant_message:, task_id: nil, **)
+            canonical_class = Legion::Extensions::Llm::Canonical::Message
+            input = validate_canonical_messages(messages, canonical_class)
+            generated = validate_canonical_messages(generated_messages, canonical_class)
+            validate_canonical_message(assistant_message, canonical_class) if assistant_message
+            input_signatures = input.map { |message| ReplayState.signature(message:) }
+            prepared_input = input.map { |message| canonical_storage_row(message:, conversation_id:, task_id:) }
+            prepared_generated = generated.map do |message|
+              canonical_storage_row(message:, conversation_id:, task_id:).merge(id: SecureRandom.uuid)
+            end
+            prepared_assistant = canonical_assistant_row(assistant_message)
+            generated_signatures = generated.map { |message| ReplayState.signature(message:) }
+            assistant_signature = ReplayState.signature(message: assistant_message) if assistant_message
+
+            receipt = nil
+            with_record(conversation_id, create: true) do |record|
+              record[:write_monitor].synchronize do
+                matches = record[:replay_state].align(signatures: input_signatures)
+                matches_by_input = matches.to_h
+                matched_ids = matches.map { |(_, journal_index)| record[:replay_state].entries[journal_index][:message_id] }
+                new_input = []
+                input_bindings = prepared_input.each_with_index.map do |row, index|
+                  if matches_by_input.key?(index)
+                    record[:replay_state].entries[matches_by_input[index]]
+                  else
+                    allocated = row.merge(id: SecureRandom.uuid)
+                    new_input << allocated
+                    { message_id: allocated[:id], signature: input_signatures[index], origin: :input }
+                  end
+                end
+                generated_bindings = prepared_generated.each_with_index.map do |row, index|
+                  signature = generated_signatures[index] unless input.empty?
+                  { message_id: row[:id], signature:, origin: signature ? :generated : :opaque }
+                end
+                if prepared_assistant
+                  signature = assistant_signature unless input.empty?
+                  generated_bindings << { message_id: prepared_assistant[:id], signature:, origin: signature ? :generated : :opaque }
+                end
+                next_state = record[:replay_state].merge(input_bindings:, matches:, generated_bindings:)
+                new_generated = prepared_generated + (prepared_assistant ? [prepared_assistant] : [])
+                rows = assign_rows(record:, rows: new_input + new_generated)
+                next_messages = (record[:messages] + rows).freeze
+                generated_rows = rows.drop(new_input.length)
+                receipt = {
+                  request_messages:    detached(rows.take(new_input.length)),
+                  generated_messages:  detached(generated_rows.take(prepared_generated.length)),
+                  assistant_message:   prepared_assistant && detached(generated_rows.last),
+                  matched_message_ids: detached(matched_ids),
+                  generation:          record[:generation]
+                }.freeze
+                ::Thread.handle_interrupt(::Exception => :never) do
+                  record[:messages] = next_messages
+                  record[:replay_state] = next_state
+                end
+              end
+              touch_record(record)
+            end
+            receipt
+          end
+
+          def append_internal_batch(conversation_id:, generation:, messages:, **)
+            raise ArgumentError, 'Internal messages must be an Array' unless messages.is_a?(Array)
+
+            rows = messages.map do |message|
+              row = validate_stored_row(message:)
+              raise ArgumentError, 'Internal batch requires internal roles' unless internal_role?(row[:role])
+
+              row
+            end
+
+            result = false
+            with_record(conversation_id, create: false) do |record|
+              record[:write_monitor].synchronize do
+                next unless record[:generation] == generation
+
+                record[:messages] = (record[:messages] + assign_rows(record:, rows:)).freeze
+                result = true
+              end
+              touch_record(record) if result
+            end
+            result
+          end
+
+          def conversation_exists?(conversation_id)
+            !lookup_record(conversation_id).nil?
+          end
+
+          def create_conversation(conversation_id, **metadata)
+            prepared_metadata = detached(metadata, immutable: true)
+            registry.synchronize do
+              while (old = conversations[conversation_id]) && old[:pins].positive?
+                raise ReentrantHistoryOperationError.new(operation: :recreate) if pinned_by_current_thread?(old)
+
+                registry_cv.wait
+              end
+              conversations[conversation_id] = new_record(conversation_id:, metadata: prepared_metadata)
+              evict_if_needed
+            end
+            conversation_id
+          end
+
+          def reset!
+            registry.synchronize do
+              conversations.each_value do |record|
+                raise ReentrantHistoryOperationError.new(operation: :reset) if pinned_by_current_thread?(record)
+              end
+              registry_cv.wait until conversations.values.all? { |record| record[:pins].zero? }
+              conversations.clear
+              @lru_counter = 0
+            end
+            nil
+          end
+
+          def store_metadata(conversation_id, title: nil, tags: nil, model: nil, **)
+            append(conversation_id, role:    METADATA_ROLE,
+                                    content: Legion::JSON.dump({ title:, tags:, model: }.compact))
+          end
+
+          def read_metadata(conversation_id, tail_n: Legion::Settings[:llm][:conversation][:metadata_tail_messages], **)
+            tail = all_raw_messages(conversation_id).last(tail_n).select { |message| message[:role] == METADATA_ROLE }
             return nil if tail.empty?
 
-            entry = tail.last
-            Legion::JSON.parse(entry[:content])
+            Legion::JSON.parse(tail.last[:content])
           rescue Legion::JSON::ParseError => e
             handle_exception(e, level: :warn, handled: true, operation: 'llm.conversation.metadata_json_parse')
             nil
           end
 
-          def read_sticky_state(conversation_id)
-            return {}.freeze unless in_memory?(conversation_id)
+          def read_sticky_state(conversation_id, **)
+            record = lookup_record(conversation_id)
+            return {}.freeze unless record
 
-            conversations[conversation_id][:sticky_state] ||= {}
+            record[:write_monitor].synchronize { detached(record[:sticky_state] || {}) }
           end
 
-          def write_sticky_state(conversation_id, state)
-            return unless in_memory?(conversation_id)
+          def write_sticky_state(conversation_id, state, **)
+            with_record(conversation_id, create: false) do |record|
+              next unless record
 
-            conversations[conversation_id][:sticky_state] = state
-            touch(conversation_id)
+              copied = detached(state)
+              record[:write_monitor].synchronize { record[:sticky_state] = copied.freeze }
+              touch_record(record)
+            end
           end
 
-          def create_conversation(conversation_id, **metadata)
-            conversations[conversation_id] = { messages: [], metadata: metadata, lru_tick: next_tick }
-            evict_if_needed
+          def set_skill_state(conversation_id, skill_key:, resume_at:, **)
+            with_record(conversation_id, create: true) do |record|
+              record[:write_monitor].synchronize { record[:skill_state] = detached({ skill_key:, resume_at: }) }
+              touch_record(record)
+            end
           end
 
-          def replace(conversation_id, messages)
-            ensure_conversation(conversation_id)
-            preserved = conversations[conversation_id][:messages].select { |m| internal_role?(m[:role]) }
-            combined = messages.map { |msg| msg.merge(created_at: msg[:created_at] || Time.now) } + preserved
-            conversations[conversation_id][:messages] = combined.each_with_index.map { |msg, i| msg.merge(seq: i + 1) }
-            touch(conversation_id)
+          def skill_state(conversation_id, **)
+            record = lookup_record(conversation_id)
+            return nil unless record
+
+            record[:write_monitor].synchronize { detached(record[:skill_state]) }
           end
 
-          def conversation_exists?(conversation_id)
-            in_memory?(conversation_id)
+          def clear_skill_state(conversation_id, **)
+            mutate_record(conversation_id) { |record| record.delete(:skill_state) }
+          end
+
+          def cancel_skill!(conversation_id, **)
+            result = nil
+            mutate_record(conversation_id) do |record|
+              result = record.delete(:skill_state)
+              record[:skill_cancelled] = true if result
+            end
+            result
+          end
+
+          def skill_cancelled?(conversation_id, **)
+            record = lookup_record(conversation_id)
+            record && record[:skill_cancelled] == true
+          end
+
+          def clear_cancel_flag(conversation_id, **)
+            mutate_record(conversation_id) { |record| record.delete(:skill_cancelled) }
+          end
+
+          def tombstone_item(conversation_id:, item_id:, **)
+            result = nil
+            mutate_record(conversation_id, maintenance: true) do |record|
+              record[:messages] = record[:messages].map do |message|
+                next message unless message[:id] == item_id
+
+                result = message.merge(__deleted__: true).freeze
+              end
+            end
+            detached(result)
+          end
+
+          def replace(conversation_id, messages, **)
+            record = lookup_record(conversation_id)
+            raise PendingArchiveError.new(conversation_id:, intent_id: record[:pending_archive].operation_id) if record && record[:maintenance_owner] == Thread.current && record[:pending_archive]
+
+            with_maintenance(conversation_id, create: true) do |current|
+              intent = current[:pending_archive]
+              raise PendingArchiveError.new(conversation_id:, intent_id: intent.operation_id) if intent
+
+              rows = messages.map { |message| validate_stored_row(message:) }
+              current[:write_monitor].synchronize do
+                internal = current[:messages].select { |message| internal_role?(message[:role]) }
+                replacement = assign_rows(record: current, rows: rows + internal, start_seq: 1).freeze
+                ::Thread.handle_interrupt(::Exception => :never) do
+                  current[:messages] = replacement
+                  current[:revision] += 1
+                end
+              end
+            end
+          end
+
+          def migrate_parent_links!(conversation_id, **)
+            with_maintenance(conversation_id, create: false) do |record|
+              record[:write_monitor].synchronize do
+                rows = record[:messages].sort_by { |message| message[:seq] }
+                next if rows.empty? || rows.any? { |message| message[:parent_id] }
+
+                previous = nil
+                record[:messages] = rows.map do |message|
+                  copy = message.merge(parent_id: previous)
+                  previous = copy[:id]
+                  copy.freeze
+                end.freeze
+              end
+            end
+          end
+
+          def branch(conversation_id, from_message_id:, **)
+            source = nil
+            with_record(conversation_id, create: false) do |record|
+              record[:write_monitor].synchronize { source = { rows: detached(record[:messages]), replay_state: record[:replay_state] } }
+            end
+            target = source && source[:rows].find { |message| message[:id] == from_message_id }
+            raise ArgumentError, "Message #{from_message_id} not found in #{conversation_id}" unless target
+
+            prefix = reconstruct_chain(source[:rows]).select { |message| message[:seq] <= target[:seq] }
+            child_id = SecureRandom.uuid
+            with_record(child_id, create: true) do |record|
+              record[:write_monitor].synchronize do
+                id_map = prefix.to_h { |message| [message[:id], SecureRandom.uuid] }
+                rows = prefix.map do |message|
+                  message.merge(id: id_map[message[:id]], conversation_id: child_id,
+                                parent_id: id_map[message[:parent_id]])
+                end
+                assigned = assign_rows(record:, rows:)
+                source_to_child = prefix.each_with_index.to_h { |message, index| [message[:id], assigned[index]] }
+                assigned = detached(assigned.map { |row| remap_branch_summary(row:, source_to_child:) }, immutable: true)
+                entries = source[:replay_state].entries.filter_map do |binding|
+                  next unless id_map.key?(binding[:message_id])
+
+                  binding.merge(message_id: id_map[binding[:message_id]])
+                end
+                represented = entries.to_set { |binding| binding[:message_id] }
+                prefix.each do |message|
+                  next if internal_role?(message[:role]) || represented.include?(id_map[message[:id]])
+
+                  entries << { message_id: id_map[message[:id]], signature: nil, origin: :opaque }
+                end
+                next_state = ReplayState.new(entries:)
+                ::Thread.handle_interrupt(::Exception => :never) do
+                  record[:messages] = assigned
+                  record[:replay_state] = next_state
+                end
+              end
+            end
+            child_id
+          end
+
+          def remap_branch_summary(row:, source_to_child:)
+            return row unless row[:role] == CURATED_ROLE
+
+            source_id = row[:source_id]
+            source = source_to_child[source_id]
+            return row unless source && !internal_role?(source[:role])
+
+            payload = Legion::JSON.parse(row[:content])
+            return row unless payload[:source_id] == source_id
+
+            payload[:source_id] = source[:id]
+            payload[:source_seq] = source[:seq]
+            row.merge(source_id: source[:id], source_seq: source[:seq], content: Legion::JSON.dump(payload))
+          rescue Legion::JSON::ParseError => e
+            handle_exception(e, level: :warn, handled: true, operation: 'llm.conversation.branch_summary')
+            row
+          end
+
+          def with_history_snapshot(conversation_id:, create: false, **)
+            result = nil
+            with_maintenance(conversation_id, create:) do |record, lease|
+              raw = record[:write_monitor].synchronize { detached(record[:messages], immutable: true) }
+              public_rows = raw.reject { |message| internal_role?(message[:role]) }
+              snapshot = Snapshot.new(lease:, raw_messages: raw, messages: chain_or_seq(public_rows))
+              lease.snapshot = snapshot
+              result = yield(snapshot)
+            end
+            result
+          end
+
+          def prepare_replacement(snapshot:, messages:, **)
+            lease = snapshot_lease(snapshot)
+            validate_snapshot!(snapshot, lease)
+            rows = messages.map { |message| validate_stored_row(message:) }
+            seen_ids = {}
+            rows = rows.map do |row|
+              raise InvalidHistoryTokenError.new(reason: :foreign_row) if row[:id] && seen_ids[row[:id]]
+              raise InvalidHistoryTokenError.new(reason: :foreign_row) if row[:id] && !snapshot_owned_ids(snapshot).include?(row[:id])
+
+              seen_ids[row[:id]] = true if row[:id]
+              row.merge(id: row[:id] || SecureRandom.uuid, created_at: row[:created_at] || Time.now)
+            end
+            PreparedReplacement.new(lease:, revision: snapshot_revision(snapshot), rows: detached(rows, immutable: true))
+          end
+
+          def commit_replacement(snapshot:, replacement:, **)
+            commit_projection(snapshot:, replacement:, intent: nil)
+          end
+
+          def pending_archive(snapshot:, **)
+            lease = snapshot_lease(snapshot)
+            validate_snapshot!(snapshot, lease)
+            pending_archive_for(lease.record)
+          end
+
+          def begin_archive(snapshot:, plan:, **)
+            lease = snapshot_lease(snapshot)
+            validate_snapshot!(snapshot, lease)
+            retained_rows = (plan[:retained_messages] || []).map { |row| validate_stored_row(message: row) }
+            owned_ids = snapshot_owned_ids(snapshot).to_set
+            seen_ids = {}
+            retained_rows = retained_rows.map do |row|
+              raise InvalidHistoryTokenError.new(reason: :foreign_row) if row[:id] && (!owned_ids.include?(row[:id]) || seen_ids[row[:id]])
+
+              seen_ids[row[:id]] = true if row[:id]
+              row.merge(id: row[:id] || SecureRandom.uuid, created_at: row[:created_at] || Time.now)
+            end
+            intent = nil
+            lease.record[:write_monitor].synchronize do
+              existing = lease.record[:pending_archive]
+              if existing
+                raise PendingArchiveError.new(conversation_id: lease.record[:conversation_id],
+                                              intent_id:       existing.operation_id)
+              end
+
+              intent = ArchiveIntent.new(
+                generation: lease.record[:generation], operation_id: SecureRandom.uuid, status: :pending,
+                backend: plan[:backend], payload: detached(plan[:payload], immutable: true),
+                owned_regular_ids: snapshot_owned_ids(snapshot).freeze,
+                prepared_retained_rows: detached(retained_rows, immutable: true),
+                dropped_message_ids: detached((plan[:dropped_messages] || []).map { |row| row[:id] }, immutable: true),
+                accounting: detached(plan[:accounting] || {}, immutable: true)
+              )
+              lease.record[:pending_archive] = intent
+            end
+            intent
+          end
+
+          def attempt_archive(snapshot:, intent_id:, **)
+            lease = snapshot_lease(snapshot)
+            validate_snapshot!(snapshot, lease)
+            intent = pending_archive_for(lease.record)
+            raise InvalidHistoryTokenError.new(reason: :expired) unless intent && intent.operation_id == intent_id
+            return true if intent.status == :confirmed
+
+            confirmed_intent = intent.confirmed
+            confirmed = false
+            ::Thread.handle_interrupt(::Exception => :never) do
+              result = ::Thread.handle_interrupt(::Exception => :on_blocking) do
+                yield(payload: intent.payload, backend: intent.backend)
+              end
+              confirmed = result == true
+              publish_archive_confirmation(record: lease.record, intent: confirmed_intent) if confirmed
+            end
+            confirmed
+          end
+
+          def commit_archive(snapshot:, intent_id:, **)
+            lease = snapshot_lease(snapshot)
+            validate_snapshot!(snapshot, lease)
+            intent = pending_archive_for(lease.record)
+            raise InvalidHistoryTokenError.new(reason: :expired) unless intent && intent.operation_id == intent_id
+            raise InvariantError.new(message: 'Archive is not confirmed') unless intent.status == :confirmed
+
+            replacement = PreparedReplacement.new(lease:, revision: snapshot_revision(snapshot),
+                                                  rows: intent.prepared_retained_rows)
+            commit_projection(snapshot:, replacement:, intent:)
           end
 
           def in_memory?(conversation_id)
-            conversations.key?(conversation_id)
-          end
-
-          def reset!
-            @conversations = {}
-            @lru_counter   = 0
-          end
-
-          def set_skill_state(conversation_id, skill_key:, resume_at:)
-            ensure_conversation(conversation_id)
-            conversations[conversation_id][:skill_state] = { skill_key: skill_key, resume_at: resume_at }
-            touch(conversation_id)
-          end
-
-          def skill_state(conversation_id)
-            return nil unless in_memory?(conversation_id)
-
-            touch(conversation_id)
-            conversations[conversation_id][:skill_state]&.dup
-          end
-
-          def clear_skill_state(conversation_id)
-            return unless in_memory?(conversation_id)
-
-            conversations[conversation_id].delete(:skill_state)
-            touch(conversation_id)
-          end
-
-          def cancel_skill!(conversation_id)
-            ensure_conversation(conversation_id)
-            state = conversations[conversation_id].delete(:skill_state)
-            if state
-              conversations[conversation_id][:skill_cancelled] = true
-              touch(conversation_id)
-            end
-            state
-          end
-
-          def skill_cancelled?(conversation_id)
-            return false unless in_memory?(conversation_id)
-
-            conversations[conversation_id][:skill_cancelled] == true
-          end
-
-          def clear_cancel_flag(conversation_id)
-            return unless in_memory?(conversation_id)
-
-            conversations[conversation_id].delete(:skill_cancelled)
-            touch(conversation_id)
-          end
-
-          def migrate_parent_links!(conversation_id)
-            ensure_conversation(conversation_id)
-            msgs = conversations[conversation_id][:messages].sort_by { |m| m[:seq] }
-            return if msgs.empty?
-            return if msgs.any? { |m| m[:parent_id] }
-
-            prev_id = nil
-            msgs.each do |msg|
-              msg[:parent_id] = prev_id
-              prev_id = msg[:id] ||= SecureRandom.uuid
-            end
-
-            touch(conversation_id)
+            conversation_exists?(conversation_id)
           end
 
           private
 
-          def internal_role?(role)
-            [METADATA_ROLE, CURATED_ROLE].include?(role)
+          def registry
+            @registry ||= Monitor.new
+          end
+
+          def registry_cv
+            @registry_cv ||= registry.new_cond
           end
 
           def conversations
             @conversations ||= {}
           end
 
-          def next_tick
-            @lru_counter = (@lru_counter || 0) + 1
+          def new_record(conversation_id:, metadata:)
+            {
+              conversation_id:, metadata: detached(metadata, immutable: true), messages: [].freeze,
+              replay_state: ReplayState.new, generation: SecureRandom.uuid.freeze, revision: 0,
+              write_monitor: Monitor.new, maintenance_mutex: Mutex.new, pending_archive: nil,
+              pins: 0, pin_owners: Hash.new(0), lru_tick: next_tick, sticky_state: nil
+            }
           end
 
-          def ensure_conversation(conversation_id)
-            return if in_memory?(conversation_id)
-
-            create_conversation(conversation_id)
+          def lookup_record(conversation_id)
+            registry.synchronize { conversations[conversation_id] }
           end
 
-          def next_seq(conversation_id)
-            msgs = conversations[conversation_id][:messages]
-            msgs.empty? ? 1 : msgs.last[:seq] + 1
+          def with_record(conversation_id, create:)
+            record = nil
+            ::Thread.handle_interrupt(::Exception => :never) do
+              record = acquire_record(conversation_id, create:)
+              return nil unless record
+
+              ::Thread.handle_interrupt(::Exception => :immediate) { yield(record) }
+            ensure
+              unpin_record(record) if record
+            end
           end
 
-          def touch(conversation_id)
-            return unless in_memory?(conversation_id)
+          def acquire_record(conversation_id, create:)
+            registry.synchronize do
+              record = conversations[conversation_id]
+              if !record && create
+                record = new_record(conversation_id:, metadata: {})
+                conversations[conversation_id] = record
+              end
+              if record
+                pin_record(record)
+                evict_if_needed
+              end
+              record
+            end
+          end
 
-            conversations[conversation_id][:lru_tick] = next_tick
+          def with_maintenance(conversation_id, create:)
+            record = nil
+            lease = nil
+            locked = false
+            ::Thread.handle_interrupt(::Exception => :never) do
+              record = acquire_record(conversation_id, create:)
+              return nil unless record
+              raise ReentrantHistoryOperationError.new(operation: :maintenance) if record[:maintenance_owner] == Thread.current
+
+              ::Thread.handle_interrupt(::Exception => :on_blocking) { record[:maintenance_mutex].lock }
+              locked = true
+              record[:maintenance_owner] = Thread.current
+              lease = HistoryLease.new(record:)
+              ::Thread.handle_interrupt(::Exception => :immediate) { yield(record, lease) }
+            ensure
+              begin
+                if lease&.snapshot
+                  intent = pending_archive_for(record)
+                  commit_archive(snapshot: lease.snapshot, intent_id: intent.operation_id) if intent&.status == :confirmed
+                end
+              ensure
+                lease.active = false if lease
+                if locked
+                  record[:maintenance_owner] = nil
+                  record[:maintenance_mutex].unlock
+                end
+                unpin_record(record) if record
+              end
+            end
+          end
+
+          def mutate_record(conversation_id, maintenance: false)
+            if maintenance
+              with_maintenance(conversation_id, create: false) do |record|
+                record[:write_monitor].synchronize { yield(record) } if record
+              end
+            else
+              with_record(conversation_id, create: false) do |record|
+                record[:write_monitor].synchronize { yield(record) } if record
+              end
+            end
+          end
+
+          def pin_record(record)
+            return unless record
+
+            record[:pins] += 1
+            record[:pin_owners][Thread.current] += 1
+          end
+
+          def unpin_record(record)
+            registry.synchronize do
+              record[:pins] -= 1
+              record[:pin_owners][Thread.current] -= 1
+              record[:pin_owners].delete(Thread.current) if record[:pin_owners][Thread.current].zero?
+              record[:lru_tick] = next_tick
+              evict_if_needed
+              registry_cv.broadcast
+            end
+          end
+
+          def pinned_by_current_thread?(record)
+            record[:pin_owners][Thread.current].positive?
+          end
+
+          def touch_record(record)
+            registry.synchronize { record[:lru_tick] = next_tick if conversations[record[:conversation_id]].equal?(record) }
           end
 
           def evict_if_needed
             limit = Legion::Settings[:llm][:conversation][:max_conversations]
             while conversations.size > limit
-              oldest_id = conversations.min_by { |_, v| v[:lru_tick] }&.first
-              break unless oldest_id
+              candidate = conversations.reject { |_, value| value[:pins].positive? }.min_by { |_, value| value[:lru_tick] }
+              break unless candidate
 
-              conversations.delete(oldest_id)
+              conversations.delete(candidate.first)
             end
           end
 
-          def all_raw_messages(conversation_id)
-            return [] unless in_memory?(conversation_id)
+          def next_tick
+            @lru_counter = (@lru_counter || 0) + 1
+          end
 
-            touch(conversation_id)
-            conversations[conversation_id][:messages].dup
+          def all_raw_messages(conversation_id)
+            raw_messages(conversation_id) || []
+          end
+
+          def detached(value, immutable: false)
+            HistoryValues.copy(value:, immutable:)
+          end
+
+          def build_row(role:, content:, parent_id:, sidechain:, message_group_id:, agent_id:, metadata:)
+            reserved = %i[id seq role content parent_id sidechain message_group_id agent_id created_at]
+            extras = metadata.reject { |key, _| reserved.include?(key.to_sym) }
+            detached(
+              { **extras, id: SecureRandom.uuid, role:, content:,
+                parent_id:, sidechain:, message_group_id:, agent_id:, created_at: Time.now },
+              immutable: true
+            )
+          end
+
+          def next_seq(record)
+            last = record[:messages].map { |message| message[:seq] }.compact.max
+            (last || 0) + 1
+          end
+
+          def assign_rows(record:, rows:, start_seq: nil)
+            sequence = start_seq || next_seq(record)
+            rows.each_with_index.map do |row, index|
+              detached(row.merge(id: row[:id] || SecureRandom.uuid, seq: sequence + index,
+                                 created_at: row[:created_at] || Time.now), immutable: true)
+            end
+          end
+
+          def validate_stored_row(message:)
+            raise ArgumentError, 'Conversation message must be a Hash' unless message.is_a?(Hash)
+
+            detached(message)
+          end
+
+          def canonical_storage_row(message:, conversation_id:, task_id:)
+            row = { role: message.role, content: message.text, conversation_id:, task_id: }
+            row[:tool_calls] = detached(message.tool_calls) if message.tool_calls
+            row[:tool_call_id] = message.tool_call_id if message.tool_call_id
+            row[:name] = message.name if message.name
+            detached(row, immutable: true)
+          end
+
+          def canonical_assistant_row(message)
+            return nil unless message&.text && !message.text.empty?
+
+            row = {
+              id: SecureRandom.uuid, role: :assistant, content: message.text, provider: message.provider,
+              model: message.model, input_tokens: message.input_tokens, output_tokens: message.output_tokens
+            }
+            row[:tool_calls] = message.tool_calls.map(&:to_h) if message.tool_calls && !message.tool_calls.empty?
+            detached(row.compact, immutable: true)
+          end
+
+          def validate_canonical_messages(messages, klass)
+            raise ArgumentError, 'Canonical messages must be an Array' unless messages.is_a?(Array)
+
+            messages.each { |message| validate_canonical_message(message, klass) }
+          end
+
+          def validate_canonical_message(message, klass)
+            raise ArgumentError, "Expected #{klass}" unless message.is_a?(klass)
+          end
+
+          def snapshot_lease(snapshot)
+            raise InvalidHistoryTokenError.new(reason: :foreign) unless snapshot.is_a?(Snapshot)
+
+            snapshot.send(:lease)
+          end
+
+          def snapshot_revision(snapshot)
+            snapshot.send(:revision)
+          end
+
+          def pending_archive_for(record)
+            return record[:pending_archive] if record[:maintenance_owner] == Thread.current
+
+            record[:maintenance_mutex].synchronize { record[:pending_archive] }
+          end
+
+          def publish_archive_confirmation(record:, intent:)
+            record[:pending_archive] = intent
+          end
+
+          def snapshot_owned_ids(snapshot)
+            snapshot.send(:owned_regular_ids)
+          end
+
+          def validate_snapshot!(snapshot, lease)
+            raise InvalidHistoryTokenError.new(reason: :foreign) unless lease && lease.thread.equal?(Thread.current)
+            raise InvalidHistoryTokenError.new(reason: :expired) unless lease.active
+            raise InvalidHistoryTokenError.new(reason: :generation_mismatch) unless lease.record[:generation] == snapshot.generation
+            raise InvalidHistoryTokenError.new(reason: :consumed) unless lease.snapshot.equal?(snapshot)
+            raise InvalidHistoryTokenError.new(reason: :ownership_changed) unless lease.revision == snapshot_revision(snapshot)
+          end
+
+          def commit_projection(snapshot:, replacement:, intent:)
+            lease = snapshot_lease(snapshot)
+            validate_snapshot!(snapshot, lease)
+            raise InvalidHistoryTokenError.new(reason: :foreign) unless replacement.is_a?(PreparedReplacement) && replacement.send(:lease).equal?(lease)
+            raise InvalidHistoryTokenError.new(reason: :ownership_changed) unless replacement.send(:revision) == snapshot_revision(snapshot)
+            raise InvalidHistoryTokenError.new(reason: :generation_mismatch) if intent && intent.generation != snapshot.generation
+
+            rows = replacement.send(:rows)
+            record = lease.record
+            record[:write_monitor].synchronize do
+              owned = (intent ? intent.owned_regular_ids : snapshot.owned_regular_ids).to_set
+              current_regular = record[:messages].reject { |message| internal_role?(message[:role]) }
+              current_by_id = current_regular.to_h { |message| [message[:id], message] }
+              concurrent = current_regular.reject { |message| owned.include?(message[:id]) }
+              retained = rows.map do |row|
+                current = current_by_id[row[:id]]
+                current ? row.merge(parent_id: current[:parent_id], __deleted__: current[:__deleted__]) : row
+              end
+              internals = record[:messages].select { |message| internal_role?(message[:role]) }
+              result_rows = assign_rows(record:, rows: retained + concurrent + internals, start_seq: 1).freeze
+              submitted = result_rows.take(retained.length)
+              follow_on_rows = submitted
+              if intent
+                published_by_id = result_rows.to_h { |row| [row[:id], row] }
+                entry_tail = snapshot.messages.reject { |row| owned.include?(row[:id]) }
+                follow_on_rows += entry_tail.map { |row| published_by_id.fetch(row[:id]) }
+              end
+              original_internals = snapshot.raw_messages.select { |row| internal_role?(row[:role]) }
+              revision = lease.revision + 1
+              follow_on = Snapshot.new(
+                lease:, revision:, raw_messages: follow_on_rows + original_internals,
+                messages: follow_on_rows, owned_regular_ids: submitted.map { |row| row[:id] }
+              )
+              ::Thread.handle_interrupt(::Exception => :never) do
+                record[:messages] = result_rows
+                record[:revision] = revision
+                record[:pending_archive] = nil if intent
+                lease.revision = revision
+                lease.snapshot = follow_on
+              end
+              follow_on
+            end
+          end
+
+          def internal_role?(role)
+            [METADATA_ROLE, CURATED_ROLE].include?(role)
           end
 
           def reconstruct_chain(msgs)

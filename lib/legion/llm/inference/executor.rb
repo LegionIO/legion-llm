@@ -321,105 +321,135 @@ module Legion
 
         def step_context_load
           conv_id = @request.conversation_id
-          unless conv_id
-            log.debug '[llm][executor] action=step_context_load skipped=no_conversation_id'
-            @context_accounting[:component_status][:context_load] = :observed
-            return
-          end
-
-          history = Conversation.messages(conv_id)
-          if history.empty?
-            log.debug "[llm][executor] action=step_context_load conversation_id=#{conv_id} history=empty"
-            @context_accounting[:component_status][:context_load] = :observed
-            return
-          end
-          log.debug "[llm][executor] action=step_context_load conversation_id=#{conv_id} history_size=#{history.size}"
-
-          loaded_tokens = ContextAccounting.estimate_message_tokens(history)
-          @context_accounting[:tokens][:loaded_history_estimated_tokens] = loaded_tokens
-          @context_accounting[:counts][:loaded_history_message_count] = history.size
           @context_accounting[:component_status][:context_load] = :observed
-          @context_accounting[:events] << ContextAccounting.event(
-            event_type:    :context_load,
-            component:     :conversation_history,
-            before_tokens: 0,
-            after_tokens:  loaded_tokens,
-            before_count:  0,
-            after_count:   history.size
+          return unless conv_id
+
+          loaded_history = nil
+          projection = nil
+          Legion::LLM::Inference::Conversation.with_history_snapshot(conversation_id: conv_id) do |snapshot|
+            loaded_history = snapshot.messages
+            curator = Legion::LLM::Context::Curator.new(conversation_id: conv_id)
+            projection = context_history_projection(snapshot: snapshot, curator: curator, conversation_id: conv_id)
+          end
+          return unless projection
+
+          loaded_tokens = Legion::LLM::Inference::ContextAccounting.estimate_message_tokens(loaded_history)
+          @context_accounting[:tokens][:loaded_history_estimated_tokens] = loaded_tokens
+          @context_accounting[:counts][:loaded_history_message_count] = loaded_history.size
+          @context_accounting[:events] << Legion::LLM::Inference::ContextAccounting.event(
+            event_type: :context_load, component: :conversation_history,
+            before_tokens: 0, after_tokens: loaded_tokens, before_count: 0, after_count: loaded_history.size
           )
-
-          curator = Context::Curator.new(conversation_id: conv_id)
-          curated = curator.curated_messages
-
-          history = if curated && !curated.empty?
-                      curated_tokens = ContextAccounting.estimate_message_tokens(curated)
-                      @context_accounting[:tokens][:curated_history_estimated_tokens] = curated_tokens
-                      @context_accounting[:tokens][:curation_saved_estimated_tokens] = [loaded_tokens - curated_tokens, 0].max
-                      @context_accounting[:counts][:curated_history_message_count] = curated.size
-                      @context_accounting[:component_status][:curation] = :observed
-                      @context_accounting[:events] << ContextAccounting.event(
-                        event_type:    :curation_applied,
-                        component:     :curated_history,
-                        before_tokens: loaded_tokens,
-                        after_tokens:  curated_tokens,
-                        before_count:  history.size,
-                        after_count:   curated.size
-                      )
-                      @timeline.record(
-                        category: :internal, key: 'context:curated',
-                        direction: :internal, detail: "curated #{curated.size} of #{history.size} messages",
-                        from: 'context_curator', to: 'pipeline'
-                      )
-                      curated
-                    else
-                      @context_accounting[:component_status][:curation] = :observed
-                      maybe_compact_history(conv_id, history)
-                    end
-
-          before_archive_tokens = ContextAccounting.estimate_message_tokens(history)
-          archived_history = curator.drop_and_archive(history, conversation_id: conv_id)
-          if archived_history.size < history.size
-            after_archive_tokens = ContextAccounting.estimate_message_tokens(archived_history)
-            archived_tokens = [before_archive_tokens - after_archive_tokens, 0].max
-            @context_accounting[:tokens][:archived_history_estimated_tokens] = archived_tokens
-            @context_accounting[:tokens][:archive_saved_estimated_tokens] = archived_tokens
-            @context_accounting[:counts][:archived_history_message_count] = history.size - archived_history.size
-            @context_accounting[:component_status][:archive] = :observed
-            @context_accounting[:events] << ContextAccounting.event(
-              event_type:    :archive_applied,
-              component:     :archived_history,
-              before_tokens: before_archive_tokens,
-              after_tokens:  after_archive_tokens,
-              before_count:  history.size,
-              after_count:   archived_history.size
+          @context_accounting[:component_status][:curation] = :observed
+          @context_accounting[:component_status][:archive] = :observed
+          if projection[:curated]
+            curated = projection[:curated]
+            curated_tokens = Legion::LLM::Inference::ContextAccounting.estimate_message_tokens(curated)
+            @context_accounting[:tokens][:curated_history_estimated_tokens] = curated_tokens
+            @context_accounting[:tokens][:curation_saved_estimated_tokens] = [loaded_tokens - curated_tokens, 0].max
+            @context_accounting[:counts][:curated_history_message_count] = curated.size
+            @context_accounting[:events] << Legion::LLM::Inference::ContextAccounting.event(
+              event_type: :curation_applied, component: :curated_history,
+              before_tokens: loaded_tokens, after_tokens: curated_tokens, before_count: loaded_history.size, after_count: curated.size
             )
             @timeline.record(
-              category: :internal, key: 'context:archived',
-              direction: :outbound,
-              detail: "archived #{history.size - archived_history.size} prior messages to Apollo",
-              from: 'context_curator', to: 'apollo'
+              category: :internal, key: 'context:curated',
+              direction: :internal, detail: "curated #{curated.size} of #{loaded_history.size} messages",
+              from: 'context_curator', to: 'pipeline'
             )
-            Conversation.replace(conv_id, archived_history)
-            history = archived_history
-          else
-            @context_accounting[:component_status][:archive] = :observed
           end
-
-          # Kill the history double-send: a client-managed client (e.g. Claude
-          # Code) resends the full conversation in @request.messages every turn,
-          # and those go on the wire as structured messages. Injecting the same
-          # turns AGAIN as "Prior conversation history" system text (via
-          # EnrichmentInjector) would send them twice — real tokens, real cost,
-          # real context pressure. Only inject the prior turns the client did NOT
-          # resend: empty for a fully client-managed turn, the whole stored prefix
-          # for a server-managed client.
-          history = reject_client_resent_history(history)
+          if projection[:compaction]
+            compact = projection[:compaction]
+            @timeline.record(
+              category: :internal, key: 'context:compacted', direction: :internal,
+              detail: "compacted #{compact[:before_count]} messages (#{compact[:before_tokens]} est. tokens) -> #{compact[:after_count]}",
+              from: 'compressor', to: 'pipeline'
+            )
+          end
+          record_history_archive(accounting: projection[:archive]) if projection[:archive]
+          history = reject_client_resent_history(projection[:messages])
           @enrichments['context:conversation_history'] = history
           @timeline.record(
             category: :internal, key: 'context:loaded',
             direction: :internal, detail: "loaded #{history.size} prior messages",
             from: 'conversation_store', to: 'pipeline'
           )
+        end
+
+        def context_history_projection(snapshot:, curator:, conversation_id:)
+          intent = Legion::LLM::Inference::Conversation.pending_archive(snapshot: snapshot)
+          return if snapshot.messages.empty? && intent.nil?
+
+          result = { curated: nil, compaction: nil, archive: nil }
+          if intent
+            confirmed = intent.status == :confirmed
+            if !confirmed && Legion::Settings[:llm][:context_curation][:archive_dropped_turns]
+              confirmed = Legion::LLM::Inference::Conversation.attempt_archive(snapshot: snapshot, intent_id: intent.operation_id) do |payload:, backend:|
+                curator.persist_archive(payload: payload, backend: backend)
+              end
+            end
+            if confirmed
+              snapshot = Legion::LLM::Inference::Conversation.commit_archive(snapshot: snapshot, intent_id: intent.operation_id)
+              result[:archive] = intent.accounting
+            end
+            # On an unconfirmed/disabled retry this is the COMPLETE entry view.
+            curated = curator.curated_messages(raw_messages: snapshot.raw_messages)
+            result[:curated] = curated if curated && !curated.empty?
+            return result.merge(messages: result[:curated] || snapshot.messages)
+          end
+
+          curated = curator.curated_messages(raw_messages: snapshot.raw_messages)
+          if curated && !curated.empty?
+            result[:curated] = curated
+            candidate = curated
+          else
+            compact = maybe_compact_history(conversation_id, snapshot.messages)
+            candidate = compact[:messages]
+            if compact[:compacted]
+              accounting = {
+                before_count:  snapshot.messages.size,
+                before_tokens: Legion::LLM::Context::Compressor.estimate_tokens(snapshot.messages),
+                after_count:   candidate.size
+              }
+              prepared = Legion::LLM::Inference::Conversation.prepare_replacement(snapshot: snapshot, messages: candidate)
+              snapshot = Legion::LLM::Inference::Conversation.commit_replacement(snapshot: snapshot, replacement: prepared)
+              candidate = snapshot.messages
+              result[:compaction] = accounting
+            end
+          end
+          plan = curator.prepare_archive(messages: candidate, conversation_id: conversation_id)
+          if plan
+            intent = Legion::LLM::Inference::Conversation.begin_archive(snapshot: snapshot, plan: plan)
+            confirmed = Legion::LLM::Inference::Conversation.attempt_archive(snapshot: snapshot, intent_id: intent.operation_id) do |payload:, backend:|
+              curator.persist_archive(payload: payload, backend: backend)
+            end
+            if confirmed
+              snapshot = Legion::LLM::Inference::Conversation.commit_archive(snapshot: snapshot, intent_id: intent.operation_id)
+              candidate = snapshot.messages
+              result[:archive] = intent.accounting
+            end
+          end
+          result.merge(messages: candidate)
+        end
+
+        def record_history_archive(accounting:)
+          archived_tokens = [accounting[:before_tokens] - accounting[:after_tokens], 0].max
+          dropped_count = accounting[:before_count] - accounting[:after_count]
+          @context_accounting[:tokens][:archived_history_estimated_tokens] = archived_tokens
+          @context_accounting[:tokens][:archive_saved_estimated_tokens] = archived_tokens
+          @context_accounting[:counts][:archived_history_message_count] = dropped_count
+          @context_accounting[:events] << Legion::LLM::Inference::ContextAccounting.event(
+            event_type: :archive_applied, component: :archived_history,
+            before_tokens: accounting[:before_tokens], after_tokens: accounting[:after_tokens],
+            before_count: accounting[:before_count], after_count: accounting[:after_count]
+          )
+          @timeline.record(
+            category: :internal, key: 'context:archived', direction: :outbound,
+            detail: "archived #{dropped_count} prior messages to Apollo",
+            from: 'context_curator', to: 'apollo'
+          )
+          log.warn("[llm][executor] action=archive_committed conversation_id=#{@request.conversation_id} " \
+                   "messages_dropped=#{dropped_count} retained=#{accounting[:after_count]} tokens_freed=#{accounting[:tokens_freed]}")
         end
 
         # Drop stored-history messages the client already re-sent in
@@ -437,39 +467,20 @@ module Legion
           [role.to_s, ContextAccounting.content_text(content).to_s.strip]
         end
 
-        def maybe_compact_history(conv_id, history)
-          # Guard against recursive compaction: if this thread is already compacting,
-          # skip to prevent infinite loops when compressor calls back into chat_direct
-          return history if Thread.current[:legion_compacting]
+        def maybe_compact_history(_conv_id, history)
+          # Summarization can invoke a child inference; never recursively compact.
+          return { messages: history, compacted: false } if Thread.current[:legion_compacting]
 
           conv_settings = Legion::Settings[:llm][:conversation]
-          return history unless conv_settings[:auto_compact]
-
-          threshold = conv_settings[:summarize_threshold]
-          target_tokens = conv_settings[:target_tokens]
-          preserve_recent = conv_settings[:preserve_recent]
-
-          estimated = Context::Compressor.estimate_tokens(history)
-          return history unless estimated >= threshold
+          return { messages: history, compacted: false } unless conv_settings[:auto_compact]
+          return { messages: history, compacted: false } if Legion::LLM::Context::Compressor.estimate_tokens(history) < conv_settings[:summarize_threshold]
 
           Thread.current[:legion_compacting] = true
           begin
-            compact = Context::Compressor.auto_compact(
-              history,
-              target_tokens:   target_tokens,
-              preserve_recent: preserve_recent
+            compact = Legion::LLM::Context::Compressor.auto_compact(
+              history, target_tokens: conv_settings[:target_tokens], preserve_recent: conv_settings[:preserve_recent]
             )
-
-            Conversation.replace(conv_id, compact)
-
-            @timeline.record(
-              category: :internal, key: 'context:compacted',
-              direction: :internal,
-              detail: "compacted #{history.size} messages (#{estimated} est. tokens) -> #{compact.size}",
-              from: 'compressor', to: 'pipeline'
-            )
-
-            compact
+            { messages: compact, compacted: true }
           ensure
             Thread.current[:legion_compacting] = nil
           end
@@ -1071,55 +1082,30 @@ module Legion
           conv_id = @request.conversation_id
           return unless conv_id
 
-          log.debug("[pipeline][context_store] action=store conversation_id=#{conv_id} message_count=#{@request.messages.size}")
-
-          # G3: @request.messages is Array<Canonical::Message> (Inference::Request
-          # canonicalizes at the entry) — the conversation store takes the
-          # canonical members directly; no legacy Types re-wrap at this seam.
-          @request.messages.each do |msg|
-            attrs = {
-              role:            msg.role,
-              content:         msg.text,
-              conversation_id: conv_id,
-              task_id:         @request.respond_to?(:task_id) ? @request.task_id : nil
-            }
-
-            attrs[:tool_calls]   = msg.tool_calls   if msg.tool_calls
-            attrs[:tool_call_id] = msg.tool_call_id if msg.tool_call_id
-            attrs[:name]         = msg.name if msg.name
-
-            Conversation.append(conv_id, **attrs)
-          end
-
-          # Persist intermediate tool-use messages from the native tool loop
-          persist_tool_loop_messages(conv_id) if @tool_loop_messages
-
-          assistant_response = nil
+          assistant = nil
           response_text = canonical_response_text(@raw_response)
           if response_text && !response_text.empty?
             tokens = @extracted_tokens || extract_tokens
-
-            # Capture tool_calls from the tool loop's final assistant message
-            final_tool_calls = tool_loop_final_tool_calls
-
-            # G3: the stored assistant turn is built from the canonical
-            # response members directly — no legacy Types re-wrap.
-            conv_attrs = {
-              role:          :assistant,
-              content:       response_text,
-              provider:      @resolved_provider,
-              model:         @resolved_model,
-              input_tokens:  tokens.respond_to?(:input_tokens) ? tokens.input_tokens : nil,
-              output_tokens: tokens.respond_to?(:output_tokens) ? tokens.output_tokens : nil
-            }
-            conv_attrs[:tool_calls] = final_tool_calls if final_tool_calls && !final_tool_calls.empty?
-
-            Conversation.append(conv_id, **conv_attrs)
-            assistant_response = response_text
+            assistant = Legion::Extensions::Llm::Canonical::Message.build(
+              role: :assistant, content: response_text,
+              provider: @resolved_provider, model: @resolved_model,
+              input_tokens: tokens.respond_to?(:input_tokens) ? tokens.input_tokens : nil,
+              output_tokens: tokens.respond_to?(:output_tokens) ? tokens.output_tokens : nil,
+              tool_calls: tool_loop_final_tool_calls
+            )
           end
-
-          trigger_async_curation(conv_id, @request.messages, assistant_response)
-
+          receipt = Legion::LLM::Inference::Conversation.ingest_turn(
+            conversation_id: conv_id, messages: @request.messages,
+            generated_messages: context_store_generated_messages, assistant_message: assistant,
+            task_id: @request.respond_to?(:task_id) ? @request.task_id : nil
+          )
+          trigger_async_curation(
+            conversation_id: conv_id, turn_messages: receipt[:request_messages] + receipt[:generated_messages],
+            assistant_response: receipt[:assistant_message]&.dig(:content), generation: receipt[:generation]
+          )
+          log.debug("[pipeline][context_store] action=store conversation_id=#{conv_id} " \
+                    "new_inputs=#{receipt[:request_messages].size} matched_inputs=#{receipt[:matched_message_ids].size} " \
+                    "generated=#{receipt[:generated_messages].size} assistant=#{!receipt[:assistant_message].nil?}")
           @timeline.record(
             category: :internal, key: 'context:stored',
             direction: :internal, detail: "stored to #{conv_id}",
@@ -1127,29 +1113,14 @@ module Legion
           )
         end
 
-        # Persist the intermediate assistant/tool messages generated during the native tool loop.
-        # The loop appends Canonical::Message assistant (tool_calls) then tool (tool_call_id)
-        # messages. Skip the first N messages (original inputs) and the last message
-        # (final assistant — stored by @raw_response).
-        def persist_tool_loop_messages(conv_id)
-          skip_count = @request.messages.size
-          intermediate = @tool_loop_messages[skip_count...-1]
-          return unless intermediate && !intermediate.empty?
+        # Preserve the existing native-loop selection; journal only stored rows.
+        def context_store_generated_messages
+          return [] unless @tool_loop_messages
 
-          task_id = @request.respond_to?(:task_id) ? @request.task_id : nil
-          intermediate.each do |msg|
-            attrs = { role: msg.role, content: msg.text, conversation_id: conv_id, task_id: task_id }
-            attrs[:tool_calls]   = msg.tool_calls   if msg.tool_calls
-            attrs[:tool_call_id] = msg.tool_call_id if msg.tool_call_id
-            attrs[:name]         = msg.name         if msg.name
-
-            Conversation.append(conv_id, **attrs)
-          end
-          log.debug("[pipeline][context_store] action=store_tool_loop_messages conversation_id=#{conv_id} stored=#{intermediate.size}")
+          @tool_loop_messages[@request.messages.size...-1] || []
         end
 
-        # Extract tool_calls from the tool loop's final assistant message (the last entry).
-        # The loop carries Canonical::Message; the stored shape is a plain hash.
+        # The owner projects final tool calls to the existing stored Hash shape.
         def tool_loop_final_tool_calls
           return nil if @tool_loop_messages.nil? || @tool_loop_messages.empty?
 
@@ -1159,16 +1130,17 @@ module Legion
           tool_calls = last.tool_calls
           return nil unless tool_calls && !tool_calls.empty?
 
-          tool_calls.map(&:to_h)
+          tool_calls
         end
 
-        def trigger_async_curation(conv_id, turn_messages, assistant_response)
-          Context::Curator.new(conversation_id: conv_id)
-                          .curate_turn(turn_messages:      turn_messages,
-                                       assistant_response: assistant_response)
+        def trigger_async_curation(conversation_id:, turn_messages:, assistant_response:, generation:)
+          Legion::LLM::Context::Curator.new(conversation_id: conversation_id)
+                                       .curate_turn(turn_messages: turn_messages, assistant_response: assistant_response, generation: generation)
+        rescue Legion::LLM::Inference::Conversation::InvariantError, Legion::LLM::Inference::Conversation::PendingArchiveError, ArgumentError, TypeError, NoMethodError
+          raise
         rescue StandardError => e
           @warnings << "context_curation trigger failed: #{e.message}"
-          handle_exception(e, level: :warn, operation: 'llm.pipeline.trigger_async_curation', conversation_id: conv_id)
+          handle_exception(e, level: :warn, operation: 'llm.pipeline.trigger_async_curation', conversation_id: conversation_id)
         end
 
         def step_response_return

@@ -1,0 +1,402 @@
+# frozen_string_literal: true
+
+require 'spec_helper'
+require 'timeout'
+require 'legion/llm/context/curator'
+
+RSpec.describe Legion::LLM::Inference::Conversation do
+  let(:workers) { [] }
+  let(:releases) { [] }
+
+  before do
+    described_class.reset!
+    @conversation_limit = Legion::Settings[:llm][:conversation][:max_conversations]
+  end
+
+  after do
+    releases.each { |queue| queue << true }
+    workers.select(&:alive?).each do |worker|
+      worker.kill
+      Timeout.timeout(5) { worker.join }
+    end
+    Legion::Settings[:llm][:conversation][:max_conversations] = @conversation_limit
+    described_class.reset!
+  end
+
+  def message(role:, content:)
+    Legion::Extensions::Llm::Canonical::Message.build(role:, content:)
+  end
+
+  def start_worker(&block)
+    workers << Thread.new do
+      Thread.current.report_on_exception = false
+      block.call
+    end
+    workers.last
+  end
+
+  def release_queue
+    releases << Queue.new
+    releases.last
+  end
+
+  def await_queue(queue:)
+    Timeout.timeout(5) { queue.pop }
+  end
+
+  def await_worker(worker:)
+    Timeout.timeout(5) { worker.value }
+  end
+
+  def archive_plan(snapshot:, retained: [])
+    dropped = snapshot.messages.reject { |row| retained.any? { |keep| keep[:id] == row[:id] } }
+    { backend: :local, payload: { content: dropped.map { |row| row[:content] }.join("\n"), metadata: { source: 'history' } },
+      retained_messages: retained, dropped_messages: dropped, accounting: {} }
+  end
+
+  def expect_token_error(reason:, &)
+    expect(&).to raise_error(described_class::InvalidHistoryTokenError) do |error|
+      expect(error.reason).to eq(reason)
+    end
+  end
+
+  it 'H01 detaches public graphs and freezes captured rows without freezing caller values' do
+    content = { nested: ['value'] }
+    row = described_class.append('detached', role: :user, content:)
+    content[:nested] << 'caller change'
+    row[:content][:nested] << 'returned change'
+    described_class.store_metadata('detached', title: 'before')
+
+    described_class.with_history_snapshot(conversation_id: 'detached') do |snapshot|
+      described_class.raw_messages('detached').first[:content][:nested] << 'read change'
+      described_class.append('detached', role: :user, content: 'later')
+      expect(snapshot.messages.map { |entry| entry[:content] }).to eq([{ nested: ['value'] }])
+      expect { snapshot.raw_messages.first[:content][:nested] << 'snapshot change' }.to raise_error(FrozenError)
+      expect(snapshot.raw_messages.last[:role]).to eq(described_class::METADATA_ROLE)
+    end
+    expect(described_class.messages('detached').first[:content]).to eq(nested: ['value'])
+  end
+
+  it 'rejects cyclic and service values before creating a record' do
+    cyclic = {}
+    cyclic[:self] = cyclic
+    expect { described_class.append('cycle', role: :user, content: cyclic) }.to raise_error(ArgumentError, /Cyclic/)
+    expect { described_class.append('service', role: :user, content: Mutex.new) }.to raise_error(ArgumentError, /Unsupported/)
+    expect(described_class.conversation_exists?('cycle')).to be false
+    expect(described_class.conversation_exists?('service')).to be false
+  end
+
+  it 'H02 H03 preserves concurrent ingestion and internal rows outside the follow-on candidate' do
+    first = described_class.append('commit', role: :user, content: 'first')
+    second = described_class.append('commit', role: :assistant, content: 'second')
+    old_metadata = described_class.store_metadata('commit', title: 'old')
+    described_class.with_history_snapshot(conversation_id: 'commit') do |snapshot|
+      writer = start_worker do
+        receipt = described_class.ingest_turn(
+          conversation_id: 'commit', messages: [message(role: :user, content: 'new')],
+          generated_messages: [], assistant_message: message(role: :assistant, content: 'reply')
+        )
+        described_class.store_metadata('commit', title: 'new')
+        receipt
+      end
+      receipt = await_worker(worker: writer)
+      replacement = described_class.prepare_replacement(snapshot:, messages: snapshot.messages.reverse)
+      follow_on = described_class.commit_replacement(snapshot:, replacement:)
+
+      expect(follow_on.messages.map { |row| row[:id] }).to eq([second[:id], first[:id]])
+      expect(follow_on.owned_regular_ids).to eq([second[:id], first[:id]])
+      expect(follow_on.raw_messages.last[:id]).to eq(old_metadata[:id])
+      expect(follow_on.raw_messages.size).to eq(3)
+      stored = described_class.messages('commit')
+      expect(stored.map { |row| row[:id] }).to eq(
+        [second[:id], first[:id], receipt[:request_messages].first[:id], receipt[:assistant_message][:id]]
+      )
+      expect(described_class.read_metadata('commit')[:title]).to eq('new')
+    end
+  end
+
+  it 'H04 serializes maintenance and captures the preceding committed projection' do
+    described_class.append('serial', role: :user, content: 'old')
+    pinned = Queue.new
+    allow(described_class).to receive(:pin_record).and_wrap_original do |original, record|
+      original.call(record)
+      pinned << true if record[:conversation_id] == 'serial' && record[:pins] == 2
+    end
+    worker = nil
+    described_class.with_history_snapshot(conversation_id: 'serial') do |snapshot|
+      worker = start_worker do
+        described_class.with_history_snapshot(conversation_id: 'serial', &:messages)
+      end
+      await_queue(queue: pinned)
+      replacement = described_class.prepare_replacement(snapshot:, messages: [{ role: :system, content: 'compacted' }])
+      described_class.commit_replacement(snapshot:, replacement:)
+    end
+    expect(await_worker(worker:).map { |row| row[:content] }).to eq(['compacted'])
+  end
+
+  it 'H10 keeps a concurrent tail outside compaction-followed-by-archive ownership' do
+    described_class.append('compact', role: :user, content: 'old')
+    described_class.with_history_snapshot(conversation_id: 'compact') do |snapshot|
+      tail = described_class.append('compact', role: :user, content: 'tail')
+      replacement = described_class.prepare_replacement(snapshot:, messages: [{ role: :system, content: 'summary' }])
+      compacted = described_class.commit_replacement(snapshot:, replacement:)
+      intent = described_class.begin_archive(snapshot: compacted, plan: archive_plan(snapshot: compacted))
+      expect(intent.payload[:content]).to eq('summary')
+      expect(intent.owned_regular_ids).not_to include(tail[:id])
+      expect(described_class.attempt_archive(snapshot: compacted, intent_id: intent.operation_id) { true }).to be true
+      follow_on = described_class.commit_archive(snapshot: compacted, intent_id: intent.operation_id)
+      expect(follow_on.messages).to eq([])
+      expect(described_class.messages('compact').map { |row| row[:id] }).to eq([tail[:id]])
+    end
+  end
+
+  it 'H06 H08 retries frozen coverage and preserves both entry-time and later tails' do
+    described_class.append('retry', role: :user, content: 'old')
+    intent = nil
+    described_class.with_history_snapshot(conversation_id: 'retry') do |snapshot|
+      plan = archive_plan(snapshot:)
+      intent = described_class.begin_archive(snapshot:, plan:)
+      plan[:payload][:content].replace('caller mutation')
+      expect { intent.operation_id.replace('changed identity') }.to raise_error(FrozenError)
+      expect { intent.dropped_message_ids.first.replace('changed coverage') }.to raise_error(FrozenError)
+      expect(described_class.attempt_archive(snapshot:, intent_id: intent.operation_id) { false }).to be false
+    end
+    entry_tail = described_class.append('retry', role: :user, content: 'entry tail')
+    described_class.with_history_snapshot(conversation_id: 'retry') do |snapshot|
+      late_tail = described_class.append('retry', role: :assistant, content: 'late tail')
+      expect(described_class.attempt_archive(snapshot:, intent_id: intent.operation_id) do |payload:, backend:|
+        expect(payload).to equal(intent.payload)
+        expect(payload[:content]).to eq('old')
+        expect(backend).to eq(:local)
+        true
+      end).to be true
+      follow_on = described_class.commit_archive(snapshot:, intent_id: intent.operation_id)
+      expect(follow_on.messages.map { |row| row[:id] }).to eq([entry_tail[:id]])
+      expect(described_class.messages('retry').map { |row| row[:id] }).to eq([entry_tail[:id], late_tail[:id]])
+      expect(described_class.pending_archive(snapshot: follow_on)).to be_nil
+    end
+  end
+
+  it 'H14 preserves current tombstones and parent links while retaining nonresident journal identities' do
+    first = described_class.append('visibility', role: :user, content: 'old')
+    retained = described_class.append('visibility', role: :assistant, content: 'kept')
+    intent = nil
+    described_class.with_history_snapshot(conversation_id: 'visibility') do |snapshot|
+      intent = described_class.begin_archive(snapshot:, plan: archive_plan(snapshot:, retained: [snapshot.messages.last]))
+      described_class.attempt_archive(snapshot:, intent_id: intent.operation_id) { false }
+    end
+    described_class.tombstone_item(conversation_id: 'visibility', item_id: retained[:id])
+    described_class.migrate_parent_links!('visibility')
+    described_class.with_history_snapshot(conversation_id: 'visibility') do |snapshot|
+      described_class.attempt_archive(snapshot:, intent_id: intent.operation_id) { true }
+      described_class.commit_archive(snapshot:, intent_id: intent.operation_id)
+    end
+    stored = described_class.messages('visibility').first
+    expect(stored).to include(id: retained[:id], parent_id: first[:id], __deleted__: true)
+    replay = described_class.ingest_turn(
+      conversation_id: 'visibility', messages: [message(role: :user, content: 'old'), message(role: :assistant, content: 'kept')],
+      generated_messages: [], assistant_message: nil
+    )
+    expect(replay[:request_messages]).to eq([])
+    expect(replay[:matched_message_ids]).to eq([first[:id], retained[:id]])
+  end
+
+  it 'H15 rejects legacy replacement while an archive is pending without canceling coverage' do
+    described_class.append('pending', role: :user, content: 'old')
+    described_class.with_history_snapshot(conversation_id: 'pending') do |snapshot|
+      intent = described_class.begin_archive(snapshot:, plan: archive_plan(snapshot:))
+      expect { described_class.replace('pending', []) }.to raise_error(described_class::PendingArchiveError)
+      expect(described_class.pending_archive(snapshot:)).to equal(intent)
+      expect(described_class.messages('pending').map { |row| row[:content] }).to eq(['old'])
+    end
+  end
+
+  it 'H16 protects held and waiting leases under LRU pressure and drains excess on unpin' do
+    Legion::Settings[:llm][:conversation][:max_conversations] = 1
+    described_class.append('pinned', role: :user, content: 'old')
+    entered = Queue.new
+    waiting = Queue.new
+    release = release_queue
+    allow(described_class).to receive(:pin_record).and_wrap_original do |original, record|
+      original.call(record)
+      waiting << true if record[:conversation_id] == 'pinned' && record[:pins] == 2
+    end
+    first = start_worker do
+      described_class.with_history_snapshot(conversation_id: 'pinned') do
+        entered << true
+        release.pop
+      end
+    end
+    await_queue(queue: entered)
+    second = start_worker { described_class.with_history_snapshot(conversation_id: 'pinned', &:messages) }
+    await_queue(queue: waiting)
+    described_class.with_history_snapshot(conversation_id: 'other', create: true) do
+      expect(described_class.conversation_exists?('pinned')).to be true
+      expect(described_class.conversation_exists?('other')).to be true
+    end
+    expect(described_class.conversation_exists?('other')).to be false
+    release << true
+    await_worker(worker: first)
+    expect(await_worker(worker: second).first[:content]).to eq('old')
+    described_class.append('third', role: :user, content: 'newer')
+    expect(described_class.conversation_exists?('pinned')).to be false
+  end
+
+  %i[reset recreate].each do |operation|
+    it "H17 waits for active pins before #{operation} and rejects old generations afterward" do
+      entered = Queue.new
+      condition = described_class.send(:registry_cv)
+      allow(condition).to receive(:wait).and_wrap_original do |original, *args|
+        entered << true
+        original.call(*args)
+      end
+      generation = nil
+      worker = nil
+      described_class.with_history_snapshot(conversation_id: 'epoch', create: true) do |snapshot|
+        generation = snapshot.generation
+        worker = start_worker do
+          operation == :reset ? described_class.reset! : described_class.create_conversation('epoch')
+        end
+        await_queue(queue: entered)
+        described_class.append('epoch', role: :user, content: 'before release')
+        expect(described_class.messages('epoch', expected_generation: generation).first[:content]).to eq('before release')
+      end
+      await_worker(worker:)
+      expect(described_class.messages('epoch', expected_generation: generation)).to be_nil
+      fresh = described_class.with_history_snapshot(conversation_id: 'epoch', create: true, &:generation)
+      expect(fresh).not_to eq(generation)
+      expect(described_class.messages('epoch')).to eq([])
+    end
+  end
+
+  it 'H17 H18 rejects self-reset, recreation and nested maintenance without releasing the outer lease' do
+    described_class.with_history_snapshot(conversation_id: 'self', create: true) do |snapshot|
+      { reset: -> { described_class.reset! }, recreate: -> { described_class.create_conversation('self') },
+        maintenance: -> { described_class.with_history_snapshot(conversation_id: 'self') { raise 'must not yield' } } }.each do |operation, call|
+        expect(&call).to raise_error(described_class::ReentrantHistoryOperationError) { |error| expect(error.operation).to eq(operation) }
+      end
+      expect(described_class.pending_archive(snapshot:)).to be_nil
+      described_class.append('self', role: :user, content: 'still active')
+    end
+    expect(described_class.messages('self').first[:content]).to eq('still active')
+  end
+
+  it 'H18 rejects foreign, expired, consumed, stale prepared and foreign-row tokens before mutation' do
+    expect_token_error(reason: :foreign) { described_class.pending_archive(snapshot: Object.new) }
+    expired = described_class.with_history_snapshot(conversation_id: 'expired', create: true) { |view| view }
+    expect_token_error(reason: :expired) { described_class.pending_archive(snapshot: expired) }
+    described_class.append('tokens', role: :user, content: 'original')
+    described_class.with_history_snapshot(conversation_id: 'tokens') do |snapshot|
+      expect_token_error(reason: :foreign_row) do
+        described_class.prepare_replacement(snapshot:, messages: [{ id: 'foreign-row', role: :user, content: 'wrong' }])
+      end
+      worker = start_worker { described_class.pending_archive(snapshot:) }
+      expect_token_error(reason: :foreign) { await_worker(worker:) }
+      prepared = described_class.prepare_replacement(snapshot:, messages: snapshot.messages)
+      described_class.with_history_snapshot(conversation_id: 'different', create: true) do |other|
+        expect_token_error(reason: :foreign) { described_class.commit_replacement(snapshot: other, replacement: prepared) }
+      end
+      follow_on = described_class.commit_replacement(snapshot:, replacement: prepared)
+      expect_token_error(reason: :consumed) { described_class.pending_archive(snapshot:) }
+      expect_token_error(reason: :ownership_changed) { described_class.commit_replacement(snapshot: follow_on, replacement: prepared) }
+      forged = follow_on.dup
+      forged.instance_variable_set(:@generation, 'wrong-generation')
+      expect_token_error(reason: :generation_mismatch) { described_class.pending_archive(snapshot: forged) }
+      expect(described_class.messages('tokens').map { |row| row[:content] }).to eq(['original'])
+    end
+  end
+
+  it 'H19 allocates synthetic rows without manufacturing client occurrences' do
+    original = described_class.append('synthetic', role: :user, content: 'old')
+    replacement_id = nil
+    described_class.with_history_snapshot(conversation_id: 'synthetic') do |snapshot|
+      prepared = described_class.prepare_replacement(snapshot:, messages: [{ role: :system, content: 'summary' }])
+      follow_on = described_class.commit_replacement(snapshot:, replacement: prepared)
+      replacement_id = follow_on.messages.first[:id]
+      expect(replacement_id).not_to eq(original[:id])
+      expect(follow_on.messages.first[:created_at]).to be_a(Time)
+    end
+    input = [message(role: :system, content: 'summary'), message(role: :user, content: 'next')]
+    admitted = described_class.ingest_turn(conversation_id: 'synthetic', messages: input, generated_messages: [], assistant_message: nil)
+    expect(admitted[:request_messages].map { |row| row[:content] }).to eq(%w[summary next])
+    expect(admitted[:request_messages].first[:id]).not_to eq(replacement_id)
+    replay = described_class.ingest_turn(conversation_id: 'synthetic', messages: input, generated_messages: [], assistant_message: nil)
+    expect(replay[:request_messages]).to eq([])
+  end
+
+  %i[handoff before_commit].each do |window|
+    it "H09 commits confirmed archival when interrupted during #{window}" do
+      described_class.append('interrupt', role: :user, content: 'old')
+      entered = Queue.new
+      release = release_queue
+      backend_calls = 0
+      seam = window == :handoff ? :publish_archive_confirmation : :commit_archive
+      first = true
+      allow(described_class).to receive(seam).and_wrap_original do |original, **kwargs|
+        if first
+          first = false
+          entered << true
+          release.pop
+        end
+        original.call(**kwargs)
+      end
+      worker = start_worker do
+        described_class.with_history_snapshot(conversation_id: 'interrupt') do |snapshot|
+          intent = described_class.begin_archive(snapshot:, plan: archive_plan(snapshot:))
+          described_class.attempt_archive(snapshot:, intent_id: intent.operation_id) do
+            backend_calls += 1
+            true
+          end
+          described_class.commit_archive(snapshot:, intent_id: intent.operation_id)
+        end
+      end
+      await_queue(queue: entered)
+      worker.raise(RuntimeError, 'deferred interruption')
+      release << true
+      expect { await_worker(worker:) }.to raise_error(RuntimeError, 'deferred interruption')
+      expect(described_class.messages('interrupt')).to eq([])
+      described_class.with_history_snapshot(conversation_id: 'interrupt') do |snapshot|
+        expect(described_class.pending_archive(snapshot:)).to be_nil
+      end
+      expect(backend_calls).to eq(1)
+    end
+  end
+
+  it 'H22 rekeys valid summaries in both locations and leaves stale or ID-less summaries inert' do
+    source = described_class.append('branch-summary', role: :user, content: 'verbose source')
+    %w[stale idless valid].each do |kind|
+      source_id = { 'valid' => source[:id], 'stale' => 'nonresident', 'idless' => nil }.fetch(kind)
+      described_class.append(
+        'branch-summary', role: described_class::CURATED_ROLE, source_id:, source_seq: source[:seq],
+        content: Legion::JSON.dump({ type: 'curated_message', source_id:, source_seq: source[:seq], content: "#{kind} summary" })
+      )
+    end
+    last = described_class.raw_messages('branch-summary').last
+    child = described_class.branch('branch-summary', from_message_id: last[:id])
+    child_source = described_class.messages(child).first
+    raw = described_class.raw_messages(child)
+    valid = raw.find { |row| row[:source_id] == child_source[:id] }
+    expect(child_source[:id]).not_to eq(source[:id])
+    expect(Legion::JSON.parse(valid[:content])[:source_id]).to eq(child_source[:id])
+    curated = Legion::LLM::Context::Curator.new(conversation_id: child).curated_messages(raw_messages: raw)
+    expect(curated.map { |row| row[:content] }).to eq(['valid summary'])
+  end
+
+  it 'H23 discards complete delayed batches after recreation or eviction without creating absent records' do
+    receipt = described_class.ingest_turn(
+      conversation_id: 'generation', messages: [message(role: :user, content: 'hello')],
+      generated_messages: [], assistant_message: nil
+    )
+    batch = [{ role: described_class::CURATED_ROLE, content: 'summary one' },
+             { role: described_class::METADATA_ROLE, content: 'summary two' }]
+    expect(described_class.append_internal_batch(conversation_id: 'generation', generation: receipt[:generation], messages: batch)).to be true
+    described_class.create_conversation('generation')
+    expect(described_class.append_internal_batch(conversation_id: 'generation', generation: receipt[:generation], messages: batch)).to be false
+    expect(described_class.raw_messages('generation')).to eq([])
+    Legion::Settings[:llm][:conversation][:max_conversations] = 1
+    fresh = described_class.with_history_snapshot(conversation_id: 'generation', &:generation)
+    described_class.append('newer', role: :user, content: 'new epoch')
+    expect(described_class.append_internal_batch(conversation_id: 'generation', generation: fresh, messages: batch)).to be false
+    expect(described_class.conversation_exists?('generation')).to be false
+  end
+end

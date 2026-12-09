@@ -130,12 +130,12 @@ RSpec.describe Legion::LLM::Context::Compressor do
     it 'does not compact when below threshold' do
       build_long_history(1_000)
 
-      Legion::Settings[:llm][:conversation] = {
+      Legion::Settings[:llm][:conversation].merge!(
         auto_compact:        true,
         summarize_threshold: 50_000,
         target_tokens:       20_000,
         preserve_recent:     10
-      }
+      )
 
       req = Legion::LLM::Inference::Request.build(
         messages:        [{ role: :user, content: 'hello' }],
@@ -154,12 +154,12 @@ RSpec.describe Legion::LLM::Context::Compressor do
     it 'compacts when above threshold' do
       build_long_history(60_000)
 
-      Legion::Settings[:llm][:conversation] = {
+      Legion::Settings[:llm][:conversation].merge!(
         auto_compact:        true,
         summarize_threshold: 50_000,
         target_tokens:       20_000,
         preserve_recent:     5
-      }
+      )
 
       req = Legion::LLM::Inference::Request.build(
         messages:        [{ role: :user, content: 'hello' }],
@@ -177,12 +177,12 @@ RSpec.describe Legion::LLM::Context::Compressor do
     it 'does not compact when auto_compact is false' do
       build_long_history(60_000)
 
-      Legion::Settings[:llm][:conversation] = {
+      Legion::Settings[:llm][:conversation].merge!(
         auto_compact:        false,
         summarize_threshold: 50_000,
         target_tokens:       20_000,
         preserve_recent:     5
-      }
+      )
 
       req = Legion::LLM::Inference::Request.build(
         messages:        [{ role: :user, content: 'hello' }],

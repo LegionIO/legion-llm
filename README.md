@@ -12,7 +12,7 @@
 <p align="center">
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg">
   <img alt="Ruby" src="https://img.shields.io/badge/ruby-3.4%2B-CC342D.svg">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.16.40-informational.svg">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.16.41-informational.svg">
   <img alt="Tests" src="https://img.shields.io/badge/tests-3200%2B%20examples%20·%200%20failures-success.svg">
   <img alt="RuboCop" src="https://img.shields.io/badge/rubocop-0%20offenses-success.svg">
 </p>
@@ -93,7 +93,7 @@ Both produced correct, specific technical answers and passed a multi-question re
 | `dedup_similar` | Jaccard-similarity dedup at a 0.85 threshold |
 | `drop_and_archive` | Archives overflow to the knowledge store rather than discarding it |
 
-Curation runs **after** each turn (async), never inside the tool loop, so it never adds latency to an in-flight request. With a 60K-token target the validated payloads stay comfortably in the 40–56K range.
+Per-turn summary computation is queued after the turn, outside the tool loop. Context-load compaction and archival still run synchronously; this change does not remove their latency. With a 60K-token target the previously validated payloads stayed in the 40–56K range.
 
 ### The knowledge loop
 
@@ -101,12 +101,24 @@ Curation runs **after** each turn (async), never inside the tool loop, so it nev
 
 History is removed only after confirmed persistence, including a confirmed existing-content duplicate. Failed, malformed, unknown, or async-only acknowledgments retain the history for a later attempt. A mixed-backend response must contain a confirmed persisted result; publishing an archive request alone is insufficient.
 
-Replay-safe history storage and append-preserving archival are being implemented together in
+Replay-safe storage and append-preserving archival address
 [#207](https://github.com/LegionIO/legion-llm/issues/207) and [#214](https://github.com/LegionIO/legion-llm/issues/214).
 The [approved design](https://github.com/LegionIO/legion-llm/issues/207#issuecomment-7535369738)
-and [regression/release plan](https://github.com/LegionIO/legion-llm/issues/207#issuecomment-7537995986)
-define the occurrence, concurrency, retry, and lifecycle contracts. Changes are confined to this gem;
-provider adapters and Apollo remain unchanged.
+and [regression/release contract](https://github.com/LegionIO/legion-llm/issues/207#issuecomment-7537995986)
+cover the following behavior:
+
+- **Contextual replay:** multi-message input is reconciled against an ordered occurrence journal, including history whose payload was already archived. Full, suffix, mixed, and reordered replays retain recognized identities. A singleton input or direct append is always new; identical multi-message exchanges are treated as contextual replay.
+- **Concurrent writes:** compaction and archival serialize per conversation, but ordinary appends continue during persistence. Commits preserve newer messages and current internal records without including them in an older snapshot's next transformation.
+- **Uncertain acknowledgments:** the same frozen payload, backend, and covered IDs are retried. A pending failure or disabled archive retains the complete prompt history. Confirmation finishes local cleanup before fallible bookkeeping; backend delivery is not claimed exactly-once.
+- **Curation identity:** summaries substitute only by source UUID, never recycled sequence or equal text. Delayed jobs cannot write into a recreated or evicted conversation.
+
+The journal contains signatures and UUID bindings, not archived bodies. It grows with admitted
+occurrences for that in-memory record's lifetime and ends on reset, explicit recreation, or eviction.
+General reordered-history alignment has quadratic worst-case time and linear working memory;
+normal prefix/subsequence replay uses linear signature comparisons. This does not solve
+[#215](https://github.com/LegionIO/legion-llm/issues/215)'s synchronous work or
+[#216](https://github.com/LegionIO/legion-llm/issues/216)'s derived-record retention.
+Provider adapters and Apollo remain unchanged.
 
 Apollo is two stores. The local per-node store ([legion-apollo](https://github.com/LegionIO/legion-apollo)) starts knowledge at confidence 0.5, corroborates at +0.15, decays at 0.005 per pass, and archives below 0.1 ([confidence.rb](https://github.com/LegionIO/legion-apollo/blob/main/lib/legion/apollo/helpers/confidence.rb)). The shared cross-node store ([lex-apollo](https://github.com/LegionIO/lex-apollo)) corroborates at +0.3 — only when a ≥0.9-cosine match arrives from a *different* provider — and begins time decay after 168 hours. The pipeline steps here use the local store (`Legion::Apollo::Local`).
 
