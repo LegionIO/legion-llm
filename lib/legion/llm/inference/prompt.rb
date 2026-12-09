@@ -218,6 +218,7 @@ module Legion
             modality:         base.modality,
             hooks:            base.hooks,
             conversation_id:  base.conversation_id,
+            history_mode:     base.history_mode,
             idempotency_key:  base.idempotency_key,
             schema_version:   base.schema_version,
             id:               base.id,

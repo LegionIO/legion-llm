@@ -24,17 +24,24 @@ module Legion
             signature = ReplayState.legacy_signature(attributes: prepared) unless internal_role?(role)
             row = nil
             with_record(conversation_id, create: true) do |record|
-              record[:write_monitor].synchronize do
-                row = prepared.merge(seq: next_seq(record)).freeze
-                next_state = record[:replay_state]
-                unless internal_role?(role)
-                  binding = { message_id: row[:id], signature:, origin: signature ? :input : :opaque }
-                  next_state = ReplayState.new(entries: next_state.entries + [binding])
+              if internal_role?(role)
+                record[:write_monitor].synchronize do
+                  row = prepared.merge(seq: next_seq(record)).freeze
+                  record[:messages] = (record[:messages] + [row]).freeze
                 end
-                next_messages = (record[:messages] + [row]).freeze
-                ::Thread.handle_interrupt(::Exception => :never) do
-                  record[:messages] = next_messages
-                  record[:replay_state] = next_state
+              else
+                record[:replay_mutex].synchronize do
+                  state = record[:write_monitor].synchronize { record[:replay_state] } # rubocop:disable Legion/Framework/MutexNestedSync -- fixed replay -> payload lock order
+                  binding = { message_id: prepared[:id], signature:, origin: signature ? :input : :opaque }
+                  next_state = ReplayState.new(entries: state.entries + [binding])
+                  record[:write_monitor].synchronize do # rubocop:disable Legion/Framework/MutexNestedSync -- fixed replay -> payload lock order
+                    row = prepared.merge(seq: next_seq(record)).freeze
+                    next_messages = (record[:messages] + [row]).freeze
+                    ::Thread.handle_interrupt(::Exception => :never) do
+                      record[:messages] = next_messages
+                      record[:replay_state] = next_state
+                    end
+                  end
                 end
               end
             end
@@ -76,7 +83,9 @@ module Legion
             detached(result.sort_by { |message| message[:seq] })
           end
 
-          def ingest_turn(conversation_id:, messages:, generated_messages:, assistant_message:, task_id: nil, **)
+          def ingest_turn(conversation_id:, messages:, generated_messages:, assistant_message:, task_id: nil, history_mode: :replay, **)
+            raise ArgumentError, 'history_mode must be :delta or :replay' unless %i[delta replay].include?(history_mode)
+
             canonical_class = Legion::Extensions::Llm::Canonical::Message
             input = validate_canonical_messages(messages, canonical_class)
             generated = validate_canonical_messages(generated_messages, canonical_class)
@@ -92,14 +101,15 @@ module Legion
 
             receipt = nil
             with_record(conversation_id, create: true) do |record|
-              record[:write_monitor].synchronize do
-                matches = record[:replay_state].align(signatures: input_signatures)
+              record[:replay_mutex].synchronize do
+                state = record[:write_monitor].synchronize { record[:replay_state] } # rubocop:disable Legion/Framework/MutexNestedSync -- fixed replay -> payload lock order
+                matches = history_mode == :replay ? state.align(signatures: input_signatures) : []
                 matches_by_input = matches.to_h
-                matched_ids = matches.map { |(_, journal_index)| record[:replay_state].entries[journal_index][:message_id] }
+                matched_ids = matches.map { |(_, journal_index)| state.entries[journal_index][:message_id] }
                 new_input = []
                 input_bindings = prepared_input.each_with_index.map do |row, index|
                   if matches_by_input.key?(index)
-                    record[:replay_state].entries[matches_by_input[index]]
+                    state.entries[matches_by_input[index]]
                   else
                     allocated = row.merge(id: SecureRandom.uuid)
                     new_input << allocated
@@ -114,21 +124,23 @@ module Legion
                   signature = assistant_signature unless input.empty?
                   generated_bindings << { message_id: prepared_assistant[:id], signature:, origin: signature ? :generated : :opaque }
                 end
-                next_state = record[:replay_state].merge(input_bindings:, matches:, generated_bindings:)
+                next_state = state.merge(input_bindings:, matches:, generated_bindings:)
                 new_generated = prepared_generated + (prepared_assistant ? [prepared_assistant] : [])
-                rows = assign_rows(record:, rows: new_input + new_generated)
-                next_messages = (record[:messages] + rows).freeze
-                generated_rows = rows.drop(new_input.length)
-                receipt = {
-                  request_messages:    detached(rows.take(new_input.length)),
-                  generated_messages:  detached(generated_rows.take(prepared_generated.length)),
-                  assistant_message:   prepared_assistant && detached(generated_rows.last),
-                  matched_message_ids: detached(matched_ids),
-                  generation:          record[:generation]
-                }.freeze
-                ::Thread.handle_interrupt(::Exception => :never) do
-                  record[:messages] = next_messages
-                  record[:replay_state] = next_state
+                record[:write_monitor].synchronize do # rubocop:disable Legion/Framework/MutexNestedSync -- fixed replay -> payload lock order
+                  rows = assign_rows(record:, rows: new_input + new_generated)
+                  next_messages = (record[:messages] + rows).freeze
+                  generated_rows = rows.drop(new_input.length)
+                  receipt = {
+                    request_messages:    detached(rows.take(new_input.length)),
+                    generated_messages:  detached(generated_rows.take(prepared_generated.length)),
+                    assistant_message:   prepared_assistant && detached(generated_rows.last),
+                    matched_message_ids: detached(matched_ids),
+                    generation:          record[:generation]
+                  }.freeze
+                  ::Thread.handle_interrupt(::Exception => :never) do
+                    record[:messages] = next_messages
+                    record[:replay_state] = next_state
+                  end
                 end
               end
             end
@@ -311,30 +323,32 @@ module Legion
             prefix = reconstruct_chain(source[:rows]).select { |message| message[:seq] <= target[:seq] }
             child_id = SecureRandom.uuid
             with_record(child_id, create: true) do |record|
-              record[:write_monitor].synchronize do
-                id_map = prefix.to_h { |message| [message[:id], SecureRandom.uuid] }
-                rows = prefix.map do |message|
-                  message.merge(id: id_map[message[:id]], conversation_id: child_id,
-                                parent_id: id_map[message[:parent_id]])
-                end
-                assigned = assign_rows(record:, rows:)
-                source_to_child = prefix.each_with_index.to_h { |message, index| [message[:id], assigned[index]] }
-                assigned = detached(assigned.map { |row| remap_branch_summary(row:, source_to_child:) }, immutable: true)
-                entries = source[:replay_state].entries.filter_map do |binding|
-                  next unless id_map.key?(binding[:message_id])
+              record[:replay_mutex].synchronize do
+                record[:write_monitor].synchronize do # rubocop:disable Legion/Framework/MutexNestedSync -- fixed replay -> payload lock order
+                  id_map = prefix.to_h { |message| [message[:id], SecureRandom.uuid] }
+                  rows = prefix.map do |message|
+                    message.merge(id: id_map[message[:id]], conversation_id: child_id,
+                                  parent_id: id_map[message[:parent_id]])
+                  end
+                  assigned = assign_rows(record:, rows:)
+                  source_to_child = prefix.each_with_index.to_h { |message, index| [message[:id], assigned[index]] }
+                  assigned = detached(assigned.map { |row| remap_branch_summary(row:, source_to_child:) }, immutable: true)
+                  entries = source[:replay_state].entries.filter_map do |binding|
+                    next unless id_map.key?(binding[:message_id])
 
-                  binding.merge(message_id: id_map[binding[:message_id]])
-                end
-                represented = entries.to_set { |binding| binding[:message_id] }
-                prefix.each do |message|
-                  next if internal_role?(message[:role]) || represented.include?(id_map[message[:id]])
+                    binding.merge(message_id: id_map[binding[:message_id]])
+                  end
+                  represented = entries.to_set { |binding| binding[:message_id] }
+                  prefix.each do |message|
+                    next if internal_role?(message[:role]) || represented.include?(id_map[message[:id]])
 
-                  entries << { message_id: id_map[message[:id]], signature: nil, origin: :opaque }
-                end
-                next_state = ReplayState.new(entries:)
-                ::Thread.handle_interrupt(::Exception => :never) do
-                  record[:messages] = assigned
-                  record[:replay_state] = next_state
+                    entries << { message_id: id_map[message[:id]], signature: nil, origin: :opaque }
+                  end
+                  next_state = ReplayState.new(entries:)
+                  ::Thread.handle_interrupt(::Exception => :never) do
+                    record[:messages] = assigned
+                    record[:replay_state] = next_state
+                  end
                 end
               end
             end
@@ -359,9 +373,9 @@ module Legion
             row
           end
 
-          def with_history_snapshot(conversation_id:, create: false, **)
+          def with_history_snapshot(conversation_id:, create: false, wait: true, **)
             result = nil
-            with_maintenance(conversation_id, create:) do |record, lease|
+            with_maintenance(conversation_id, create:, wait:) do |record, lease|
               raw = record[:write_monitor].synchronize { detached(record[:messages], immutable: true) }
               public_rows = raw.reject { |message| internal_role?(message[:role]) }
               snapshot = Snapshot.new(lease:, raw_messages: raw, messages: chain_or_seq(public_rows))
@@ -369,6 +383,17 @@ module Legion
               result = yield(snapshot)
             end
             result
+          end
+
+          def read_snapshot(conversation_id:, **)
+            with_record(conversation_id, create: false) do |record|
+              record[:write_monitor].synchronize do
+                raw = detached(record[:messages], immutable: true)
+                public_rows = raw.reject { |message| internal_role?(message[:role]) }
+                Snapshot.new(lease: nil, generation: record[:generation], revision: record[:revision],
+                             raw_messages: raw, messages: chain_or_seq(public_rows), owned_regular_ids: [])
+              end
+            end
           end
 
           def prepare_replacement(snapshot:, messages:, **)
@@ -482,7 +507,7 @@ module Legion
             {
               conversation_id:, metadata: detached(metadata, immutable: true), messages: [].freeze,
               replay_state: ReplayState.new, generation: SecureRandom.uuid.freeze, revision: 0,
-              write_monitor: Monitor.new, maintenance_mutex: Mutex.new, pending_archive: nil,
+              write_monitor: Monitor.new, replay_mutex: Mutex.new, maintenance_mutex: Mutex.new, pending_archive: nil,
               pins: 0, pin_owners: Hash.new(0), lru_tick: next_tick, sticky_state: nil
             }
           end
@@ -521,8 +546,9 @@ module Legion
             end
           end
 
-          def with_maintenance(conversation_id, create:)
+          def with_maintenance(conversation_id, create:, wait: true)
             if Thread.current.thread_variable_get(:legion_llm_history_lease)&.active
+              return nil unless wait
               return nil unless create || conversation_exists?(conversation_id)
 
               raise ReentrantHistoryOperationError.new(operation: :maintenance)
@@ -536,8 +562,13 @@ module Legion
               return nil unless record
               raise ReentrantHistoryOperationError.new(operation: :maintenance) if record[:maintenance_owner] == Thread.current
 
-              ::Thread.handle_interrupt(::Exception => :on_blocking) { record[:maintenance_mutex].lock }
-              locked = true
+              if wait
+                ::Thread.handle_interrupt(::Exception => :on_blocking) { record[:maintenance_mutex].lock }
+                locked = true
+              else
+                locked = record[:maintenance_mutex].try_lock
+                next unless locked
+              end
               record[:maintenance_owner] = Thread.current
               lease = HistoryLease.new(record:)
               Thread.current.thread_variable_set(:legion_llm_history_lease, lease)
@@ -718,23 +749,32 @@ module Legion
             rows = replacement.send(:rows)
             record = lease.record
             record[:write_monitor].synchronize do
-              owned = (intent ? intent.owned_regular_ids : snapshot.owned_regular_ids).to_set
-              current_regular = record[:messages].reject { |message| internal_role?(message[:role]) }
-              current_by_id = current_regular.to_h { |message| [message[:id], message] }
-              concurrent = current_regular.reject { |message| owned.include?(message[:id]) }
-              retained = rows.map do |row|
-                current = current_by_id[row[:id]]
-                current ? row.merge(parent_id: current[:parent_id], __deleted__: current[:__deleted__]) : row
+              internals, current_regular = record[:messages].partition { |message| internal_role?(message[:role]) }
+              if intent&.projection_superseded
+                dropped = intent.dropped_message_ids.to_set
+                retained = current_regular.reject { |row| dropped.include?(row[:id]) }
+                result_rows = assign_rows(record:, rows: retained + internals, start_seq: 1).freeze
+                entry_ids = snapshot.messages.to_set { |row| row[:id] }
+                submitted = result_rows.take(retained.length).select { |row| entry_ids.include?(row[:id]) }
+                follow_on_rows = submitted
+              else
+                owned = (intent ? intent.owned_regular_ids : snapshot.owned_regular_ids).to_set
+                current_by_id = current_regular.to_h { |message| [message[:id], message] }
+                concurrent = current_regular.reject { |message| owned.include?(message[:id]) }
+                retained = rows.map do |row|
+                  current = current_by_id[row[:id]]
+                  current ? row.merge(parent_id: current[:parent_id], __deleted__: current[:__deleted__]) : row
+                end
+                result_rows = assign_rows(record:, rows: retained + concurrent + internals, start_seq: 1).freeze
+                submitted = result_rows.take(retained.length)
+                follow_on_rows = submitted
+                if intent
+                  published_by_id = result_rows.to_h { |row| [row[:id], row] }
+                  entry_tail = snapshot.messages.reject { |row| owned.include?(row[:id]) }
+                  follow_on_rows += entry_tail.map { |row| published_by_id.fetch(row[:id]) }
+                end
               end
-              internals = record[:messages].select { |message| internal_role?(message[:role]) }
-              result_rows = assign_rows(record:, rows: retained + concurrent + internals, start_seq: 1).freeze
-              submitted = result_rows.take(retained.length)
-              follow_on_rows = submitted
-              if intent
-                published_by_id = result_rows.to_h { |row| [row[:id], row] }
-                entry_tail = snapshot.messages.reject { |row| owned.include?(row[:id]) }
-                follow_on_rows += entry_tail.map { |row| published_by_id.fetch(row[:id]) }
-              end
+              pending = record[:pending_archive]&.supersede_projection unless intent
               original_internals = snapshot.raw_messages.select { |row| internal_role?(row[:role]) }
               revision = lease.revision + 1
               follow_on = Snapshot.new(
@@ -744,7 +784,7 @@ module Legion
               ::Thread.handle_interrupt(::Exception => :never) do
                 record[:messages] = result_rows
                 record[:revision] = revision
-                record[:pending_archive] = nil if intent
+                record[:pending_archive] = pending
                 lease.revision = revision
                 lease.snapshot = follow_on
               end

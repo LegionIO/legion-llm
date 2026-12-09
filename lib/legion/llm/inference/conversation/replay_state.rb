@@ -169,6 +169,7 @@ module Legion
             raise ArgumentError, 'journal entries must be an Array' unless entries.is_a?(Array)
 
             @by_id = {}
+            @signature_positions = {}
             @entries = entries.map do |entry|
               unless entry.is_a?(Hash) && entry[:message_id].is_a?(String) &&
                      (entry[:signature].nil? ? entry[:origin] == :opaque : entry[:signature].is_a?(String) && %i[input generated opaque].include?(entry[:origin]))
@@ -178,9 +179,12 @@ module Legion
 
               binding = { message_id: entry[:message_id].dup.freeze, signature: entry[:signature]&.dup&.freeze,
                           origin: entry[:origin] }.freeze
+              (@signature_positions[binding[:signature]] ||= []) << @by_id.size if binding[:signature]
               @by_id[binding[:message_id]] = binding
             end.freeze
             @by_id.freeze
+            @signature_positions.each_value(&:freeze)
+            @signature_positions.freeze
             freeze
           end
 
@@ -277,16 +281,19 @@ module Legion
 
           def rightmost_subsequence(signatures:, start:)
             pairs = []
-            incoming = signatures.size - 1
             journal = entries.size - 1
-            while incoming >= start && journal >= start
-              if matching?(signature: signatures[incoming], journal_index: journal)
-                pairs << [incoming, journal]
-                incoming -= 1
-              end
+            (signatures.size - 1).downto(start) do |incoming|
+              positions = @signature_positions[signatures[incoming]]
+              next unless positions && positions.last >= start
+
+              journal -= 1 while journal >= start && !matching?(signature: signatures[incoming], journal_index: journal)
+              return nil if journal < start
+
+              pairs << [incoming, journal]
               journal -= 1
             end
-            pairs.reverse! if incoming < start
+            # Every eligible input matched: largest-split Hirschberg chooses this same rightmost embedding.
+            pairs.reverse!
           end
 
           def align_ranges(signatures:, incoming_start:, incoming_end:, journal_start:, journal_end:, pairs:)
@@ -330,6 +337,78 @@ module Legion
           end
 
           def lcs_lengths(signatures:, incoming_start:, incoming_end:, journal_start:, journal_end:, reverse:)
+            height = incoming_end - incoming_start
+            width = journal_end - journal_start
+            match_ranges = {}
+            match_count = 0
+            incoming_start.upto(incoming_end - 1) do |incoming|
+              signature = signatures[incoming]
+              positions = @signature_positions[signature]
+              next unless positions
+
+              range = match_ranges[signature] ||= [
+                positions,
+                positions.bsearch_index { |index| index >= journal_start } || positions.size,
+                positions.bsearch_index { |index| index >= journal_end } || positions.size
+              ]
+              match_count += range[2] - range[1]
+            end
+
+            if ((match_count + width) * width.bit_length) + height < height * width
+              sparse_lcs_lengths(signatures: signatures, incoming_start: incoming_start, incoming_end: incoming_end,
+                                 journal_start: journal_start, journal_end: journal_end, reverse: reverse, match_ranges: match_ranges)
+            else
+              dense_lcs_lengths(signatures: signatures, incoming_start: incoming_start, incoming_end: incoming_end,
+                                journal_start: journal_start, journal_end: journal_end, reverse: reverse)
+            end
+          end
+
+          def sparse_lcs_lengths(signatures:, incoming_start:, incoming_end:, journal_start:, journal_end:, reverse:, match_ranges:)
+            width = journal_end - journal_start
+            tree = Array.new(width + 1, 0)
+            (incoming_end - incoming_start).times do |step|
+              incoming = reverse ? incoming_end - step - 1 : incoming_start + step
+              range = match_ranges[signatures[incoming]]
+              next unless range
+
+              positions, first, after = range
+              # Descending traversal prevents a single incoming occurrence from extending itself.
+              if reverse
+                first.upto(after - 1) do |index|
+                  offset = journal_end - positions[index] - 1
+                  sparse_lcs_update(tree: tree, index: offset + 1)
+                end
+              else
+                (after - first - 1).downto(0) do |reverse_index|
+                  offset = positions[first + reverse_index] - journal_start
+                  sparse_lcs_update(tree: tree, index: offset + 1)
+                end
+              end
+            end
+
+            Array.new(width + 1) do |offset|
+              sparse_lcs_query(tree: tree, index: offset)
+            end
+          end
+
+          def sparse_lcs_update(tree:, index:)
+            value = sparse_lcs_query(tree: tree, index: index - 1) + 1
+            while index < tree.size
+              tree[index] = value if tree[index] < value
+              index += index & -index
+            end
+          end
+
+          def sparse_lcs_query(tree:, index:)
+            value = 0
+            while index.positive?
+              value = tree[index] if tree[index] > value
+              index -= index & -index
+            end
+            value
+          end
+
+          def dense_lcs_lengths(signatures:, incoming_start:, incoming_end:, journal_start:, journal_end:, reverse:)
             width = journal_end - journal_start
             previous = Array.new(width + 1, 0)
             current = Array.new(width + 1, 0)

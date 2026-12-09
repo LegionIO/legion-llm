@@ -57,10 +57,11 @@ module Legion
 
           attr_reader :generation, :raw_messages, :messages, :owned_regular_ids
 
-          def initialize(lease:, raw_messages:, messages:, owned_regular_ids: nil, revision: lease.revision, **)
+          def initialize(lease:, raw_messages:, messages:, owned_regular_ids: nil, revision: lease.revision,
+                         generation: lease.record[:generation], **)
             @lease = lease
             @revision = revision
-            @generation = lease.record[:generation]
+            @generation = generation
             @raw_messages = raw_messages.freeze
             @messages = messages.freeze
             @owned_regular_ids = (owned_regular_ids || messages.map { |row| row[:id] }).freeze
@@ -91,10 +92,10 @@ module Legion
           include Legion::Logging::Helper
 
           attr_reader :generation, :operation_id, :status, :backend, :payload,
-                      :owned_regular_ids, :prepared_retained_rows, :dropped_message_ids, :accounting
+                      :owned_regular_ids, :prepared_retained_rows, :dropped_message_ids, :accounting, :projection_superseded
 
           def initialize(generation:, operation_id:, status:, backend:, payload:, owned_regular_ids:,
-                         prepared_retained_rows:, dropped_message_ids:, accounting:, **)
+                         prepared_retained_rows:, dropped_message_ids:, accounting:, projection_superseded: false, **)
             @generation = generation
             @operation_id = operation_id.dup.freeze
             @status = status
@@ -104,6 +105,7 @@ module Legion
             @prepared_retained_rows = prepared_retained_rows
             @dropped_message_ids = dropped_message_ids
             @accounting = accounting
+            @projection_superseded = projection_superseded
             freeze
           end
 
@@ -111,7 +113,16 @@ module Legion
             self.class.new(generation: generation, operation_id: operation_id, status: :confirmed,
                            backend: backend, payload: payload, owned_regular_ids: owned_regular_ids,
                            prepared_retained_rows: prepared_retained_rows,
-                           dropped_message_ids: dropped_message_ids, accounting: accounting)
+                           dropped_message_ids: dropped_message_ids, accounting: accounting, projection_superseded: projection_superseded)
+          end
+
+          def supersede_projection(**)
+            return self if projection_superseded
+
+            self.class.new(generation: generation, operation_id: operation_id, status: status,
+                           backend: backend, payload: payload, owned_regular_ids: owned_regular_ids,
+                           prepared_retained_rows: prepared_retained_rows,
+                           dropped_message_ids: dropped_message_ids, accounting: accounting, projection_superseded: true)
           end
         end
 

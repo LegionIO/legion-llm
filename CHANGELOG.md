@@ -8,6 +8,10 @@
 - Fence delayed curation by conversation generation and substitute summaries only by source UUID. Preserve parent/group ordering, branch identity, tombstone visibility, and active records under LRU pressure.
 - Pin sticky and skill-state readers through reset/recreation. Reuse the active lease for same-record nested reads/appends, defer their LRU bookkeeping, and reject nested maintenance while allowing child-conversation writes.
 - Isolate escaping failures at the optional archive backend boundary without suppressing owner invariants or acknowledgment-parser defects. Keep optional curation admission failures nonfatal after the provider response and conversation turn have been stored.
+- Preserve every explicit native/Ruby delta, including repeated system/user and multi-user turns. Carry validated request-local delivery intent through native, standard-client, and legacy API ingress without leaking it into provider parameters.
+- Keep requests moving behind another request's maintenance owner using an immutable read-only view and prompt-only compaction. Move alignment outside the payload monitor and accelerate changed-prefix/sparse replay without changing deterministic matching.
+- Continue independent compaction while an archive is unconfirmed or disabled. Confirm only the original frozen coverage without resurrecting superseded retained rows or dropping unarchived/current messages.
+- Combine dispatch enrichment with caller instructions in one leading system message without flattening annotated/media blocks or mutating caller input; unsupported provider shapes remain explicit errors. Correct the legacy Anthropic tool-definition lookup exposed by compatibility coverage.
 - Add replay, snapshot, lifecycle, interruption, and real SQLite regression coverage across Chat Completions, Responses, and Messages in synchronous and streaming modes. Existing live E2Es remain unchanged.
 
 ## [0.16.40] - 2026-12-04

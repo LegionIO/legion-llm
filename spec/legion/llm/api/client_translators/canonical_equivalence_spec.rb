@@ -227,4 +227,47 @@ RSpec.describe 'client translator canonical equivalence' do
     expect(result.content.first.metadata).to eq(origin: 'lookup', citations: citations)
     expect(Legion::JSON.dump(payload)).to eq(original)
   end
+  it 'marks normal protocol history as replay and Responses continuations as delta' do
+    input = [
+      { role: 'system', content: [{ type: 'input_text', text: 'Keep media intact.' }] },
+      { role: 'user', content: [{ type: 'input_text', text: 'hello' }, { type: 'input_image', image_url: 'data:image/png;base64,abc' }] }
+    ]
+    chat_request = chat.parse_request({ messages: input }, {})
+    responses_previous = responses.parse_request(
+      { input: input, previous_response_id: 'resp_1' },
+      'HTTP_THREAD_ID' => 'thread-1'
+    )
+    responses_conversation = responses.parse_request({ input: input, conversation: 'conv_1' }, {})
+
+    chat_inference = chat.build_inference_request(chat_request, request_id: 'chat-replay', server_caller: {})
+    previous_inference = responses.build_inference_request(responses_previous, request_id: 'responses-previous', server_caller: {})
+    conversation_inference = responses.build_inference_request(responses_conversation, request_id: 'responses-conversation', server_caller: {})
+
+    expect(chat_inference.history_mode).to eq(:replay)
+    expect(previous_inference.history_mode).to eq(:delta)
+    expect(conversation_inference.history_mode).to eq(:delta)
+    expect(chat_inference.messages).to eq(chat_request.messages)
+    expect(previous_inference.messages).to eq(responses_previous.messages)
+    expect(previous_inference.conversation_id).to eq('thread-1')
+  end
+
+  it 'does not infer delta from header-only conversation identifiers' do
+    request = responses.parse_request(
+      { input: [{ role: 'user', content: 'hello' }] },
+      'HTTP_X_LEGION_CONVERSATION_ID' => 'header-conversation'
+    )
+
+    inference = responses.build_inference_request(request, request_id: 'header-replay', server_caller: {})
+
+    expect(inference.history_mode).to eq(:replay)
+  end
+
+  it 'rejects invalid canonical delivery metadata before building an inference request' do
+    request = chat.parse_request({ messages: [{ role: 'user', content: 'hello' }] }, {})
+    invalid = request.with(metadata: request.metadata.merge(history_mode: :invalid))
+
+    expect do
+      chat.build_inference_request(invalid, request_id: 'invalid-mode', server_caller: {})
+    end.to raise_error(ArgumentError, /history_mode must be :delta or :replay/)
+  end
 end

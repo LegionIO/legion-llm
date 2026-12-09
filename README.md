@@ -99,7 +99,7 @@ Per-turn summary computation is queued after the turn, outside the tool loop. Co
 
 `drop_and_archive` is the strategy that makes curation more than a bigger trash can: instead of discarding overflow context, it sends it to the Apollo knowledge store, where it stays retrievable on future turns. Client-side compaction is lossy truncation — once it's gone, it's gone. This is archival: a fact from turn 3 can resurface at turn 300.
 
-History is removed only after confirmed persistence, including a confirmed existing-content duplicate. Failed, malformed, unknown, or async-only acknowledgments retain the history for a later attempt. A mixed-backend response must contain a confirmed persisted result; publishing an archive request alone is insufficient.
+Archive-driven removal occurs only after confirmed persistence, including a confirmed existing-content duplicate. Failed, malformed, unknown, or async-only acknowledgments retain the frozen archive submission for a later attempt. Independent automatic compaction can still replace active history. A mixed-backend response must contain a confirmed persisted result; publishing an archive request alone is insufficient.
 
 Replay-safe storage and append-preserving archival address
 [#207](https://github.com/LegionIO/legion-llm/issues/207) and [#214](https://github.com/LegionIO/legion-llm/issues/214).
@@ -107,16 +107,18 @@ The [approved design](https://github.com/LegionIO/legion-llm/issues/207#issuecom
 and [regression/release contract](https://github.com/LegionIO/legion-llm/issues/207#issuecomment-7537995986)
 cover the following behavior:
 
-- **Contextual replay:** multi-message input is reconciled against an ordered occurrence journal, including history whose payload was already archived. Full, suffix, mixed, and reordered replays retain recognized identities. A singleton input or direct append is always new; identical multi-message exchanges are treated as contextual replay.
-- **Concurrent writes:** compaction and archival serialize per conversation, but ordinary appends continue during persistence. Commits preserve newer messages and current internal records without including them in an older snapshot's next transformation.
-- **Uncertain acknowledgments:** the same frozen payload, backend, and covered IDs are retried. A pending failure or disabled archive retains the complete prompt history. Confirmation finishes local cleanup before fallible bookkeeping; backend delivery is not claimed exactly-once.
+- **Delivery intent:** native and public Ruby requests default to `history_mode: :delta`: every supplied message is new, including repeated system/user pairs and multi-message turns. Set `history_mode: :replay` when explicitly sending history. Chat Completions and Anthropic Messages use replay; Responses uses delta when its body supplies `conversation` or `previous_response_id`, otherwise replay. A stable conversation/thread header alone does not imply delta. This selects ingestion behavior, not previous-response recovery or a different conversation-ID resolver.
+- **Contextual replay:** multi-message replay is reconciled against an ordered occurrence journal, including archived history. Full, suffix, mixed, and reordered replays retain recognized identities. A singleton or direct append remains new. Delta occurrences also enter the journal so later replay recognizes them.
+- **Concurrency:** one maintenance owner handles compaction/archive I/O; another request takes a nonblocking read-only snapshot instead of waiting. It may curate or compact its prompt but cannot publish that projection or duplicate the owner's archive submission. Journal alignment runs outside the payload write lock; reads and internal writes continue.
+- **Uncertain acknowledgments:** retry the exact frozen payload, backend, and covered IDs. Independent compaction continues while acknowledgment is pending or archival is disabled. Later confirmation removes only still-resident archived IDs when compaction superseded the old projection; it never restores old retained rows. Commits preserve concurrent appends and current internal records. Confirmation finishes local cleanup before fallible bookkeeping; backend delivery is not claimed exactly-once.
 - **Curation identity:** summaries substitute only by source UUID, never recycled sequence or equal text. Delayed jobs cannot write into a recreated or evicted conversation.
 
 The journal contains signatures and UUID bindings, not archived bodies. It grows with admitted
 occurrences for that in-memory record's lifetime and ends on reset, explicit recreation, or eviction.
-General reordered-history alignment has quadratic worst-case time and linear working memory;
-normal prefix/subsequence replay uses linear signature comparisons. This does not solve
-[#215](https://github.com/LegionIO/legion-llm/issues/215)'s synchronous work or
+General reordered-history alignment retains quadratic worst-case time and linear working memory.
+An immutable signature-position index accelerates changed-prefix replay and sparse LCS rows without
+changing deterministic matching. This does not solve
+[#215](https://github.com/LegionIO/legion-llm/issues/215)'s remaining synchronous curation work or
 [#216](https://github.com/LegionIO/legion-llm/issues/216)'s derived-record retention.
 Provider adapters and Apollo remain unchanged.
 

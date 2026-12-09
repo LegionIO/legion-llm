@@ -134,6 +134,67 @@ RSpec.describe Legion::LLM::Inference::Conversation::ReplayState do
     end
   end
 
+  def dense_reference_pairs(signatures:, journal:)
+    return [] if signatures.size < 2
+
+    prefix = 0
+    while prefix < signatures.size && prefix < journal.size &&
+          !signatures[prefix].nil? && signatures[prefix] == journal[prefix]
+      prefix += 1
+    end
+    fixed = (0...prefix).map { |index| [index, index] }
+    return fixed if prefix == signatures.size
+
+    rightmost = []
+    journal_index = journal.size - 1
+    (signatures.size - 1).downto(prefix) do |incoming_index|
+      break if signatures[incoming_index].nil?
+
+      journal_index -= 1 while journal_index >= prefix && journal[journal_index] != signatures[incoming_index]
+      break if journal_index < prefix
+
+      rightmost << [incoming_index, journal_index]
+      journal_index -= 1
+    end
+    return fixed + rightmost.reverse if rightmost.size == signatures.size - prefix
+
+    fixed + dense_reference_hirschberg(
+      incoming: signatures[prefix..], journal: journal[prefix..] || [],
+      incoming_offset: prefix, journal_offset: prefix
+    )
+  end
+
+  def dense_reference_lengths(incoming:, journal:)
+    matrix = Array.new(incoming.size + 1) { Array.new(journal.size + 1, 0) }
+    incoming.each_with_index do |signature, row|
+      journal.each_with_index do |other, column|
+        matrix[row + 1][column + 1] = if signature && signature == other
+                                        matrix[row][column] + 1
+                                      else
+                                        [matrix[row][column + 1], matrix[row + 1][column]].max
+                                      end
+      end
+    end
+    matrix.last
+  end
+
+  def dense_reference_hirschberg(incoming:, journal:, incoming_offset:, journal_offset:)
+    return [] if incoming.empty? || journal.empty?
+
+    if incoming.size == 1
+      index = journal.rindex { |signature| incoming.first && signature == incoming.first }
+      return index ? [[incoming_offset, journal_offset + index]] : []
+    end
+    midpoint = incoming.size / 2
+    forward = dense_reference_lengths(incoming: incoming.take(midpoint), journal:)
+    backward = dense_reference_lengths(incoming: incoming.drop(midpoint).reverse, journal: journal.reverse)
+    split = (0..journal.size).max_by { |index| [forward[index] + backward[journal.size - index], index] }
+    dense_reference_hirschberg(incoming: incoming.take(midpoint), journal: journal.take(split),
+                               incoming_offset:, journal_offset:) +
+      dense_reference_hirschberg(incoming: incoming.drop(midpoint), journal: journal.drop(split),
+                                 incoming_offset: incoming_offset + midpoint, journal_offset: journal_offset + split)
+  end
+
   describe '#align' do
     it 'R04 uses the common-prefix fast path and a suffix replay without allocating copies' do
       replay = state('u1', 'a1', 'u2', 'a2')
@@ -186,6 +247,56 @@ RSpec.describe Legion::LLM::Inference::Conversation::ReplayState do
                                              binding_for('second', signature: 'same'), binding_for('right')])
 
       expect(replay.align(signatures: %w[unmatched same])).to eq([[1, 2]])
+    end
+    it 'matches an independent dense oracle across deterministic small histories' do
+      alphabet = %w[a b] + [nil]
+      inputs = (0..4).flat_map { |length| alphabet.repeated_permutation(length).to_a }
+      inputs.each do |incoming|
+        inputs.each do |journal|
+          replay = described_class.new(entries: journal.each_with_index.map do |signature, index|
+            signature ? binding_for("journal-#{index}", signature:) : binding_for("opaque-#{index}", signature: nil, origin: :opaque)
+          end)
+          expected = dense_reference_pairs(signatures: incoming, journal:)
+
+          expect(replay.align(signatures: incoming)).to eq(expected), "incoming=#{incoming.inspect} journal=#{journal.inspect}"
+        end
+      end
+    end
+
+    it 'keeps changed prefixes out of the exact replay suffix' do
+      journal = %w[a b c d e f]
+      replay = state(*journal)
+      incoming = %w[changed-1 changed-2 a b c d e f]
+
+      expect(replay.align(signatures: incoming)).to eq([[2, 0], [3, 1], [4, 2], [5, 3], [6, 4], [7, 5]])
+    end
+
+    it 'preserves right-biased reverse and duplicate alignments' do
+      journal = %w[a b c d e]
+      replay = state(*journal)
+
+      expect(replay.align(signatures: %w[e d c b a])).to eq([[0, 4]])
+
+      replay = described_class.new(entries: %w[a a a b].each_with_index.map { |signature, index| binding_for("repeat-#{index}", signature:) })
+      expect(replay.align(signatures: %w[changed a a b])).to eq([[1, 1], [2, 2], [3, 3]])
+    end
+
+    it 'keeps opaque incoming and journal markers unmatchable' do
+      replay = described_class.new(entries: [binding_for('a'), binding_for('opaque', signature: nil, origin: :opaque),
+                                             binding_for('b')])
+
+      expect(replay.align(signatures: [nil, 'a', nil, 'b'])).to eq([[1, 0], [3, 2]])
+    end
+
+    it 'keeps sparse reversed and duplicate alignments identical to dense length-row splitting' do
+      journal = Array.new(48) { |index| "value-#{index}" }
+      replay = state(*journal)
+      expect(replay.align(signatures: ['unmatched', *journal.reverse])).to eq([[1, 47]])
+
+      journal[40] = journal[10]
+      replay = described_class.new(entries: journal.each_with_index.map { |signature, index| binding_for("row-#{index}", signature:) })
+      incoming = ['unmatched', *journal.rotate(15)]
+      expect(replay.align(signatures: incoming)).to eq(dense_reference_pairs(signatures: incoming, journal:))
     end
   end
 
@@ -390,6 +501,37 @@ RSpec.describe Legion::LLM::Inference::Conversation do
     replay = ingest(messages: [message(role: :user, content: 'yes'), message(role: :assistant, content: 'OK')])
 
     expect(replay[:request_messages]).to eq([])
+  end
+
+  it 'preserves every explicit multi-message delta and recognizes those occurrences on later replay' do
+    turns = %w[yes deploy yes].map do |text|
+      [message(role: :system, content: 'instructions'), message(role: :user, content: text)]
+    end
+    receipts = turns.map do |messages|
+      described_class.ingest_turn(conversation_id:, messages:, history_mode: :delta,
+                                  generated_messages: [], assistant_message: nil)
+    end
+    expect(receipts.flat_map { |receipt| row_ids(receipt) }.uniq.size).to eq(6)
+    expect(described_class.messages(conversation_id).map { |row| row[:content] })
+      .to eq(%w[instructions yes instructions deploy instructions yes])
+    replay = ingest(messages: turns.flatten)
+    expect(replay[:request_messages]).to eq([])
+    expect(replay[:matched_message_ids]).to eq(receipts.flat_map { |receipt| row_ids(receipt) })
+
+    pair = [message(role: :user, content: 'one'), message(role: :user, content: 'two')]
+    2.times do
+      described_class.ingest_turn(conversation_id:, messages: pair, history_mode: :delta,
+                                  generated_messages: [], assistant_message: nil)
+    end
+    expect(described_class.messages(conversation_id).last(4).map { |row| row[:content] }).to eq(%w[one two one two])
+  end
+
+  it 'rejects an unsupported delivery mode before creating conversation state' do
+    expect do
+      described_class.ingest_turn(conversation_id:, messages: [], history_mode: :guess,
+                                  generated_messages: [], assistant_message: nil)
+    end.to raise_error(ArgumentError, /history_mode/)
+    expect(described_class.conversation_exists?(conversation_id)).to be false
   end
 
   it 'R13 stores generated output for empty input without clearing identity' do

@@ -45,6 +45,13 @@ module Legion
 
               model = body[:model] || Legion::Settings[:llm][:default_model] || 'default'
               streaming = body[:stream] == true
+              history_mode = if body.key?(:history_mode)
+                               body[:history_mode]
+                             elsif body[:conversation] || body[:previous_response_id]
+                               :delta
+                             else
+                               :replay
+                             end
 
               tool_declarations = Responses.build_tool_declarations(body[:tools])
 
@@ -67,14 +74,15 @@ module Legion
               require 'legion/llm/inference/executor' unless defined?(Legion::LLM::Inference::Executor)
 
               inference_request = Legion::LLM::Inference::Request.build(
-                id:       request_id,
-                messages: messages,
-                routing:  routing,
-                tools:    tool_declarations,
-                caller:   effective_caller,
-                stream:   streaming,
-                cache:    { strategy: :default, cacheable: true },
-                extra:    extra.empty? ? {} : extra
+                history_mode: history_mode,
+                id:           request_id,
+                messages:     messages,
+                routing:      routing,
+                tools:        tool_declarations,
+                caller:       effective_caller,
+                stream:       streaming,
+                cache:        { strategy: :default, cacheable: true },
+                extra:        extra.empty? ? {} : extra
               )
 
               executor = Legion::LLM::Inference::Executor.new(inference_request)

@@ -326,10 +326,18 @@ module Legion
 
           loaded_history = nil
           projection = nil
-          Legion::LLM::Inference::Conversation.with_history_snapshot(conversation_id: conv_id) do |snapshot|
+          Legion::LLM::Inference::Conversation.with_history_snapshot(conversation_id: conv_id, wait: false) do |snapshot|
             loaded_history = snapshot.messages
             curator = Legion::LLM::Context::Curator.new(conversation_id: conv_id)
             projection = context_history_projection(snapshot: snapshot, curator: curator, conversation_id: conv_id)
+          end
+          unless loaded_history
+            snapshot = Legion::LLM::Inference::Conversation.read_snapshot(conversation_id: conv_id)
+            if snapshot
+              loaded_history = snapshot.messages
+              curator = Legion::LLM::Context::Curator.new(conversation_id: conv_id)
+              projection = context_history_projection(snapshot: snapshot, curator: curator, conversation_id: conv_id, maintenance: false)
+            end
           end
           return unless projection
 
@@ -376,26 +384,14 @@ module Legion
           )
         end
 
-        def context_history_projection(snapshot:, curator:, conversation_id:)
-          intent = Legion::LLM::Inference::Conversation.pending_archive(snapshot: snapshot)
+        def context_history_projection(snapshot:, curator:, conversation_id:, maintenance: true)
+          intent = Legion::LLM::Inference::Conversation.pending_archive(snapshot: snapshot) if maintenance
           return if snapshot.messages.empty? && intent.nil?
 
           result = { curated: nil, compaction: nil, archive: nil }
-          if intent
-            confirmed = intent.status == :confirmed
-            if !confirmed && Legion::Settings[:llm][:context_curation][:archive_dropped_turns]
-              confirmed = Legion::LLM::Inference::Conversation.attempt_archive(snapshot: snapshot, intent_id: intent.operation_id) do |payload:, backend:|
-                curator.persist_archive(payload: payload, backend: backend)
-              end
-            end
-            if confirmed
-              snapshot = Legion::LLM::Inference::Conversation.commit_archive(snapshot: snapshot, intent_id: intent.operation_id)
-              result[:archive] = intent.accounting
-            end
-            # On an unconfirmed/disabled retry this is the COMPLETE entry view.
-            curated = curator.curated_messages(raw_messages: snapshot.raw_messages)
-            result[:curated] = curated if curated && !curated.empty?
-            return result.merge(messages: result[:curated] || snapshot.messages)
+          if intent&.status == :confirmed
+            snapshot = Legion::LLM::Inference::Conversation.commit_archive(snapshot: snapshot, intent_id: intent.operation_id)
+            result[:archive] = intent.accounting
           end
 
           curated = curator.curated_messages(raw_messages: snapshot.raw_messages)
@@ -411,12 +407,30 @@ module Legion
                 before_tokens: Legion::LLM::Context::Compressor.estimate_tokens(snapshot.messages),
                 after_count:   candidate.size
               }
-              prepared = Legion::LLM::Inference::Conversation.prepare_replacement(snapshot: snapshot, messages: candidate)
-              snapshot = Legion::LLM::Inference::Conversation.commit_replacement(snapshot: snapshot, replacement: prepared)
-              candidate = snapshot.messages
+              if maintenance
+                prepared = Legion::LLM::Inference::Conversation.prepare_replacement(snapshot: snapshot, messages: candidate)
+                snapshot = Legion::LLM::Inference::Conversation.commit_replacement(snapshot: snapshot, replacement: prepared)
+                candidate = snapshot.messages
+              end
               result[:compaction] = accounting
             end
           end
+          return result.merge(messages: candidate) unless maintenance
+
+          if intent
+            if intent.status != :confirmed && Legion::Settings[:llm][:context_curation][:archive_dropped_turns]
+              confirmed = Legion::LLM::Inference::Conversation.attempt_archive(snapshot: snapshot, intent_id: intent.operation_id) do |payload:, backend:|
+                curator.persist_archive(payload: payload, backend: backend)
+              end
+              if confirmed
+                snapshot = Legion::LLM::Inference::Conversation.commit_archive(snapshot: snapshot, intent_id: intent.operation_id)
+                candidate = snapshot.messages
+                result[:archive] = intent.accounting
+              end
+            end
+            return result.merge(messages: candidate)
+          end
+
           plan = curator.prepare_archive(messages: candidate, conversation_id: conversation_id)
           if plan
             intent = Legion::LLM::Inference::Conversation.begin_archive(snapshot: snapshot, plan: plan)
@@ -1095,7 +1109,7 @@ module Legion
             )
           end
           receipt = Legion::LLM::Inference::Conversation.ingest_turn(
-            conversation_id: conv_id, messages: @request.messages,
+            conversation_id: conv_id, messages: @request.messages, history_mode: @request.history_mode,
             generated_messages: context_store_generated_messages, assistant_message: assistant,
             task_id: @request.respond_to?(:task_id) ? @request.task_id : nil
           )

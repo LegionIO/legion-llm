@@ -68,6 +68,42 @@ RSpec.describe 'Legion::LLM::API::Namespaces::Native::Inference' do
       expect(result[:data][:content]).to eq('Hello, world!')
       expect(result[:data][:model]).to eq('llama3.2')
     end
+    it 'defaults native delivery to delta and preserves every supplied message' do
+      captured_request = nil
+      allow(Legion::LLM::Inference::Request).to receive(:build).and_wrap_original do |original, **kwargs|
+        captured_request = original.call(**kwargs)
+      end
+      messages = [
+        { role: 'system', content: [{ type: 'text', text: 'Keep this annotation.' }] },
+        { role: 'user', content: 'yes' },
+        { role: 'user', content: 'deploy' },
+        { role: 'user', content: 'yes' }
+      ]
+
+      post '/api/llm/inference',
+           Legion::JSON.dump(messages: messages),
+           'CONTENT_TYPE' => 'application/json'
+
+      expect(last_response.status).to eq(200)
+      expect(captured_request.history_mode).to eq(:delta)
+      expect(captured_request.messages.map(&:role)).to eq(%i[system user user user])
+      expect(captured_request.messages.first.content.first.text).to eq('Keep this annotation.')
+    end
+
+    it 'carries explicit native replay mode without putting it in provider extras' do
+      captured_request = nil
+      allow(Legion::LLM::Inference::Request).to receive(:build).and_wrap_original do |original, **kwargs|
+        captured_request = original.call(**kwargs)
+      end
+
+      post '/api/llm/inference',
+           Legion::JSON.dump(messages: [{ role: 'user', content: 'yes' }], history_mode: 'replay'),
+           'CONTENT_TYPE' => 'application/json'
+
+      expect(last_response.status).to eq(200)
+      expect(captured_request.history_mode).to eq(:replay)
+      expect(captured_request.extra).not_to have_key(:history_mode)
+    end
 
     it 'returns 400 when messages is missing' do
       post '/api/llm/inference',

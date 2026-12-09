@@ -134,6 +134,81 @@ RSpec.describe Legion::LLM::Inference::Conversation do
     expect(await_worker(worker:).map { |row| row[:content] }).to eq(['compacted'])
   end
 
+  it 'returns a detached read-only view without waiting for maintenance or granting mutation ownership' do
+    original = described_class.append('readonly', role: :user, content: 'before')
+    described_class.with_history_snapshot(conversation_id: 'readonly') do
+      expect(described_class.with_history_snapshot(conversation_id: 'readonly', wait: false) { raise 'must not yield' }).to be_nil
+      reader = start_worker do
+        expect(described_class.with_history_snapshot(conversation_id: 'readonly', wait: false) { raise 'must not yield' }).to be_nil
+        described_class.read_snapshot(conversation_id: 'readonly')
+      end
+      view = await_worker(worker: reader)
+      described_class.append('readonly', role: :user, content: 'after')
+      expect(view.messages.map { |row| row[:id] }).to eq([original[:id]])
+      expect(view.owned_regular_ids).to eq([])
+      expect { view.messages.first[:content].replace('mutation') }.to raise_error(FrozenError)
+      expect_token_error(reason: :foreign) { described_class.prepare_replacement(snapshot: view, messages: []) }
+    end
+    expect(described_class.read_snapshot(conversation_id: 'absent')).to be_nil
+    expect(described_class.conversation_exists?('absent')).to be false
+    described_class.create_conversation('readonly')
+    expect(described_class.messages('readonly')).to eq([])
+  end
+
+  it 'allows reads, internal writes and projection commits during alignment without losing a competing journal writer' do
+    input = [message(role: :user, content: 'first'), message(role: :assistant, content: 'answer')]
+    seed = described_class.ingest_turn(conversation_id: 'aligning', messages: input, generated_messages: [], assistant_message: nil)
+    record = described_class.send(:lookup_record, 'aligning')
+    state = record[:replay_state]
+    entered = Queue.new
+    waiting = Queue.new
+    release = release_queue
+    trace = TracePoint.new(:call) do |event|
+      next unless event.self.equal?(state) && event.method_id == :align
+
+      entered << true
+      release.pop
+    end
+    aligning = start_worker do
+      trace.enable(target_thread: Thread.current) do
+        described_class.ingest_turn(conversation_id: 'aligning', messages: input + [message(role: :user, content: 'next')],
+                                    generated_messages: [], assistant_message: nil)
+      end
+    end
+    await_queue(queue: entered)
+    allow(record[:replay_mutex]).to receive(:synchronize).and_wrap_original do |original, &block|
+      waiting << true
+      original.call(&block)
+    end
+    appending = start_worker { described_class.append('aligning', role: :user, content: 'direct') }
+    await_queue(queue: waiting)
+    maintaining = start_worker do
+      expect(described_class.read_snapshot(conversation_id: 'aligning').messages.map { |row| row[:content] }).to eq(%w[first answer])
+      described_class.store_metadata('aligning', title: 'available during alignment')
+      described_class.append_internal_batch(conversation_id: 'aligning', generation: seed[:generation],
+                                            messages: [{ role: :__curated__, content: 'internal survives' }])
+      described_class.with_history_snapshot(conversation_id: 'aligning') do |snapshot|
+        replacement = described_class.prepare_replacement(snapshot:, messages: snapshot.messages.last(1))
+        described_class.commit_replacement(snapshot:, replacement:)
+      end
+    end
+    await_worker(worker: maintaining)
+    release << true
+    receipt = await_worker(worker: aligning)
+    direct = await_worker(worker: appending)
+    expect(receipt[:request_messages].map { |row| row[:content] }).to eq(['next'])
+    expect(described_class.messages('aligning').map { |row| row[:content] }).to eq(%w[answer next direct])
+    expect(described_class.read_metadata('aligning')[:title]).to eq('available during alignment')
+    expect(described_class.raw_messages('aligning')).to include(include(content: 'internal survives'))
+    replay = described_class.ingest_turn(conversation_id: 'aligning',
+                                         messages: input + [message(role: :user, content: 'next'), message(role: :user, content: 'direct')],
+                                         generated_messages: [], assistant_message: nil)
+    expect(replay[:request_messages]).to eq([])
+    expect(replay[:matched_message_ids]).to include(direct[:id], seed[:request_messages].first[:id])
+  ensure
+    trace&.disable
+  end
+
   it 'H10 keeps a concurrent tail outside compaction-followed-by-archive ownership' do
     described_class.append('compact', role: :user, content: 'old')
     described_class.with_history_snapshot(conversation_id: 'compact') do |snapshot|
@@ -173,6 +248,43 @@ RSpec.describe Legion::LLM::Inference::Conversation do
       follow_on = described_class.commit_archive(snapshot:, intent_id: intent.operation_id)
       expect(follow_on.messages.map { |row| row[:id] }).to eq([entry_tail[:id]])
       expect(described_class.messages('retry').map { |row| row[:id] }).to eq([entry_tail[:id], late_tail[:id]])
+      expect(described_class.pending_archive(snapshot: follow_on)).to be_nil
+    end
+  end
+
+  it 'confirms frozen archival without restoring superseded retention or deleting unarchived owned rows' do
+    rows = %w[archived folded old-retained].map { |text| described_class.append('superseded', role: :user, content: text) }
+    original_intent = nil
+    described_class.with_history_snapshot(conversation_id: 'superseded') do |snapshot|
+      plan = archive_plan(snapshot:, retained: snapshot.messages.last(1))
+      plan[:dropped_messages] = snapshot.messages.first(1)
+      plan[:payload][:content] = 'archived'
+      original_intent = described_class.begin_archive(snapshot:, plan:)
+      described_class.attempt_archive(snapshot:, intent_id: original_intent.operation_id) { false }
+    end
+    described_class.tombstone_item(conversation_id: 'superseded', item_id: rows[1][:id])
+    described_class.with_history_snapshot(conversation_id: 'superseded') do |snapshot|
+      prepared = described_class.prepare_replacement(snapshot:,
+                                                     messages: [snapshot.messages[1], snapshot.messages[0], { role: :system, content: 'latest summary' }])
+      compacted = described_class.commit_replacement(snapshot:, replacement: prepared)
+      intent = described_class.pending_archive(snapshot: compacted)
+      expect(intent.projection_superseded).to be true
+      %i[generation operation_id status backend payload owned_regular_ids prepared_retained_rows dropped_message_ids accounting].each do |field|
+        expect(intent.public_send(field)).to eq(original_intent.public_send(field))
+      end
+      late = described_class.append('superseded', role: :user, content: 'late append')
+      described_class.store_metadata('superseded', title: 'latest metadata')
+      described_class.attempt_archive(snapshot: compacted, intent_id: intent.operation_id) do |payload:, backend:|
+        expect(payload).to equal(original_intent.payload)
+        expect(backend).to eq(:local)
+        true
+      end
+      follow_on = described_class.commit_archive(snapshot: compacted, intent_id: intent.operation_id)
+      expect(follow_on.messages.map { |row| row[:content] }).to eq(['folded', 'latest summary'])
+      expect(follow_on.messages.first).to include(id: rows[1][:id], __deleted__: true)
+      expect(described_class.messages('superseded').map { |row| row[:content] }).to eq(['folded', 'latest summary', 'late append'])
+      expect(described_class.messages('superseded').last[:id]).to eq(late[:id])
+      expect(described_class.read_metadata('superseded')[:title]).to eq('latest metadata')
       expect(described_class.pending_archive(snapshot: follow_on)).to be_nil
     end
   end

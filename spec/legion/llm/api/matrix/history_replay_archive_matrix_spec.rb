@@ -5,6 +5,7 @@ require 'legion/apollo'
 require 'sequel'
 require 'sequel/extensions/migration'
 require 'timeout'
+require 'legion/llm/api/namespaces/native/inference'
 
 RSpec.describe '[matrix] history replay and confirmed archival', type: :request do
   include Rack::Test::Methods
@@ -14,6 +15,14 @@ RSpec.describe '[matrix] history replay and confirmed archival', type: :request 
   let(:conversation_id) { SecureRandom.uuid }
   let(:archive_intents) { {} }
   let(:confirmed_coverage) { [] }
+  let(:native_app) do
+    Class.new(Sinatra::Base) do
+      set :host_authorization, permitted: :any
+      register Sinatra::Namespace
+      helpers Legion::LLM::API::Namespaces::Helpers
+      namespace('/api/llm/inference') { register Legion::LLM::API::Namespaces::Native::Inference }
+    end
+  end
 
   before do
     MatrixHelper.configure_for_fake!
@@ -189,6 +198,65 @@ RSpec.describe '[matrix] history replay and confirmed archival', type: :request 
     end
   end
 
+  %i[native ruby].each do |surface|
+    %i[system user].each do |prefix_role|
+      it "stores repeated multi-message new turns through #{surface} with a #{prefix_role} prefix" do
+        allow(Legion::LLM::Call::DaemonClient).to receive(:available?).and_return(false)
+        session = Rack::Test::Session.new(Rack::MockSession.new(native_app))
+        expected = []
+        %w[yes deploy yes].each do |text|
+          prefix = prefix_role == :system ? [{ type: 'text', text: 'Keep every new turn.', cache_control: { type: 'ephemeral' } }] : 'Keep every new turn.'
+          messages = [{ role: prefix_role, content: prefix }, { role: :user, content: text }]
+          original_input = Legion::JSON.dump(messages)
+          FakeProvider.with_scenario(:text) do
+            if surface == :native
+              session.post('/api/llm/inference', Legion::JSON.dump({ messages: messages, conversation_id: conversation_id }),
+                           'CONTENT_TYPE' => 'application/json')
+              expect(session.last_response.status).to eq(200), session.last_response.body
+              expect(Legion::JSON.load(session.last_response.body).dig(:data, :content)).to eq('Hello there.')
+            else
+              Legion::LLM.chat(messages: messages, conversation_id: conversation_id)
+            end
+          end
+          expected.push([prefix_role, 'Keep every new turn.'], [:user, text])
+          expected << [:assistant, 'Hello there.']
+          expect(Legion::LLM::Inference::Conversation.messages(conversation_id).map { |row| row.values_at(:role, :content) }).to eq(expected)
+          dispatched = FakeProvider.calls.last[:messages]
+          expect([dispatched.last.role, dispatched.last.text]).to eq([:user, text])
+          if prefix_role == :system
+            systems = dispatched.select { |message| message.role == :system }
+            expect(systems.size).to eq(1)
+            expect(systems.first.text).to end_with('Keep every new turn.')
+            instruction = systems.first.content.find { |block| block.text == 'Keep every new turn.' }
+            expect(instruction.cache_control).to eq(type: 'ephemeral')
+          else
+            expect(dispatched.last(2).map { |msg| [msg.role, msg.text] }).to eq([[:user, 'Keep every new turn.'], [:user, text]])
+          end
+          expect(Legion::JSON.dump(messages)).to eq(original_input)
+        end
+      end
+    end
+  end
+
+  it 'preserves caller instructions and injects history once per actual server-tool round' do
+    Legion::LLM::Inference::Conversation.append(conversation_id, role: :user, content: 'prior question')
+    Legion::LLM::Inference::Conversation.append(conversation_id, role: :assistant, content: 'prior answer')
+    MatrixHelper.register_legion_tool!
+    messages = [{ role: :system, content: 'Keep these caller instructions.' }, { role: :user, content: 'Execute the echo tool.' }]
+    request = Legion::LLM::Inference::Request.build(messages: messages, conversation_id: conversation_id)
+    response = FakeProvider.with_scenario(:server_tool_legion) { Legion::LLM::Inference::Executor.new(request).call }
+    expect(response.message[:content]).to eq('tool result observed: ping')
+    expect(FakeProvider.calls.size).to eq(2)
+    FakeProvider.calls.each do |call|
+      systems = call[:messages].select { |message| message.role == :system }.map(&:text)
+      expect(systems.size).to eq(1)
+      expect(systems.first.scan('Keep these caller instructions.').size).to eq(1)
+      expect(systems.count { |text| text.include?('prior question') && text.include?('prior answer') }).to eq(1)
+    end
+  ensure
+    MatrixHelper.unregister_legion_tool!
+  end
+
   it 'recognizes an actual Anthropic split-text echo as the stored assistant occurrence' do
     history = [{ role: :user, content: 'first question' }]
     answer = history_request(dialect: :messages, streaming: false, messages: history)
@@ -204,47 +272,65 @@ RSpec.describe '[matrix] history replay and confirmed archival', type: :request 
     expect(rows.first(2).map { |row| row[:id] }).to eq(original_ids)
   end
 
-  it 'preserves a concurrent append while actual SQLite archival is awaiting acknowledgment (H05)' do
-    release = nil
-    worker = nil
+  %i[chat responses messages].each do |dialect|
+    [false, true].each do |streaming|
+      it "completes a #{dialect} request before another request's SQLite acknowledgment, stream=#{streaming} (H05)" do
+        release = nil
+        worker = nil
+        follower = nil
 
-    Legion::Settings[:llm][:context_curation][:archive_dropped_turns] = true
-    4.times { |index| Legion::LLM::Inference::Conversation.append(conversation_id, role: :user, content: "archive-owned-#{index}") }
-    request = Legion::LLM::Inference::Request.build(messages: [{ role: :user, content: 'latest request' }], conversation_id: conversation_id)
-    executor = Legion::LLM::Inference::Executor.new(request)
-    persisted = Queue.new
-    release = Queue.new
-    allow(Legion::Apollo::Local).to receive(:ingest).and_wrap_original do |original, **payload|
-      result = original.call(**payload)
-      persisted << result
-      release.pop
-      result
+        Legion::Settings[:llm][:context_curation][:archive_dropped_turns] = true
+        4.times { |index| Legion::LLM::Inference::Conversation.append(conversation_id, role: :user, content: "archive-owned-#{index}") }
+        request = Legion::LLM::Inference::Request.build(messages: [{ role: :user, content: 'latest request' }], conversation_id: conversation_id)
+        executor = Legion::LLM::Inference::Executor.new(request)
+        persisted = Queue.new
+        release = Queue.new
+        allow(Legion::Apollo::Local).to receive(:ingest).and_wrap_original do |original, **payload|
+          result = original.call(**payload)
+          persisted << result
+          release.pop
+          result
+        end
+        worker = Thread.new { executor.send(:step_context_load) }
+        expect(Timeout.timeout(10) { persisted.pop }).to include(success: true)
+        appended = Legion::LLM::Inference::Conversation.append(conversation_id, role: :user, content: 'concurrent append survives')
+        receipt = Legion::LLM::Inference::Conversation.ingest_turn(
+          conversation_id: conversation_id,
+          messages: [Legion::Extensions::Llm::Canonical::Message.build(role: :user, content: 'concurrent ingest survives')],
+          generated_messages: [], assistant_message: Legion::Extensions::Llm::Canonical::Message.build(role: :assistant, content: 'concurrent answer survives')
+        )
+        Legion::LLM::Inference::Conversation.append_internal_batch(
+          conversation_id: conversation_id, generation: receipt[:generation],
+          messages: [{ role: :__curated__, content: Legion::JSON.dump({ type: 'curation_marker', curated_count: 0 }), curation_marker: true }]
+        )
+        internal = Legion::LLM::Inference::Conversation.store_metadata(conversation_id, title: 'concurrent metadata survives')
+        follower = Thread.new do
+          text = history_request(dialect: dialect, streaming: streaming, messages: [{ role: :user, content: 'follower completes first' }])
+          [text, FakeProvider.calls.last[:messages].map(&:text).join("\n")]
+        end
+        text, prompt = Timeout.timeout(10) { follower.value }
+        expect(text).to eq('Hello there.')
+        expect(prompt).to include('archive-owned-0', 'archive-owned-3', 'concurrent append survives')
+        expect(Legion::Apollo::Local).to have_received(:ingest).once
+        follower_ids = Legion::LLM::Inference::Conversation.messages(conversation_id).last(2).map { |row| row[:id] }
+        release << true
+        Timeout.timeout(10) { worker.value }
+        expect(Legion::LLM::Inference::Conversation.messages(conversation_id)).to include(include(id: appended[:id], content: appended[:content]))
+        expect(Legion::LLM::Inference::Conversation.raw_messages(conversation_id)).to include(include(id: internal[:id], content: internal[:content]))
+        expected_ids = receipt[:request_messages].map { |row| row[:id] } + [receipt[:assistant_message][:id]]
+        expect(Legion::LLM::Inference::Conversation.messages(conversation_id).map { |row| row[:id] }).to include(*expected_ids)
+        expect(Legion::LLM::Inference::Conversation.raw_messages(conversation_id)).to include(include(curation_marker: true))
+        expect(db[:local_knowledge].count).to eq(1)
+        expect(db[:local_knowledge].first[:content]).not_to include(appended[:content])
+        expect(Legion::LLM::Inference::Conversation.messages(conversation_id).last(2).map { |row| row[:id] }).to eq(follower_ids)
+        expect(db[:local_knowledge].first[:content]).not_to include('follower completes first')
+      ensure
+        release << true if release
+        follower.kill if follower&.alive?
+        follower&.join
+        worker.kill if worker&.alive?
+        worker&.join
+      end
     end
-    worker = Thread.new { executor.send(:step_context_load) }
-    expect(Timeout.timeout(10) { persisted.pop }).to include(success: true)
-    appended = Legion::LLM::Inference::Conversation.append(conversation_id, role: :user, content: 'concurrent append survives')
-    receipt = Legion::LLM::Inference::Conversation.ingest_turn(
-      conversation_id: conversation_id,
-      messages: [Legion::Extensions::Llm::Canonical::Message.build(role: :user, content: 'concurrent ingest survives')],
-      generated_messages: [], assistant_message: Legion::Extensions::Llm::Canonical::Message.build(role: :assistant, content: 'concurrent answer survives')
-    )
-    Legion::LLM::Inference::Conversation.append_internal_batch(
-      conversation_id: conversation_id, generation: receipt[:generation],
-      messages: [{ role: :__curated__, content: Legion::JSON.dump({ type: 'curation_marker', curated_count: 0 }), curation_marker: true }]
-    )
-    internal = Legion::LLM::Inference::Conversation.store_metadata(conversation_id, title: 'concurrent metadata survives')
-    release << true
-    Timeout.timeout(10) { worker.value }
-    expect(Legion::LLM::Inference::Conversation.messages(conversation_id)).to include(include(id: appended[:id], content: appended[:content]))
-    expect(Legion::LLM::Inference::Conversation.raw_messages(conversation_id)).to include(include(id: internal[:id], content: internal[:content]))
-    expected_ids = receipt[:request_messages].map { |row| row[:id] } + [receipt[:assistant_message][:id]]
-    expect(Legion::LLM::Inference::Conversation.messages(conversation_id).map { |row| row[:id] }).to include(*expected_ids)
-    expect(Legion::LLM::Inference::Conversation.raw_messages(conversation_id)).to include(include(curation_marker: true))
-    expect(db[:local_knowledge].count).to eq(1)
-    expect(db[:local_knowledge].first[:content]).not_to include(appended[:content])
-  ensure
-    release << true if release
-    worker.kill if worker&.alive?
-    worker&.join
   end
 end

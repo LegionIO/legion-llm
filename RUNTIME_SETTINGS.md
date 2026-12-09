@@ -50,6 +50,18 @@ archival within that generation: its UUID/signature journal grows with admitted 
 not with repeated presentations of the same history. It is not durable across restart or eviction.
 Queued curation uses the captured generation and discards stale writes without recreating a record.
 
+`Inference::Request#history_mode` is request-local, not an operator setting or provider parameter:
+`:delta` (native/Ruby default) admits every supplied message; `:replay` reconciles contextual history.
+Client translators select the protocol's delivery convention. Explicit delta occurrences remain
+recognizable by later replay.
+
+Request history loading does not wait behind another maintenance owner's I/O. A busy owner causes
+one read-only snapshot and prompt-only curation/compaction, with no competing archive submission.
+The archive owner remains pinned and exclusive. Independent compaction on subsequent loads is not
+disabled by an uncertain archive: retry identity and payload stay frozen while newer projections
+remain authoritative. General replay alignment is serialized with regular journal writers, outside
+the payload monitor, so metadata/curation writes and reads continue during alignment.
+
 Registered defaults win where older fallbacks conflicted: knowledge capture, RAG
 blocking and skill auto-discovery are disabled; prompt caching is enabled; curation
 uses its registered context and tool-result budgets; embedding cache expiry uses
