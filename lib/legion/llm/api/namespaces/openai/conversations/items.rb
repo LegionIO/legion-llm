@@ -202,6 +202,7 @@ module Legion
                 blocks << { type: 'text', text: msg[:content].to_s } unless msg[:content].to_s.empty?
 
                 msg[:tool_calls].each do |tc|
+                  tc = tc.to_h
                   blocks << {
                     type:  'tool_use',
                     id:    tc[:id] || tc['id'],

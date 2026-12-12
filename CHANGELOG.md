@@ -15,6 +15,7 @@
 - Add replay, snapshot, lifecycle, interruption, and real SQLite regression coverage across Chat Completions, Responses, Messages, namespaced native inference, and public Ruby calls in synchronous and streaming modes. Existing live E2Es remain unchanged.
 - Render namespaced native streaming text/thinking from canonical chunk deltas instead of leaking chunk inspection strings. Keep thinking opt-in and separate from response text.
 - Translate namespaced native tool-history envelopes and JSON arguments at ingress, so client tool results can resume inference and replay without duplicating prior calls.
+- Serialize canonical tool calls when listing or retrieving conversation items after client-tool continuation, preserving tool IDs and arguments instead of returning HTTP 500.
 
 ## [0.16.40] - 2026-12-04
 

@@ -6,6 +6,7 @@ require 'sequel'
 require 'sequel/extensions/migration'
 require 'timeout'
 require 'legion/llm/api/namespaces/native/inference'
+require 'legion/llm/api/namespaces/openai/conversations/items'
 
 RSpec.describe '[matrix] history replay and confirmed archival', type: :request do
   include Rack::Test::Methods
@@ -21,6 +22,7 @@ RSpec.describe '[matrix] history replay and confirmed archival', type: :request 
       register Sinatra::Namespace
       helpers Legion::LLM::API::Namespaces::Helpers
       namespace('/api/llm/inference') { register Legion::LLM::API::Namespaces::Native::Inference }
+      register Legion::LLM::API::Namespaces::OpenAI::Conversations::Items
     end
   end
 
@@ -341,6 +343,18 @@ RSpec.describe '[matrix] history replay and confirmed archival', type: :request 
       expect(stored.map { |row| row[:role] }).to eq(%i[system user assistant tool assistant user assistant])
       expect(stored.first(second_ids.size).map { |row| row[:id] }).to eq(second_ids)
       expect(stored.count { |row| row[:role] == :tool && row[:content] == 'directory-result' }).to eq(1)
+
+      session.get("/v1/conversations/#{conversation_id}/items")
+      expect(session.last_response.status).to eq(200), session.last_response.body
+      items = Legion::JSON.load(session.last_response.body).fetch(:data)
+      tool_item = items.find { |item| item[:id] == second_ids[2] }
+      expect(tool_item[:content]).to include(
+        type: 'tool_use', id: tool_id, name: 'bash',
+        input: Legion::JSON.load(first[:tool_calls].first.dig(:function, :arguments))
+      )
+      session.get("/v1/conversations/#{conversation_id}/items/#{tool_item[:id]}")
+      expect(session.last_response.status).to eq(200), session.last_response.body
+      expect(Legion::JSON.load(session.last_response.body)).to eq(tool_item)
     end
   end
 
