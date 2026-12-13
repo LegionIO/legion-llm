@@ -173,9 +173,9 @@ module Legion
 
           summary = heuristic_tool_summary(content, tool_name_from(msg))
           log.info do
-            chars_removed = [content.length - summary.length, 0].max
-            "[llm][curator] action=distill_tool_result stripped #{chars_removed} characters " \
-              "conversation_id=#{@conversation_id} original_chars=#{content.length} summary_chars=#{summary.length} chars_removed=#{chars_removed}"
+            counts = Legion::LLM::Inference::ContextAccounting.text_reduction_counts(before_messages: [msg], after_messages: [summary])
+            "[llm][curator] action=distill_tool_result stripped #{counts[:chars_removed]} characters " \
+              "conversation_id=#{@conversation_id} original_chars=#{counts[:original_chars]} summary_chars=#{counts[:result_chars]} chars_removed=#{counts[:chars_removed]}"
           end
           msg.merge(content: summary, curated: true, original_content: content)
         end
@@ -194,9 +194,11 @@ module Legion
 
           return msg if stripped == content || stripped.empty?
 
-          chars_removed = content.length - stripped.length
-          log.info "[llm][curator] action=strip_thinking stripped #{chars_removed} characters conversation_id=#{@conversation_id} " \
-                   "chars_removed=#{chars_removed} original_chars=#{content.length} stripped_chars=#{stripped.length}"
+          log.info do
+            counts = Legion::LLM::Inference::ContextAccounting.text_reduction_counts(before_messages: [msg], after_messages: [stripped])
+            "[llm][curator] action=strip_thinking stripped #{counts[:chars_removed]} characters conversation_id=#{@conversation_id} " \
+              "chars_removed=#{counts[:chars_removed]} original_chars=#{counts[:original_chars]} stripped_chars=#{counts[:result_chars]}"
+          end
           if content.length < Legion::Settings[:llm][:context_curation][:debug_content_max_chars]
             log.debug "[llm][curator] action=strip_thinking_debug conversation_id=#{@conversation_id} " \
                       "original=#{content.inspect} stripped=#{stripped.inspect} role=#{msg[:role]}"

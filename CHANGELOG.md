@@ -19,7 +19,7 @@
 - Make embedding availability use the Router's live eligibility rules rather than catalog presence. Gaia/Apollo optional work now skips policy-denied, unavailable, unsupported, or weight-disabled embedding lanes without rejection warnings; explicit embedding requests still enforce model policy. Share request construction with the embedding call owner and keep Inventory discovery independent of inference.
 
 ### Added
-- Emit readable `stripped N characters` summaries for curation, compaction, and dispatch trimming, plus completed background-curation snapshots. Count net text characters rather than bytes or token estimates, retain action/correlation fields, and avoid content dumps or false completion events for discarded work.
+- Emit readable `stripped N characters` summaries for curation, compaction, and dispatch trimming, plus completed background-curation snapshots. Count net text characters, including structured text blocks, rather than bytes, object inspection, or token estimates; retain action/correlation fields and avoid content dumps or false completion events for discarded work.
 
 ## [0.16.40] - 2026-12-04
 

@@ -98,6 +98,22 @@ RSpec.describe Legion::LLM::Context::Curator do
         expect(result[:curated]).to be true
       end
     end
+
+    it 'logs actual structured text reduction rather than shortened object inspection' do
+      content = [
+        Legion::Extensions::Llm::Canonical::ContentBlock.text('x' * 20_000),
+        Legion::Extensions::Llm::Canonical::ContentBlock.text('y' * 100)
+      ]
+      entries = []
+      logger = double('curation logger')
+      allow(logger).to receive(:info) { |message = nil, &block| entries << (message || block.call) }
+      allow(curator).to receive(:log).and_return(logger)
+
+      result = curator.distill_tool_result(role: :tool, content: content, tool_name: :unknown_thing)
+      counts = entries.fetch(0).match(/original_chars=(\d+) summary_chars=(\d+) chars_removed=(\d+)/)
+      expect(counts).not_to be_nil
+      expect(counts.captures.map(&:to_i)).to eq([20_100, result[:content].length, 20_100 - result[:content].length])
+    end
   end
 
   # --- thinking block eviction ---
