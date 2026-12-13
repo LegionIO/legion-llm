@@ -86,11 +86,27 @@ module Legion
                         when Legion::Extensions::Llm::Canonical::Message then message.content
                         else message
                         end
-              content.is_a?(Array) ? content.sum { |part| part_text(part).length } : part_text(content).length
+              content_text_characters(content: content)
             end
           end
           { original_chars: original_chars, result_chars: result_chars, chars_removed: [original_chars - result_chars, 0].max }
         end
+
+        # Keep wire-key normalization local to logging; token estimation is unchanged.
+        def content_text_characters(content:)
+          case content
+          when Array
+            content.sum { |part| content_text_characters(content: part) }
+          when Legion::Extensions::Llm::Canonical::ContentBlock
+            content_text_characters(content: content.text)
+          when Hash
+            text = content[:text] || content['text']
+            text ? text.to_s.length : content_text_characters(content: content[:content] || content['content'])
+          else
+            part_text(content).length
+          end
+        end
+        private_class_method :content_text_characters
 
         def estimate_json_tokens(value)
           estimate_text_tokens(Legion::JSON.dump(value || {}))

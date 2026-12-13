@@ -40,11 +40,36 @@ RSpec.describe Legion::LLM::Inference::ContextAccounting do
       ]
       canonical = Legion::Extensions::Llm::Canonical::Message.build(role: :user, content: blocks, metadata: { note: 'not content' })
       stored = { 'role' => 'user', 'content' => blocks, 'metadata' => { note: 'not content' } }
+      wire = { 'role' => 'user', 'content' => blocks.map { |block| block.to_h.transform_keys(&:to_s) } }
 
       expect(described_class.text_reduction_counts(before_messages: [canonical], after_messages: [stored]))
         .to eq(original_chars: 4, result_chars: 4, chars_removed: 0)
+      expect(described_class.text_reduction_counts(before_messages: [canonical], after_messages: [wire]))
+        .to eq(original_chars: 4, result_chars: 4, chars_removed: 0)
       expect(described_class.text_reduction_counts(before_messages: [canonical], after_messages: [{ content: 'hé' }]))
         .to eq(original_chars: 4, result_chars: 2, chars_removed: 2)
+    end
+
+    it 'counts nested symbol- and string-keyed text blocks without adding separators' do
+      before = [{ 'content' => [{ 'content' => [{ 'text' => 'hé' }, { text: '世界' }] }] }]
+      after = [{ content: [{ 'text' => 'hé' }] }]
+
+      expect(described_class.text_reduction_counts(before_messages: before, after_messages: after))
+        .to eq(original_chars: 4, result_chars: 2, chars_removed: 2)
+    end
+
+    it 'counts canonical thinking text consistently with its wire representation' do
+      blocks = [
+        Legion::Extensions::Llm::Canonical::ContentBlock.text('hé'),
+        Legion::Extensions::Llm::Canonical::ContentBlock.thinking('世界')
+      ]
+      canonical = Legion::Extensions::Llm::Canonical::Message.build(role: :assistant, content: blocks)
+      wire = { 'content' => blocks.map { |block| block.to_h.transform_keys(&:to_s) } }
+
+      expect(described_class.text_reduction_counts(before_messages: [canonical], after_messages: [wire]))
+        .to eq(original_chars: 4, result_chars: 4, chars_removed: 0)
+      expect(described_class.text_reduction_counts(before_messages: [canonical], after_messages: []))
+        .to eq(original_chars: 4, result_chars: 0, chars_removed: 4)
     end
 
     it 'reports no negative stripping when a replacement grows and retains the actual sizes' do
