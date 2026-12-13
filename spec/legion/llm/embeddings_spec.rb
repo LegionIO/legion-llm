@@ -25,13 +25,13 @@ RSpec.describe 'Legion::LLM embedding capability', :ssot_v3 do
   describe '.can_embed?' do
     it 'is false when no embedding-type lane is published' do
       publish_embed_lane('gemma-4-31b-it', capabilities: %i[chat streaming])
-      expect(Legion::LLM::Inventory::Discovery.can_embed?).to be false
+      expect(Legion::LLM::Call::Embeddings.available?).to be false
       expect(Legion::LLM.can_embed?).to be false
     end
 
     it 'is true when a currently eligible embedding lane is published' do
       publish_embed_lane('mxbai-embed-large')
-      expect(Legion::LLM::Inventory::Discovery.can_embed?).to be true
+      expect(Legion::LLM::Call::Embeddings.available?).to be true
       expect(Legion::LLM.can_embed?).to be true
     end
 

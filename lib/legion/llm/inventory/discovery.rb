@@ -1,27 +1,16 @@
 # frozen_string_literal: true
 
 require 'legion/logging/helper'
-require 'legion/llm/inference/request'
-require 'legion/llm/router'
 
 module Legion
   module LLM
     module Inventory
-      # Live model facts over the inventory registry, and embedding readiness
-      # delegated to the Router's eligibility rules. No cached availability or
-      # independent provider/model selection.
+      # Live model facts over the inventory registry. Embedding readiness and
+      # request construction belong to Call::Embeddings and the Router.
       module Discovery
         extend Legion::Logging::Helper
 
         class << self
-          # Optional embedding work requires a currently eligible lane, not merely
-          # a published embedding capability. The router remains the policy owner.
-          def can_embed?
-            request = Legion::LLM::Inference::Request.build(messages: [], routing: {})
-            router = Legion::LLM::Router.new(request: request, operation: :embed, body_model: nil)
-            router.lane_available?
-          end
-
           # Check whether a specific model is available from any registered provider.
           # Reads the registry lanes — no discovery cache.
           def model_available?(model, provider: nil, instance: nil)

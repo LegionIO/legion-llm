@@ -184,7 +184,7 @@ module Legion
       # Live embedding readiness uses the Router's policy, capability, weight and
       # availability checks without dispatching or logging expected unavailability.
       def can_embed?
-        Inventory::Discovery.can_embed?
+        Call::Embeddings.available?
       end
 
       def agent(agent_class, **) = agent_class.new(**)

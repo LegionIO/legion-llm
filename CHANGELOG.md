@@ -16,7 +16,7 @@
 - Render namespaced native streaming text/thinking from canonical chunk deltas instead of leaking chunk inspection strings. Keep thinking opt-in and separate from response text.
 - Translate namespaced native tool-history envelopes and JSON arguments at ingress, so client tool results can resume inference and replay without duplicating prior calls.
 - Serialize canonical tool calls when listing or retrieving conversation items after client-tool continuation, preserving tool IDs and arguments instead of returning HTTP 500.
-- Make embedding availability use the Router's live eligibility rules rather than catalog presence. Gaia/Apollo optional work now skips policy-denied, unavailable, unsupported, or weight-disabled embedding lanes without rejection warnings; explicit embedding requests still enforce model policy.
+- Make embedding availability use the Router's live eligibility rules rather than catalog presence. Gaia/Apollo optional work now skips policy-denied, unavailable, unsupported, or weight-disabled embedding lanes without rejection warnings; explicit embedding requests still enforce model policy. Share request construction with the embedding call owner and keep Inventory discovery independent of inference.
 
 ## [0.16.40] - 2026-12-04
 
