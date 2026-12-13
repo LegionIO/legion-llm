@@ -63,6 +63,8 @@ RSpec.describe '[matrix] failed archival preserves resent conversation history',
         expect(last_response.status).to eq(200), last_response.body
         retained_ids = Legion::LLM::Inference::Conversation.messages(conversation_id).map { |message| message[:id] }
         expect(retained_ids).to include(*stored.map { |message| message[:id] })
+        expect(retained_ids.size).to eq(stored.size + 2)
+        expect(retained_ids.uniq).to eq(retained_ids)
         expect(FakeProvider.calls.last[:messages].map(&:text)).to include(*history.map { |message| message[:content] })
       end
     end

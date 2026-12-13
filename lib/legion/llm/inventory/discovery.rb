@@ -1,32 +1,16 @@
 # frozen_string_literal: true
 
 require 'legion/logging/helper'
-require 'legion/extensions/llm/taxonomies'
 
 module Legion
   module LLM
     module Inventory
-      # Live capability/model facts over the inventory registry. Selection
-      # itself is owned by the SSOT router (Router.next_lane is the sole
-      # selection authority); Discovery answers two read-only questions
-      # against the same registry lanes the router reads — no state, no
-      # second selection domain.
+      # Live model facts over the inventory registry. Embedding readiness and
+      # request construction belong to Call::Embeddings and the Router.
       module Discovery
         extend Legion::Logging::Helper
 
         class << self
-          # M4: SSOT :embed routing (Call::Embeddings → Router.next_lane via
-          # RequestRequirements(operation: :embed, required_capabilities:
-          # [:embedding])) is the SOLE selection authority for embeddings.
-          # can_embed? answers one capability FACT against the registry lanes —
-          # the same lanes the router reads: is there an embedding-type lane the
-          # router can select? (Live query — no boot-time detection state.)
-          def can_embed?
-            Legion::LLM::Inventory.snapshot.each_lane.any? do |lane|
-              Legion::Extensions::Llm::Taxonomies.lane_type_for(operation: lane.operation) == :embedding
-            end
-          end
-
           # Check whether a specific model is available from any registered provider.
           # Reads the registry lanes — no discovery cache.
           def model_available?(model, provider: nil, instance: nil)

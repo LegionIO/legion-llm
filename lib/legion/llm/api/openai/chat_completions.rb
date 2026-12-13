@@ -61,7 +61,8 @@ module Legion
               inference_request = Legion::LLM::API::OpenAI::ChatCompletions.build_inference_request(
                 request_id: request_id, normalized: normalized, model: model,
                 tool_declarations: tool_declarations, caller: effective_caller,
-                streaming: streaming, ext: ext
+                streaming: streaming, ext: ext,
+                history_mode: body.fetch(:history_mode, :replay)
               )
 
               executor = Legion::LLM::Inference::Executor.new(inference_request)
@@ -197,7 +198,8 @@ module Legion
           end
 
           # Build the Inference::Request with full pipeline field set.
-          def self.build_inference_request(request_id:, normalized:, model:, tool_declarations:, caller:, streaming:, ext:)
+          def self.build_inference_request(request_id:, normalized:, model:, tool_declarations:, caller:, streaming:, ext:,
+                                           history_mode: :replay)
             extra = {}
             extra[:tier] = ext[:tier].to_sym if ext[:tier]
             extra[:cwd] = ext[:cwd] if ext[:cwd]
@@ -207,6 +209,7 @@ module Legion
             metadata[:client_tool_request_count] = normalized[:tools]&.size if normalized[:tools]&.any?
 
             Legion::LLM::Inference::Request.build(
+              history_mode:    history_mode,
               id:              request_id,
               messages:        normalized[:messages],
               system:          normalized[:system],

@@ -28,6 +28,10 @@ RSpec.describe Legion::LLM::Inference::Executor, 'conversation history dedup' do
   let(:executor) { described_class.new(request) }
 
   before do
+    Legion::LLM::Inference::Conversation.reset!
+    Legion::Settings[:llm][:context_curation][:enabled] = false
+    Legion::Settings[:llm][:context_curation][:archive_dropped_turns] = false
+    Legion::Settings[:llm][:conversation][:auto_compact] = false
     allow(Legion::LLM::Router).to receive(:routing_enabled?).and_return(true)
     allow(Legion::LLM::Audit).to receive(:emit_prompt)
     executor.instance_variable_set(:@enrichments, {})
@@ -35,11 +39,7 @@ RSpec.describe Legion::LLM::Inference::Executor, 'conversation history dedup' do
 
   context 'when the client resends the full history it already sent' do
     before do
-      allow(Legion::LLM::Inference::Conversation).to receive(:messages)
-        .with(conv_id).and_return(client_messages.map { |m| m.merge(created_at: Time.now) })
-      allow(Legion::LLM::Context::Curator).to receive(:new).and_return(
-        instance_double(Legion::LLM::Context::Curator, curated_messages: nil, drop_and_archive: client_messages)
-      )
+      client_messages.each { |message| Legion::LLM::Inference::Conversation.append(conv_id, **message) }
     end
 
     it 'does not re-inject the already-present history into the system prompt' do
@@ -60,11 +60,7 @@ RSpec.describe Legion::LLM::Inference::Executor, 'conversation history dedup' do
     end
 
     before do
-      allow(Legion::LLM::Inference::Conversation).to receive(:messages)
-        .with(conv_id).and_return(stored)
-      allow(Legion::LLM::Context::Curator).to receive(:new).and_return(
-        instance_double(Legion::LLM::Context::Curator, curated_messages: nil, drop_and_archive: stored)
-      )
+      stored.each { |message| Legion::LLM::Inference::Conversation.append(conv_id, **message) }
     end
 
     it 'still injects the prior turns the client omitted' do

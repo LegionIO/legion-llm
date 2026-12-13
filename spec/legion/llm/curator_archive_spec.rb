@@ -64,8 +64,10 @@ RSpec.describe Legion::LLM::Context::Curator, 'confirmed archival' do
           let(:outcome) { unconfirmed }
 
           it 'retains the complete original history and logs the missing confirmation' do
+            plan = curator.prepare_archive(messages: messages, conversation_id: conversation_id)
             expect(curator.log).to receive(:warn).with(a_string_including('archive_unconfirmed', 'policy=retain_history'))
-            expect(curator.drop_and_archive(messages, conversation_id: conversation_id)).to equal(messages)
+            expect(curator.persist_archive(payload: plan[:payload], backend: plan[:backend])).to be false
+            expect(plan[:retained_messages]).to eq(messages.last(1))
           end
         end
       end
@@ -81,14 +83,36 @@ RSpec.describe Legion::LLM::Context::Curator, 'confirmed archival' do
           let(:outcome) { persisted }
 
           it 'retains only the configured recent history after confirmation' do
-            expect(curator.drop_and_archive(messages, conversation_id: conversation_id)).to eq(messages.last(1))
+            plan = curator.prepare_archive(messages: messages, conversation_id: conversation_id)
+            expect(curator.persist_archive(payload: plan[:payload], backend: plan[:backend])).to be true
+            expect(plan[:retained_messages]).to eq(messages.last(1))
           end
         end
       end
 
-      it 'retains history when ingest raises an operational error' do
-        allow(receiver).to receive(ingest_method).and_raise(IOError, 'archival connection failed')
-        expect(curator.drop_and_archive(messages, conversation_id: conversation_id)).to equal(messages)
+      [IOError, ArgumentError, TypeError, NoMethodError].each do |error_class|
+        it "retains history when the backend raises #{error_class}" do
+          allow(receiver).to receive(ingest_method).and_raise(error_class, 'archival backend failed')
+          plan = curator.prepare_archive(messages: messages, conversation_id: conversation_id)
+          expect(curator.persist_archive(payload: plan[:payload], backend: plan[:backend])).to be false
+          expect(plan[:retained_messages]).to eq(messages.last(1))
+        end
+      end
+
+      it 'propagates owner invariant failures instead of classifying them as unavailable persistence' do
+        error = Legion::LLM::Inference::Conversation::InvariantError.new(message: 'invalid owner state')
+        allow(receiver).to receive(ingest_method).and_raise(error)
+        plan = curator.prepare_archive(messages: messages, conversation_id: conversation_id)
+
+        expect { curator.persist_archive(payload: plan[:payload], backend: plan[:backend]) }.to raise_error(error)
+      end
+
+      it 'propagates local acknowledgment interpretation failures outside the backend boundary' do
+        plan = curator.prepare_archive(messages: messages, conversation_id: conversation_id)
+        allow(curator).to receive(:archive_persisted?).and_raise(NoMethodError, 'broken acknowledgment interpreter')
+
+        expect { curator.persist_archive(payload: plan[:payload], backend: plan[:backend]) }
+          .to raise_error(NoMethodError, 'broken acknowledgment interpreter')
       end
     end
   end
@@ -112,8 +136,10 @@ RSpec.describe Legion::LLM::Context::Curator, 'confirmed archival' do
         original.call(**payload).tap { |result| observed << result }
       end
 
-      expect(curator.drop_and_archive(messages, conversation_id: conversation_id)).to equal(messages)
+      plan = curator.prepare_archive(messages: messages, conversation_id: conversation_id)
+      expect(curator.persist_archive(payload: plan[:payload], backend: plan[:backend])).to be false
       expect(observed).to contain_exactly(include(success: false, error: a_string_including('no such table')))
+      expect(plan[:retained_messages]).to eq(messages.last(1))
     end
 
     it 'keeps the executor conversation rows when real SQLite archival fails' do
@@ -131,7 +157,9 @@ RSpec.describe Legion::LLM::Context::Curator, 'confirmed archival' do
       Sequel::Migrator.run(db, Legion::Apollo::Local::MIGRATION_PATH, table: :schema_migrations_apollo_local)
 
       2.times do
-        expect(curator.drop_and_archive(messages, conversation_id: conversation_id)).to eq(messages.last(1))
+        plan = curator.prepare_archive(messages: messages, conversation_id: conversation_id)
+        expect(curator.persist_archive(payload: plan[:payload], backend: plan[:backend])).to be true
+        expect(plan[:retained_messages]).to eq(messages.last(1))
       end
 
       expect(db[:local_knowledge].count).to eq(1)

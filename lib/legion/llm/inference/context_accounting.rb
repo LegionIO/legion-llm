@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require 'legion/extensions/llm/canonical'
+
 module Legion
   module LLM
     module Inference
@@ -73,6 +75,37 @@ module Legion
         def estimate_message_tokens(messages)
           Array(messages).sum { |message| estimate_text_tokens(message_text(message)) }
         end
+
+        # Net text reduction for one transformation, not bytes, tokens, or
+        # cumulative reclaimed storage. Count blocks without joining their text.
+        def text_reduction_counts(before_messages:, after_messages:)
+          original_chars, result_chars = [before_messages, after_messages].map do |messages|
+            Array(messages).sum do |message|
+              content = case message
+                        when Hash then message[:content] || message['content']
+                        when Legion::Extensions::Llm::Canonical::Message then message.content
+                        else message
+                        end
+              content_text_characters(content: content)
+            end
+          end
+          { original_chars: original_chars, result_chars: result_chars, chars_removed: [original_chars - result_chars, 0].max }
+        end
+
+        # Keep wire-key normalization local to logging; token estimation is unchanged.
+        def content_text_characters(content:)
+          case content
+          when Array
+            content.sum { |part| content_text_characters(content: part) }
+          when Legion::Extensions::Llm::Canonical::ContentBlock
+            content_text_characters(content: content.text)
+          when Hash
+            content_text_characters(content: content[:text] || content['text'] || content[:content] || content['content'])
+          else
+            part_text(content).length
+          end
+        end
+        private_class_method :content_text_characters
 
         def estimate_json_tokens(value)
           estimate_text_tokens(Legion::JSON.dump(value || {}))

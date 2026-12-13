@@ -4,6 +4,8 @@ require 'spec_helper'
 require 'legion/llm/inference/route_attempts'
 require 'legion/llm/fleet/dispatcher'
 require 'legion/llm/fleet/token_issuer'
+require 'legion/extensions/llm/vllm/provider'
+require 'legion/extensions/llm/vllm/translator'
 
 RSpec.describe Legion::LLM::Inference::RouteAttempts, :ssot_v3 do
   let(:canonical) { Legion::Extensions::Llm::Canonical }
@@ -71,18 +73,6 @@ RSpec.describe Legion::LLM::Inference::RouteAttempts, :ssot_v3 do
     end
   end
 
-  it 'replaces a prior folded system message instead of duplicating it' do
-    subject = harness(fleet: false, context: Object.new, raw_options: raw_options)
-    subject.send(:dispatch_provider_request, capability: :chat, operation: :chat, messages: messages)
-    round_one = subject.captured[:messages]
-    subject.instance_variable_set(:@options, raw_options.merge(system: 'round two continuation'))
-
-    subject.send(:dispatch_provider_request, capability: :chat, operation: :chat, messages: round_one)
-
-    expect(subject.captured[:messages].count { |message| message.role == :system }).to eq(1)
-    expect(subject.captured[:messages].first.content).to eq('round two continuation')
-  end
-
   it 'canonicalizes every SSOT message even when no system text is present' do
     subject = harness(fleet: false, context: Object.new, raw_options: raw_options.merge(system: nil))
 
@@ -93,18 +83,52 @@ RSpec.describe Legion::LLM::Inference::RouteAttempts, :ssot_v3 do
     expect(subject.captured[:messages].first.tool_calls.first.name).to eq('lookup')
   end
 
-  it 'replaces a leading hash system message exactly once without mutating the input' do
-    input = [{ role: :system, content: 'stale system' }, *messages]
+  it 'preserves caller system content and input ownership through direct and fleet projection' do
+    input = [{ role: :system, content: 'caller instructions' }, *messages]
     original = input.map(&:dup)
+    direct = harness(fleet: false, context: Object.new, raw_options: raw_options)
+    fleet = harness(fleet: true, context: attempt_context, raw_options: raw_options)
+
+    [direct, fleet].each do |subject|
+      subject.send(:dispatch_provider_request, capability: :chat, operation: :chat, messages: input)
+      projected = subject.captured[:messages]
+      expect(projected).to all(be_a(canonical::Message))
+      expect(projected.select { |message| message.role == :system }.map(&:text))
+        .to eq(["authoritative system\n\ncaller instructions"])
+      expect(projected.find { |message| message.role == :tool }.tool_call_id).to eq('call-1')
+      expect(input).to eq(original)
+      bridge = Legion::Extensions::Llm::Vllm::Provider.allocate
+      request = bridge.send(:build_canonical_request, messages: projected, tools: [], tool_prefs: nil,
+                            model: 'test-model', stream: false, schema: nil, thinking: nil,
+                            params: subject.captured[:dispatch_options][:params])
+      wire = Legion::Extensions::Llm::Vllm::Translator.new.render_request(request)
+      expect(wire[:messages].select { |message| message[:role] == 'system' })
+        .to eq([{ role: 'system', content: "authoritative system\n\ncaller instructions" }])
+    end
+  end
+
+  it 'preserves annotated and media system blocks and lets an unsupported provider reject the shape' do
+    blocks = [
+      canonical::ContentBlock.build(type: :text, text: 'caller instructions', cache_control: { type: 'ephemeral' }, metadata: { citation: 'source' }),
+      canonical::ContentBlock.image(data: 'YWJj', media_type: 'image/png')
+    ]
+    system = canonical::Message.build(role: :system, content: blocks, metadata: { source: 'caller' })
+    input = [system, *messages]
+    original = system.to_h
     subject = harness(fleet: false, context: Object.new, raw_options: raw_options)
-
     subject.send(:dispatch_provider_request, capability: :chat, operation: :chat, messages: input)
-
     projected = subject.captured[:messages]
-    expect(projected).to all(be_a(canonical::Message))
     expect(projected.count { |message| message.role == :system }).to eq(1)
-    expect(projected.first.content).to eq('authoritative system')
-    expect(input).to eq(original)
+    expect(projected.first.content.first.text).to eq('authoritative system')
+    expect(projected.first.content.last(2)).to eq(blocks)
+    expect(projected.first.metadata).to eq(source: 'caller')
+    expect(system.to_h).to eq(original)
+    bridge = Legion::Extensions::Llm::Vllm::Provider.allocate
+    expect do
+      bridge.send(:build_canonical_request, messages: projected, tools: [], tool_prefs: nil,
+                  model: 'test-model', stream: false, schema: nil, thinking: nil,
+                  params: subject.captured[:dispatch_options][:params])
+    end.to raise_error(ArgumentError, /system prompt must be a plain String/)
   end
 
   it 'preserves non-SSOT messages and options exactly and rejects malformed SSOT params' do

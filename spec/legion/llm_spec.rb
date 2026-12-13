@@ -46,14 +46,12 @@ RSpec.describe Legion::LLM do
       expect(Legion::Settings[:llm][:connected]).to be false
     end
 
-    # M4: can_embed? is a live capability fact from the inventory registry
-    # (no boot-time detection state to reset on shutdown) — the second
-    # selection domain and its embedding_provider/model/instance projections
-    # are gone.
+    # Embedding readiness is a live routing query, not boot-time detection state.
     it 'answers can_embed? from the live inventory registry, not cached state' do
       Legion::Extensions::Llm::Inventory::Registry.reset!
       expect(Legion::LLM.can_embed?).to be false
-      write_test_lane(provider: :ollama, instance: :gpu_box, model: 'mxbai-embed-large', type: :embedding)
+      write_test_lane(provider: :ollama, instance: :gpu_box, model: 'mxbai-embed-large', type: :embedding,
+                      capabilities: %i[embedding])
       expect(Legion::LLM.can_embed?).to be true
     ensure
       Legion::Extensions::Llm::Inventory::Registry.reset!

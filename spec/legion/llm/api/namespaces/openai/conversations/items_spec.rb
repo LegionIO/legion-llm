@@ -118,11 +118,23 @@ RSpec.describe 'Namespaces::OpenAI::Conversations::Items' do
       body = Legion::JSON.load(last_response.body)
       expect(body[:id]).to eq(target_id)
       expect(body[:deleted]).to be true
+      get "/v1/conversations/#{conv_id}/items"
+      expect(Legion::JSON.load(last_response.body)[:data].map { |item| item[:id] }).not_to include(target_id)
+      get "/v1/conversations/#{conv_id}/items/#{target_id}"
+      expect(last_response.status).to eq(200)
+      expect(Legion::JSON.load(last_response.body)).to include(id: target_id, content: 'Delete me')
     end
 
     it 'returns 404 for unknown item' do
       delete "/v1/conversations/#{conv_id}/items/ghost_item"
       expect(last_response.status).to eq(404)
+    end
+
+    it 'returns the existing conversation-not-found error without recreating the record' do
+      delete '/v1/conversations/missing-conversation/items/ghost_item'
+      expect(last_response.status).to eq(404)
+      expect(Legion::JSON.load(last_response.body).dig(:error, :code)).to eq('conversation_not_found')
+      expect(Legion::LLM::Inference::Conversation.conversation_exists?('missing-conversation')).to be false
     end
   end
 end

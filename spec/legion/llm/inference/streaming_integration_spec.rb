@@ -28,21 +28,17 @@ RSpec.describe 'Pipeline streaming end-to-end' do
     expect(stored.last[:content]).to eq('pipeline response')
   end
 
-  it 'context_store fires after stream completes' do
-    # SSOT v3 invariant: conversation storage is a post-provider step and runs
-    # only after the streaming callable finishes — never interleaved with chunk delivery.
-    append_call_count = 0
-    allow(Legion::LLM::Inference::Conversation).to receive(:append).and_wrap_original do |original, *args, **kwargs|
-      append_call_count += 1
-      original.call(*args, **kwargs)
+  it 'persists the completed exchange only after streaming delivery' do
+    observed_history = []
+    Legion::LLM.chat(message: 'test', stream: true, conversation_id: 'conv_order_ssot') do |_chunk|
+      observed_history << Legion::LLM::Inference::Conversation.messages('conv_order_ssot')
     end
 
-    Legion::LLM.chat(message: 'test', stream: true, conversation_id: 'conv_order_ssot') { |_chunk| nil }
-
-    # Conversation was stored (append called at least once for the exchange)
-    expect(append_call_count).to be >= 1
+    expect(observed_history).to eq([[]])
     stored = Legion::LLM::Inference::Conversation.messages('conv_order_ssot')
-    expect(stored).not_to be_empty
+    expect(stored.map { |row| [row[:role], row[:content]] }).to eq(
+      [[:user, 'test'], [:assistant, 'pipeline response']]
+    )
   end
 
   it 'yields chunks with a .content method when pipeline is enabled' do

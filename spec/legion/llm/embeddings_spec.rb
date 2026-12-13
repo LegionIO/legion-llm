@@ -4,11 +4,9 @@ require 'spec_helper'
 require 'legion/llm/call/embeddings'
 require 'legion/llm/call/lex_llm_adapter'
 
-# M4: SSOT :embed routing (Call::Embeddings → Router.next_lane) is the SOLE
-# selection authority for embeddings. Discovery no longer selects a
-# provider/instance/model (the settings-pin → tier-rank → default_model chain
-# and its @embedding_* state are gone); can_embed? is a live capability fact
-# against the same Inventory lane store the router reads.
+# Embedding readiness and dispatch share the Router's live eligibility rules.
+# Optional callers must not attempt embeddings merely because an embedding lane
+# is published; model policy, capabilities, weights and availability still apply.
 RSpec.describe 'Legion::LLM embedding capability', :ssot_v3 do
   before do
     Legion::Extensions::Llm::Inventory::Registry.reset!
@@ -27,13 +25,13 @@ RSpec.describe 'Legion::LLM embedding capability', :ssot_v3 do
   describe '.can_embed?' do
     it 'is false when no embedding-type lane is published' do
       publish_embed_lane('gemma-4-31b-it', capabilities: %i[chat streaming])
-      expect(Legion::LLM::Inventory::Discovery.can_embed?).to be false
+      expect(Legion::LLM::Call::Embeddings.available?).to be false
       expect(Legion::LLM.can_embed?).to be false
     end
 
-    it 'is true when an embedding-type lane is published (live registry fact)' do
+    it 'is true when a currently eligible embedding lane is published' do
       publish_embed_lane('mxbai-embed-large')
-      expect(Legion::LLM::Inventory::Discovery.can_embed?).to be true
+      expect(Legion::LLM::Call::Embeddings.available?).to be true
       expect(Legion::LLM.can_embed?).to be true
     end
 
@@ -41,6 +39,62 @@ RSpec.describe 'Legion::LLM embedding capability', :ssot_v3 do
       expect(Legion::LLM.can_embed?).to be false
       publish_embed_lane('mxbai-embed-large')
       expect(Legion::LLM.can_embed?).to be true
+    end
+
+    it 'does not mistake allowed chat models for permission to use a denied embedding model' do
+      publish_embed_lane('blocked-embed', provider: :bedrock, instance: :embedding)
+      publish_embed_lane('allowed-chat', provider: :bedrock, instance: :chat, capabilities: %i[chat])
+      Legion::Settings[:extensions][:llm][:bedrock] = { model_whitelist: ['allowed-chat'] }
+      allow(Legion::LLM).to receive(:started?).and_return(true)
+
+      expect(Legion::LLM.can_embed?).to be false
+      expect { Legion::LLM::Call::Embeddings.generate(text: 'communication_pattern', routing_seed: 'ab' * 16) }
+        .to raise_error(Legion::LLM::Errors::RoutingRejected) { |error| expect(error.rejection.kind).to eq(:policy_denied) }
+
+      publish_embed_lane('approved-embed')
+      expect(Legion::LLM.can_embed?).to be true
+    end
+
+    it 'rechecks current provider and instance policies without republishing the catalog' do
+      publish_embed_lane('mxbai-embed-large')
+      policy = { model_whitelist: ['other-model'] }
+      Legion::Settings[:extensions][:llm][:ollama] = policy
+      expect(Legion::LLM.can_embed?).to be false
+
+      policy[:instances] = { gpu_box: { model_whitelist: [] } }
+      expect(Legion::LLM.can_embed?).to be true
+
+      policy[:instances][:gpu_box][:model_blacklist] = ['mxbai-embed']
+      expect(Legion::LLM.can_embed?).to be false
+    end
+
+    it 'becomes unavailable when the embedding instance fails readiness' do
+      token = publish_embed_lane('mxbai-embed-large')
+      expect(Legion::LLM.can_embed?).to be true
+
+      mark_unavailable(provider_family: 'ollama', instance_id: 'gpu_box', publisher_token_id: token.publisher_token_id)
+      expect(Legion::LLM.can_embed?).to be false
+    end
+
+    it 'requires supported embedding capability or the router-authorized unknown-evidence override' do
+      activate(provider_family: 'ollama', instance_id: 'gpu_box',
+               drafts: [offering_draft(model: 'unknown-embed', supported: %i[embed],
+                                       capabilities: { embedding: :unknown })])
+      Legion::Settings[:extensions][:llm][:ollama] = { enable_embedding: nil }
+      expect(Legion::LLM.can_embed?).to be false
+
+      Legion::Settings[:extensions][:llm][:ollama][:enable_embedding] = true
+      expect(Legion::LLM.can_embed?).to be true
+    end
+
+    it 'does not advertise an embedding lane disabled by its published weights' do
+      activate(provider_family: 'ollama', instance_id: 'gpu_box',
+               drafts: [offering_draft(model: 'disabled-embed', supported: %i[embed],
+                                       capabilities: { embedding: :supported },
+                                       weight_inputs: { tier: 0, provider: 1, instance: 1, model_or_offering: 1 },
+                                       base_weight: 0)])
+
+      expect(Legion::LLM.can_embed?).to be false
     end
   end
 end

@@ -11,7 +11,7 @@ module Legion
       AUTO_ROUTING_MODEL_KEY = 'legionio'
 
       Request = ::Data.define(
-        :id, :conversation_id, :idempotency_key, :schema_version,
+        :id, :conversation_id, :history_mode, :idempotency_key, :schema_version,
         :system, :messages, :tools, :tool_choice,
         :routing, :tokens, :stop, :generation, :thinking,
         :response_format, :stream, :fork, :context_strategy,
@@ -49,6 +49,10 @@ module Legion
         # trusted fields are always populated (derived from existing routing kwargs
         # when a caller has not yet migrated), so every Request carries them.
         def self.build(routing_context: nil, **kwargs)
+          history_mode = kwargs.fetch(:history_mode, :replay)
+          history_mode = history_mode.to_sym if history_mode.is_a?(String)
+          raise ArgumentError, "history_mode must be :delta or :replay, got #{history_mode.inspect}" unless %i[delta replay].include?(history_mode)
+
           routing, extra = normalize_auto_routing(
             kwargs.fetch(:routing, { provider: nil, model: nil }),
             kwargs.fetch(:extra, {})
@@ -70,6 +74,7 @@ module Legion
             trusted_constraints:       trusted,
             id:                        kwargs[:id] || "req_#{SecureRandom.hex(12)}",
             conversation_id:           kwargs[:conversation_id],
+            history_mode:              history_mode,
             idempotency_key:           kwargs[:idempotency_key],
             schema_version:            kwargs.fetch(:schema_version, '1.0.0'),
             system:                    kwargs[:system],
@@ -117,7 +122,7 @@ module Legion
           extra = kwargs.except(
             :message, :messages, :model, :provider, :system,
             :tools, :tool_choice, :stream, :caller, :classification, :billing,
-            :agent, :test, :tracing, :priority, :conversation_id,
+            :agent, :test, :tracing, :priority, :conversation_id, :history_mode,
             :request_id, :id, :generation, :thinking, :response_format,
             :context_strategy, :cache, :fork, :tokens, :stop,
             :modality, :hooks, :idempotency_key, :ttl, :metadata,
@@ -149,6 +154,7 @@ module Legion
             tracing:          kwargs[:tracing],
             priority:         kwargs.fetch(:priority, :normal),
             conversation_id:  kwargs[:conversation_id],
+            history_mode:     kwargs.fetch(:history_mode, :replay),
             idempotency_key:  kwargs[:idempotency_key],
             ttl:              kwargs[:ttl],
             metadata:         kwargs[:metadata] || {},

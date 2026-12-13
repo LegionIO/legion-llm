@@ -116,6 +116,7 @@ module Legion
                 tools:           tool_declarations,
                 caller:          effective_caller,
                 conversation_id: conversation_id,
+                history_mode:    body.fetch(:history_mode, :delta),
                 metadata:        metadata,
                 stream:          streaming,
                 cache:           { strategy: :default, cacheable: true },

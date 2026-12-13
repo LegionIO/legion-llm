@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'legion/logging/helper'
+require 'legion/llm/inference/context_accounting'
 module Legion
   module LLM
     module Context
@@ -136,9 +137,12 @@ module Legion
 
             result = [compaction_msg, summary_msg, *recent].flatten
             tokens_after = estimate_tokens(result)
-            log.info("[llm][compressor] action=auto_compact messages_before=#{messages.size} " \
-                     "messages_after=#{result.size} tokens_before=#{tokens_before} " \
-                     "tokens_after=#{tokens_after} tokens_saved=#{tokens_before - tokens_after}")
+            log.info do
+              counts = Legion::LLM::Inference::ContextAccounting.text_reduction_counts(before_messages: messages, after_messages: result)
+              "[llm][compressor] action=auto_compact stripped #{counts[:chars_removed]} characters " \
+                "messages_before=#{messages.size} messages_after=#{result.size} tokens_before=#{tokens_before} " \
+                "tokens_after=#{tokens_after} tokens_saved=#{tokens_before - tokens_after} chars_removed=#{counts[:chars_removed]}"
+            end
             result
           end
 

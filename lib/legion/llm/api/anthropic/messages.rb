@@ -33,15 +33,16 @@ module Legion
               require 'legion/llm/inference/executor' unless defined?(Legion::LLM::Inference::Executor)
 
               pipeline_request = Legion::LLM::Inference::Request.build(
-                id:       request_id,
-                messages: normalized[:messages],
-                system:   normalized[:system],
-                routing:  normalized[:routing],
-                tools:    build_tool_classes(normalized[:tools] || []),
-                caller:   build_server_caller(source: 'anthropic_compat', path: request.path, env: env),
-                stream:   streaming,
-                thinking: body[:thinking],
-                cache:    { strategy: :default, cacheable: true }
+                history_mode: body.fetch(:history_mode, :replay),
+                id:           request_id,
+                messages:     normalized[:messages],
+                system:       normalized[:system],
+                routing:      normalized[:routing],
+                tools:        Legion::LLM::API::Anthropic::Messages.build_tool_classes(tool_specs: normalized[:tools] || []),
+                caller:       build_server_caller(source: 'anthropic_compat', path: request.path, env: env),
+                stream:       streaming,
+                thinking:     body[:thinking],
+                cache:        { strategy: :default, cacheable: true }
               )
 
               executor = Legion::LLM::Inference::Executor.new(pipeline_request)
@@ -153,7 +154,7 @@ module Legion
             log.debug('[llm][api][anthropic][messages] POST /v1/messages registered')
           end
 
-          def self.build_tool_classes(tool_specs)
+          def self.build_tool_classes(tool_specs:, **)
             return [] if tool_specs.empty?
 
             tool_specs.filter_map do |spec|
@@ -176,8 +177,6 @@ module Legion
               end
             end
           end
-
-          private_class_method :build_tool_classes
         end
       end
     end

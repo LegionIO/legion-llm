@@ -40,6 +40,18 @@ module Legion
                        Legion::JSON.dump({ error: { code: 'invalid_messages', message: 'messages must be an array' } })
                 end
 
+                messages = messages.map do |message|
+                  next message unless message.is_a?(Hash) && message[:tool_calls].is_a?(Array)
+
+                  tool_calls = message[:tool_calls].map do |tool_call|
+                    tool_call.except(:function).merge(
+                      name:      openai_tool_call_name(tool_call),
+                      arguments: openai_tool_call_arguments(tool_call)
+                    )
+                  end
+                  message.merge(tool_calls: tool_calls)
+                end
+
                 unless raw_tools.nil? || raw_tools.is_a?(Array)
                   halt 400, { 'Content-Type' => 'application/json' },
                        Legion::JSON.dump({ error: { code: 'invalid_tools', message: 'tools must be an array' } })
@@ -106,6 +118,7 @@ module Legion
                   tools:           tool_declarations,
                   caller:          effective_caller,
                   conversation_id: conversation_id,
+                  history_mode:    body.fetch(:history_mode, :replay),
                   metadata:        metadata,
                   stream:          streaming,
                   cache:           { strategy: :default, cacheable: true },
@@ -156,14 +169,17 @@ module Legion
                     }
 
                     pipeline_response = executor.call_stream do |chunk|
-                      thinking = extract_text_content(chunk.thinking) if chunk.respond_to?(:thinking)
-                      emit_sse_event(out, 'thinking-delta', { delta: thinking }) if include_thinking && !thinking.to_s.empty?
+                      case chunk.type
+                      when :thinking_delta
+                        thinking = chunk.delta.to_s
+                        emit_sse_event(out, 'thinking-delta', { delta: thinking }) if include_thinking && !thinking.empty?
+                      when :text_delta
+                        text = chunk.delta.to_s
+                        next if text.empty?
 
-                      text = extract_text_content(chunk.respond_to?(:content) ? chunk.content : chunk)
-                      next if text.empty?
-
-                      full_text << text
-                      emit_sse_event(out, 'text-delta', { delta: text })
+                        full_text << text
+                        emit_sse_event(out, 'text-delta', { delta: text })
+                      end
                     end
 
                     tool_calls  = Legion::LLM::API::Translators::OpenAIResponse.build_tool_calls(pipeline_response)

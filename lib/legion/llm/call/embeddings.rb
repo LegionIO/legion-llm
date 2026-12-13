@@ -24,6 +24,13 @@ module Legion
         CACHE_NORMALIZATION = 'none'
 
         class << self
+          # Optional consumers share embedding request construction and Router
+          # eligibility without dispatching or reporting expected unavailability.
+          def available?(**)
+            router = build_router(model: nil, provider: nil, instance: nil, dimensions: nil, request: nil, routing_seed: nil)
+            router.lane_available?
+          end
+
           def generate(text:, model: nil, dimensions: nil, task: :document,
                        provider: nil, instance: nil, request: nil, router: nil, routing_seed: nil, **)
             return not_started_result(model: model) unless LLM.started?

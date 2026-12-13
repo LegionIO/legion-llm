@@ -115,6 +115,11 @@ module Legion
               routing:         legion_routing_from_env(env),
               metadata:        {
                 client_model:     body[:model],
+                # previous_response_id is an external continuation reference,
+                # not a local restoration. Both it and an explicit body
+                # conversation identify incremental delivery; header-only
+                # identifiers remain replay semantics.
+                history_mode:     body[:conversation] || body[:previous_response_id] ? :delta : :replay,
                 tier:             env['HTTP_X_LEGION_TIER'],
                 routing_explicit: legion_routing_explicit_from_env(env),
                 external_refs:    external_refs(body, env)
@@ -174,7 +179,8 @@ module Legion
               metadata:        canonical_request.metadata
             }
 
-            apply_canonical_params_to_inference(request_kwargs, canonical_request.params)
+            apply_canonical_params_to_inference(request_kwargs, canonical_request.params,
+                                                canonical_metadata: canonical_request.metadata)
 
             Legion::LLM::Inference::Request.build(**request_kwargs)
           end

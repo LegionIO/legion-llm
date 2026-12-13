@@ -18,7 +18,7 @@ snapshot rather than rereading global configuration.
 | `compressor` | Summary threshold in estimated tokens, input clipping multiplier in characters per token, summary budget ratio, dedup window in messages and minimum content in characters. These retain their existing compression-input meaning; generation uses the normal inference output budget. |
 | `embedding` | Chunk target in estimated tokens, preferred text-boundary ratio. Selected-lane context evidence still bounds each chunk. Embedding cache TTL is in seconds. |
 | `vector_store` | Unique file IDs per batch, database scan limit in chunks, paragraph grouping target in characters. Oversized single paragraphs retain existing behavior. |
-| `conversation`, `metering.token_history_limit`, `shadow.max_history` | In-memory retention counts and metadata search tail in messages. A lower conversation cap is enforced on the next insertion. Zero token/shadow history retains no entries. |
+| `conversation`, `metering.token_history_limit`, `shadow.max_history` | In-memory retention counts and metadata search tail in messages. Conversation capacity is enforced on record admission and pin release; active operations are not evicted. Zero token/shadow history retains no entries. |
 | `prompt_caching` | Existing prompt-cache flags, token threshold and scope. `response_cache` owns generic response TTL, polling interval in seconds, spool byte threshold and spool directory. |
 | `knowledge_capture`, `rag_guard` | Existing opt-in capture/blocking flags, captured content limit in characters, confidence and faithfulness thresholds. Missing flags no longer enable a disabled feature. |
 | `quality`, `confidence` | Minimum lengths in characters, repetition counts, score bands, penalties and log-probability floor. Per-call quality/band overrides retain precedence. Pattern recognition algorithms are unchanged. |
@@ -41,6 +41,27 @@ first use and retain it until shutdown/restart; they are not resized with jobs i
 flight. No data is migrated or deleted when a storage path changes. Relative paths
 retain normal process-relative behavior; `~` is expanded for file, spool and
 discovery roots.
+
+Conversation reads, appends, and held or waiting maintenance leases pin the current record.
+If every candidate is pinned, `conversation.max_conversations` may temporarily be exceeded;
+the cap is reapplied when pins are released. Explicit recreation and reset wait for active
+pins before ending the record's generation. Replay identity survives payload compaction and
+archival within that generation: its UUID/signature journal grows with admitted occurrences,
+not with repeated presentations of the same history. It is not durable across restart or eviction.
+Queued curation uses the captured generation and discards stale writes without recreating a record.
+
+`Inference::Request#history_mode` is request-local, not an operator setting or provider parameter:
+`:replay` (native/Ruby default) reconciles contextual history; explicit `:delta` admits every
+supplied message as new. Client translators select the protocol's delivery convention.
+Explicit delta occurrences remain recognizable by later replay.
+
+Request history loading does not wait behind another maintenance owner's I/O. A busy owner causes
+one read-only snapshot, reusing existing curated records without another optional summary inference
+or competing archive submission. Final context-budget enforcement still applies.
+The archive owner remains pinned and exclusive. Independent compaction on subsequent loads is not
+disabled by an uncertain archive: retry identity and payload stay frozen while newer projections
+remain authoritative. General replay alignment is serialized with regular journal writers, outside
+the payload monitor, so metadata/curation writes and reads continue during alignment.
 
 Registered defaults win where older fallbacks conflicted: knowledge capture, RAG
 blocking and skill auto-discovery are disabled; prompt caching is enabled; curation
