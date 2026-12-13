@@ -3,6 +3,7 @@
 require 'digest'
 
 require 'legion/logging/helper'
+require 'legion/llm/inference/context_accounting'
 module Legion
   module LLM
     module Context
@@ -59,9 +60,14 @@ module Legion
 
             older = all_messages[0...split_idx]
 
-            if older.any?
-              curated = older.map { |msg| curate_message(msg, assistant_response) }
-              store_curated(curated_messages: curated, generation: generation)
+            curated = older.map { |msg| curate_message(msg, assistant_response) }
+            next if older.any? && !store_curated(curated_messages: curated, generation: generation)
+
+            log.info do
+              counts = Legion::LLM::Inference::ContextAccounting.text_reduction_counts(before_messages: older, after_messages: curated)
+              "[llm][curator] action=curate_turn_complete stripped #{counts[:chars_removed]} characters from curated snapshot " \
+                "conversation_id=#{@conversation_id} messages=#{older.size} " \
+                "original_chars=#{counts[:original_chars]} result_chars=#{counts[:result_chars]} chars_removed=#{counts[:chars_removed]}"
             end
           rescue StandardError => e
             handle_exception(e, level: :warn, operation: 'llm.context_curator.curate_turn')
@@ -166,8 +172,11 @@ module Legion
           return msg if content.length <= max_chars
 
           summary = heuristic_tool_summary(content, tool_name_from(msg))
-          log.info "[llm][curator] action=distill_tool_result conversation_id=#{@conversation_id} " \
-                   "original_chars=#{content.length} summary_chars=#{summary.length}"
+          log.info do
+            chars_removed = [content.length - summary.length, 0].max
+            "[llm][curator] action=distill_tool_result stripped #{chars_removed} characters " \
+              "conversation_id=#{@conversation_id} original_chars=#{content.length} summary_chars=#{summary.length} chars_removed=#{chars_removed}"
+          end
           msg.merge(content: summary, curated: true, original_content: content)
         end
 
@@ -186,7 +195,7 @@ module Legion
           return msg if stripped == content || stripped.empty?
 
           chars_removed = content.length - stripped.length
-          log.info "[llm][curator] action=strip_thinking conversation_id=#{@conversation_id} " \
+          log.info "[llm][curator] action=strip_thinking stripped #{chars_removed} characters conversation_id=#{@conversation_id} " \
                    "chars_removed=#{chars_removed} original_chars=#{content.length} stripped_chars=#{stripped.length}"
           if content.length < Legion::Settings[:llm][:context_curation][:debug_content_max_chars]
             log.debug "[llm][curator] action=strip_thinking_debug conversation_id=#{@conversation_id} " \
@@ -221,8 +230,11 @@ module Legion
             end
           end
           if folded_count.positive?
-            log.info "[llm][curator] action=fold_resolved_exchanges conversation_id=#{@conversation_id} " \
-                     "messages_folded=#{folded_count} result_size=#{result.size}"
+            log.info do
+              counts = Legion::LLM::Inference::ContextAccounting.text_reduction_counts(before_messages: messages, after_messages: result)
+              "[llm][curator] action=fold_resolved_exchanges stripped #{counts[:chars_removed]} characters " \
+                "conversation_id=#{@conversation_id} messages_folded=#{folded_count} result_size=#{result.size} chars_removed=#{counts[:chars_removed]}"
+            end
           end
           result
         end
@@ -244,8 +256,11 @@ module Legion
 
           evicted_count = messages.size - result.size
           if evicted_count.positive?
-            log.info "[llm][curator] action=evict_superseded conversation_id=#{@conversation_id} " \
-                     "files_evicted=#{evicted_count} messages_before=#{messages.size} messages_after=#{result.size}"
+            log.info do
+              counts = Legion::LLM::Inference::ContextAccounting.text_reduction_counts(before_messages: messages, after_messages: result)
+              "[llm][curator] action=evict_superseded stripped #{counts[:chars_removed]} characters conversation_id=#{@conversation_id} " \
+                "files_evicted=#{evicted_count} messages_before=#{messages.size} messages_after=#{result.size} chars_removed=#{counts[:chars_removed]}"
+            end
           end
           result
         end
@@ -281,8 +296,11 @@ module Legion
 
           stripped = messages.size - result.size
           if stripped.positive?
-            log.info "[llm][curator] action=strip_harness_noise conversation_id=#{@conversation_id} " \
-                     "stripped=#{stripped} messages_before=#{messages.size} messages_after=#{result.size}"
+            log.info do
+              counts = Legion::LLM::Inference::ContextAccounting.text_reduction_counts(before_messages: messages, after_messages: result)
+              "[llm][curator] action=strip_harness_noise stripped #{counts[:chars_removed]} characters conversation_id=#{@conversation_id} " \
+                "stripped=#{stripped} messages_before=#{messages.size} messages_after=#{result.size} chars_removed=#{counts[:chars_removed]}"
+            end
           end
           result
         end
@@ -294,8 +312,11 @@ module Legion
           threshold ||= Legion::Settings[:llm][:context_curation][:dedup_threshold]
           result = Context::Compressor.deduplicate_messages(messages, threshold: threshold)
           if result[:removed].positive?
-            log.info "[llm][curator] action=dedup_similar conversation_id=#{@conversation_id} " \
-                     "removed=#{result[:removed]} original_count=#{result[:original_count]}"
+            log.info do
+              counts = Legion::LLM::Inference::ContextAccounting.text_reduction_counts(before_messages: messages, after_messages: result[:messages])
+              "[llm][curator] action=dedup_similar stripped #{counts[:chars_removed]} characters conversation_id=#{@conversation_id} " \
+                "removed=#{result[:removed]} original_count=#{result[:original_count]} chars_removed=#{counts[:chars_removed]}"
+            end
           end
           result[:messages]
         end

@@ -264,6 +264,10 @@ RSpec.describe Legion::LLM::Inference::Background do
       conversations.append('recreated', role: :user, content: 'old question')
       generation = conversations.with_history_snapshot(conversation_id: 'recreated', &:generation)
       curator = Legion::LLM::Context::Curator.new(conversation_id: 'recreated')
+      completion_logs = []
+      logger = double('curation logger', debug: nil)
+      allow(logger).to receive(:info) { |message = nil, &block| completion_logs << (message || block.call) }
+      allow(curator).to receive(:log).and_return(logger)
       expect(curator.curate_turn(turn_messages: [], assistant_response: nil, generation: generation)).to be true
       conversations.reset!
       release << true
@@ -271,6 +275,7 @@ RSpec.describe Legion::LLM::Inference::Background do
 
       expect(conversations.conversation_exists?('recreated')).to be false
       expect(conversations.raw_messages('recreated')).to eq([])
+      expect(completion_logs).not_to include(a_string_matching(/action=curate_turn_complete\b/))
     end
 
     it 'coalesces queued curation across curator instances and stores the latest source summary' do

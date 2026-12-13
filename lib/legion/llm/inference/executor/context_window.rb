@@ -65,9 +65,11 @@ module Legion
               metadata:      { context_window: context_window, threshold: threshold }
             )
 
-            log.info "[llm][executor] action=context_compaction_complete request_id=#{@request.id} " \
-                     "before=#{messages.size} after=#{result.size} " \
-                     "tokens_before=#{estimated} tokens_after=#{after_tokens}"
+            log.info do
+              counts = Legion::LLM::Inference::ContextAccounting.text_reduction_counts(before_messages: messages, after_messages: result)
+              "[llm][executor] action=context_compaction_complete stripped #{counts[:chars_removed]} characters request_id=#{@request.id} " \
+                "before=#{messages.size} after=#{result.size} tokens_before=#{estimated} tokens_after=#{after_tokens} chars_removed=#{counts[:chars_removed]}"
+            end
             result
           end
 
@@ -163,7 +165,13 @@ module Legion
               )
             end
 
-            log.info "[llm][executor] action=strip_thinking_history request_id=#{@request.id} stripped=#{stripped_count}" if stripped_count.positive?
+            if stripped_count.positive?
+              log.info do
+                counts = Legion::LLM::Inference::ContextAccounting.text_reduction_counts(before_messages: messages, after_messages: result)
+                "[llm][executor] action=strip_thinking_history stripped #{counts[:chars_removed]} characters " \
+                  "request_id=#{@request.id} stripped=#{stripped_count} chars_removed=#{counts[:chars_removed]}"
+              end
+            end
             result
           end
 
@@ -249,8 +257,11 @@ module Legion
             result = trim_oversized_tool_results_pure(messages)
             trimmed_count = messages.zip(result).count { |before, after| before != after }
             if trimmed_count.positive?
-              log.info "[llm][executor] action=trim_tool_results request_id=#{@request.id} trimmed=#{trimmed_count} " \
-                       "max_chars=#{Legion::Settings[:llm][:tools][:result_max_dispatch_chars]}"
+              log.info do
+                counts = Legion::LLM::Inference::ContextAccounting.text_reduction_counts(before_messages: messages, after_messages: result)
+                "[llm][executor] action=trim_tool_results stripped #{counts[:chars_removed]} characters request_id=#{@request.id} " \
+                  "trimmed=#{trimmed_count} max_chars=#{Legion::Settings[:llm][:tools][:result_max_dispatch_chars]} chars_removed=#{counts[:chars_removed]}"
+              end
             end
             result
           end

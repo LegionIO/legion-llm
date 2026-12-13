@@ -31,6 +31,28 @@ RSpec.describe Legion::LLM::Inference::ContextAccounting do
     end
   end
 
+  describe '.text_reduction_counts' do
+    it 'counts text characters without counting encoded media, metadata, or invented block separators' do
+      blocks = [
+        Legion::Extensions::Llm::Canonical::ContentBlock.text('hé'),
+        Legion::Extensions::Llm::Canonical::ContentBlock.text('世界'),
+        Legion::Extensions::Llm::Canonical::ContentBlock.image(data: 'encoded-image', media_type: 'image/png')
+      ]
+      canonical = Legion::Extensions::Llm::Canonical::Message.build(role: :user, content: blocks, metadata: { note: 'not content' })
+      stored = { 'role' => 'user', 'content' => blocks, 'metadata' => { note: 'not content' } }
+
+      expect(described_class.text_reduction_counts(before_messages: [canonical], after_messages: [stored]))
+        .to eq(original_chars: 4, result_chars: 4, chars_removed: 0)
+      expect(described_class.text_reduction_counts(before_messages: [canonical], after_messages: [{ content: 'hé' }]))
+        .to eq(original_chars: 4, result_chars: 2, chars_removed: 2)
+    end
+
+    it 'reports no negative stripping when a replacement grows and retains the actual sizes' do
+      expect(described_class.text_reduction_counts(before_messages: [{ content: 'hi' }], after_messages: [{ content: 'longer' }]))
+        .to eq(original_chars: 2, result_chars: 6, chars_removed: 0)
+    end
+  end
+
   describe '.estimate_json_tokens' do
     it 'estimates tokens from serialized JSON' do
       value = { name: 'test_tool', description: 'A tool' }

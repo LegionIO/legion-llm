@@ -136,6 +136,25 @@ RAG merges general and conversation-history results in retrieval order, removes 
 
 The receipts for this loop aren't a separate claim: RAG-injected tokens are a recorded column in the lex-llm-ledger aggregates already published in [docs/curation-production-metrics.md](docs/curation-production-metrics.md).
 
+### Live context-reduction logs
+
+At INFO level, curation, compaction, thinking removal, and tool-result trimming
+report `stripped N characters`, retaining their existing `action=` and
+conversation/request IDs. `chars_removed` is the actual net text-character
+reduction for that transformation, not a token estimate, byte count, or memory
+reclamation claim. Media data and message metadata are not counted.
+
+`action=curate_turn_complete` reports the background worker's completed curation
+snapshot, including zero-reduction runs. Stale/discarded publications do not emit
+that completion event. This is a per-snapshot summary: do not add it to the
+individual transformation counts or treat repeated snapshots as cumulative savings.
+The new summaries contain counts, not conversation content.
+
+```bash
+tail -F ~/.legionio/logs/legion.log |
+  grep --line-buffered -E 'stripped [0-9]+ characters|action=(curate_turn|archive_committed|rejected|deferred|discard)'
+```
+
 ### And everything else you'd expect from a production gateway
 
 Dynamic weighted routing across five tiers, automatic escalation and mid-stream provider failover, per-instance circuit breakers, capability-aware model selection, prompt compression, structured output, embeddings, fleet dispatch over AMQP, unified metering/audit on every request exit, and config-driven model-policy compliance (`model_whitelist`/`model_blacklist`, fail-closed). All of it is documented below.

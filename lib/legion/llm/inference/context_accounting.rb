@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require 'legion/extensions/llm/canonical'
+
 module Legion
   module LLM
     module Inference
@@ -72,6 +74,22 @@ module Legion
 
         def estimate_message_tokens(messages)
           Array(messages).sum { |message| estimate_text_tokens(message_text(message)) }
+        end
+
+        # Net text reduction for one transformation, not bytes, tokens, or
+        # cumulative reclaimed storage. Count blocks without joining their text.
+        def text_reduction_counts(before_messages:, after_messages:)
+          original_chars, result_chars = [before_messages, after_messages].map do |messages|
+            Array(messages).sum do |message|
+              content = case message
+                        when Hash then message[:content] || message['content']
+                        when Legion::Extensions::Llm::Canonical::Message then message.content
+                        else message
+                        end
+              content.is_a?(Array) ? content.sum { |part| part_text(part).length } : part_text(content).length
+            end
+          end
+          { original_chars: original_chars, result_chars: result_chars, chars_removed: [original_chars - result_chars, 0].max }
         end
 
         def estimate_json_tokens(value)
