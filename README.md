@@ -487,6 +487,13 @@ embedding[:embedding_provenance][:space_id]  # -> Stable identity for comparison
 embedding = Legion::LLM.embed("text", model: "text-embedding-3-small")
 ```
 
+`Legion::LLM.can_embed?` checks live Router eligibility, including model policy,
+capabilities, instance availability, and enabled weights. It does not dispatch,
+consume an attempt, or log a rejection when no embedding lane is eligible.
+Optional consumers such as Gaia/Apollo can skip embeddings in that case.
+This check does not reserve a lane: explicit embedding calls still route and
+enforce the current policy independently.
+
 Fresh, batch, and cached Ruby results include `embedding_provenance` with the
 routed provider/model, selected instance, authoritative model revision when
 available, actual dimensions, document/query prefix pair, normalization, task,

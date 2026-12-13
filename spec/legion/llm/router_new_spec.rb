@@ -602,6 +602,43 @@ RSpec.describe Legion::LLM::Router, :ssot_v3 do
     end
   end
 
+  describe '#lane_available?' do
+    it 'leaves an eligible target available for dispatch and observes its later consumption' do
+      activate_lane(model: 'gemma-12b')
+      router = build_router
+
+      expect(router.lane_available?).to be true
+      expect(router.next_attempt!.selection.model).to eq('gemma-12b')
+      expect(router.lane_available?).to be false
+    end
+
+    it 'reports expected policy unavailability without rejection warnings or diagnostic state changes' do
+      activate_lane(provider: :ollama, model: 'blocked-embed', supported: %i[embed],
+                    capabilities: { embedding: :supported })
+      Legion::Settings[:extensions][:llm][:ollama] = { model_whitelist: ['allowed-chat'] }
+      router = build_router(operation: :embed)
+      logger = spy('router logger')
+      allow(router).to receive(:log).and_return(logger)
+
+      expect(router.lane_available?).to be false
+      expect(logger).not_to have_received(:warn)
+      expect(router.last_rejection).to be_nil
+    end
+
+    it 'honors soft model-hint fallback without relaxing trusted model pins' do
+      Legion::Settings[:llm][:router][:allow_body_routing_hints] = true
+      activate_lane(model: 'gemma-12b')
+      hinted = build_router(client_model: 'missing-model', body_model: 'missing-model')
+      pinned = build_router(routing: { model: 'missing-model' })
+
+      expect(hinted.lane_available?).to be true
+      expect(hinted.next_lane.model).to eq('gemma-12b')
+      expect(pinned.lane_available?).to be false
+    ensure
+      Legion::Settings[:llm][:router][:allow_body_routing_hints] = false
+    end
+  end
+
   # ===========================================================================
   # next_lane — Selection and Rejection paths
   # ===========================================================================

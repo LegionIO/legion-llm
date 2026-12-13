@@ -1,30 +1,25 @@
 # frozen_string_literal: true
 
 require 'legion/logging/helper'
-require 'legion/extensions/llm/taxonomies'
+require 'legion/llm/inference/request'
+require 'legion/llm/router'
 
 module Legion
   module LLM
     module Inventory
-      # Live capability/model facts over the inventory registry. Selection
-      # itself is owned by the SSOT router (Router.next_lane is the sole
-      # selection authority); Discovery answers two read-only questions
-      # against the same registry lanes the router reads — no state, no
-      # second selection domain.
+      # Live model facts over the inventory registry, and embedding readiness
+      # delegated to the Router's eligibility rules. No cached availability or
+      # independent provider/model selection.
       module Discovery
         extend Legion::Logging::Helper
 
         class << self
-          # M4: SSOT :embed routing (Call::Embeddings → Router.next_lane via
-          # RequestRequirements(operation: :embed, required_capabilities:
-          # [:embedding])) is the SOLE selection authority for embeddings.
-          # can_embed? answers one capability FACT against the registry lanes —
-          # the same lanes the router reads: is there an embedding-type lane the
-          # router can select? (Live query — no boot-time detection state.)
+          # Optional embedding work requires a currently eligible lane, not merely
+          # a published embedding capability. The router remains the policy owner.
           def can_embed?
-            Legion::LLM::Inventory.snapshot.each_lane.any? do |lane|
-              Legion::Extensions::Llm::Taxonomies.lane_type_for(operation: lane.operation) == :embedding
-            end
+            request = Legion::LLM::Inference::Request.build(messages: [], routing: {})
+            router = Legion::LLM::Router.new(request: request, operation: :embed, body_model: nil)
+            router.lane_available?
           end
 
           # Check whether a specific model is available from any registered provider.

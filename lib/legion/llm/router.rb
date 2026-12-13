@@ -132,6 +132,16 @@ module Legion
         selection_for(current_inventory)
       end
 
+      # Read-only eligibility probe: reuse selection's axes and soft-hint fallback
+      # without ranking, consuming an attempt, or reporting an expected rejection.
+      def lane_available?(**)
+        snapshot = current_inventory
+        return true if snapshot.each_lane.any? { |lane| evaluate_lane(lane: lane, snapshot: snapshot, model_pin: @model_pin).ready? }
+        return false unless hint_model_pin_active?
+
+        snapshot.each_lane.any? { |lane| evaluate_lane(lane: lane, snapshot: snapshot, model_pin: nil).ready? }
+      end
+
       # next_lane with the exhaustion guard + attempt-context construction: the
       # executor's hot path. Returns an AttemptContext, or a typed Rejection when
       # the attempt budget is spent or the selection went stale against the live

@@ -181,12 +181,8 @@ module Legion
         result
       end
 
-      # M4: can_embed? is a live capability fact from the inventory registry
-      # (Discovery reads the same lanes the router reads) — the second
-      # selection domain (and its
-      # embedding_provider/model/instance/fallback_chain projections) is
-      # gone; SSOT :embed routing (Call::Embeddings → Router.next_lane) is
-      # the sole embedding selection authority.
+      # Live embedding readiness uses the Router's policy, capability, weight and
+      # availability checks without dispatching or logging expected unavailability.
       def can_embed?
         Inventory::Discovery.can_embed?
       end

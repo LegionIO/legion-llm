@@ -3,10 +3,8 @@
 require 'spec_helper'
 
 RSpec.describe Legion::LLM::Inventory::Discovery, :ssot_v3 do
-  # M4: discovery no longer SELECTS a provider/instance/model — SSOT routing
-  # (Router.next_lane) is the sole selection authority. Discovery answers two
-  # read-only facts against the registry lanes (the same lanes the router
-  # reads): model_available? and can_embed?.
+  # Model discovery reads inventory facts; embedding readiness delegates to the
+  # Router's eligibility rules without selecting a provider or executing a call.
 
   describe '.model_available?' do
     before do
@@ -43,9 +41,10 @@ RSpec.describe Legion::LLM::Inventory::Discovery, :ssot_v3 do
       expect(described_class.can_embed?).to be false
     end
 
-    it 'is true when an embedding-type lane is in the registry' do
+    it 'is true when an eligible embedding lane is in the registry' do
       activate(provider_family: 'ollama', instance_id: 'apollo-embed',
-               drafts: [offering_draft(model: 'mxbai-embed-large:latest', supported: %i[embed])])
+               drafts: [offering_draft(model: 'mxbai-embed-large:latest', supported: %i[embed],
+                                       capabilities: { embedding: :supported })])
 
       expect(described_class.can_embed?).to be true
     end
