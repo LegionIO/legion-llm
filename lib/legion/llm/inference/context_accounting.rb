@@ -100,8 +100,7 @@ module Legion
           when Legion::Extensions::Llm::Canonical::ContentBlock
             content_text_characters(content: content.text)
           when Hash
-            text = content[:text] || content['text']
-            text ? text.to_s.length : content_text_characters(content: content[:content] || content['content'])
+            content_text_characters(content: content[:text] || content['text'] || content[:content] || content['content'])
           else
             part_text(content).length
           end

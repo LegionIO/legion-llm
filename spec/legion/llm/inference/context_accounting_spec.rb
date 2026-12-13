@@ -56,6 +56,9 @@ RSpec.describe Legion::LLM::Inference::ContextAccounting do
 
       expect(described_class.text_reduction_counts(before_messages: before, after_messages: after))
         .to eq(original_chars: 4, result_chars: 2, chars_removed: 2)
+      nested_text = [{ content: [{ 'text' => [{ 'text' => 'hé' }, { text: '世界' }] }] }]
+      expect(described_class.text_reduction_counts(before_messages: nested_text, after_messages: after))
+        .to eq(original_chars: 4, result_chars: 2, chars_removed: 2)
     end
 
     it 'counts canonical thinking text consistently with its wire representation' do
