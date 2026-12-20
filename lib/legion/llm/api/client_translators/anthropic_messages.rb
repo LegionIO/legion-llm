@@ -302,6 +302,12 @@ module Legion
               # Partial tool call was buffered and never emitted, or discarded.
             end
 
+            def on_tool_progress(block_index:, chunk:, **)
+              on_text_open(block_index: block_index)
+              on_text_delta(block_index: block_index, text: chunk.delta)
+              on_text_close(block_index: block_index)
+            end
+
             def on_server_tool_result(block_index:, tool_call_id:, result_text:, error: nil)
               content_block = { type: 'server_tool_result', id: tool_call_id,
                                 content: [{ type: 'text', text: result_text }] }
@@ -356,7 +362,7 @@ module Legion
             return nil if canonical_chunk.nil?
 
             case canonical_chunk.type
-            when :text_delta
+            when :text_delta, :tool_progress
               {
                 type:  'content_block_delta',
                 index: canonical_chunk.block_index || 0,

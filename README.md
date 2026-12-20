@@ -12,7 +12,7 @@
 <p align="center">
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg">
   <img alt="Ruby" src="https://img.shields.io/badge/ruby-3.4%2B-CC342D.svg">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.16.41-informational.svg">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.16.51-informational.svg">
   <img alt="Tests" src="https://img.shields.io/badge/tests-3200%2B%20examples%20·%200%20failures-success.svg">
   <img alt="RuboCop" src="https://img.shields.io/badge/rubocop-0%20offenses-success.svg">
 </p>
@@ -62,6 +62,22 @@ The result: **any client → any provider, in every direction.** A Claude Code s
 To the **client**, Legion looks like a server-side execution surface: LegionIO-resolved tools run *server-side* and appear in canonical server-tool shapes — the client never sees a pending action for a tool Legion already executed. To the **provider**, Legion looks like the client: the same tool-use/tool-result exchange shows up in the next turn in that provider's wire format, so the model always knows what happened. This "always translate, never passthrough" contract is verified on every test run by an in-process matrix harness that replays the full client × scenario matrix in milliseconds.
 
 Local tools use the MCP SDK adapter in-process. `/v1/responses` exposes these executions as documented `mcp_call` items with arguments, results, and streaming lifecycle events. `/v1/messages` retains its server-tool blocks; `/v1/chat/completions` includes a visible call/result transcript in assistant content. Tool execution makes no HTTP request back into the daemon.
+
+### Discover model routes from a conversation
+
+The pinned `legion_list_llm_offerings` tool reads one live SSoT inventory generation.
+Call it with `{}` to list every visible offering or pass filters such as
+`{"chat_eligible":true,"capability":"tools"}`. It also accepts exact `provider`,
+`instance`, `model`, `tier` and `type` filters. The result groups lanes under
+`providers → family → instances → name → models → model → tier → type`.
+Each lane includes its exact `lane_id` and a map of supported capabilities.
+Model counts use distinct names across instances.
+
+Instance availability and chat eligibility are separate. The router checks a new
+chat with the host's default token budget. A blocked lane includes a
+`chat_blocker`, such as `context_unknown`. The actual request still goes through
+normal selection with its own prompt, tools and token requirements. Listing
+never calls a model or reserves a lane.
 
 ### Context curation that actually works
 
@@ -298,6 +314,18 @@ Canonical tool calls when execution starts and completes. Responses and Anthropi
 emit their corresponding lifecycle events before any subsequent model round
 finishes; finalization does not replay already delivered events. Client-owned
 calls never receive fabricated server results.
+
+During a synchronous server call, a runner can call
+`Legion::LLM::Tools::Progress.report(message: "Checking sources\n")`.
+The executor binds each `Canonical::Chunk.tool_progress` to the active request
+and tool call. Only include public status in the message and metadata. Messages
+shows a text block, Responses a commentary item, and Chat Completions a content
+delta. Canonical debug streams retain the call ID in `item_id`. Only the final
+tool result goes back to the provider. Non-streaming calls return as before.
+
+`llm.streaming.keep_alive_interval_ms` controls transport pings during
+server execution and spaces out pings while buffering tool arguments.
+The default is 5000 ms. Zero disables both without hiding progress.
 
 Tool-call fragments retain their authoritative IDs, names and incremental JSON
 arguments. Provider-index correlation resets for each completion. An explicit
@@ -800,6 +828,22 @@ or dropped; additional transport-only compaction can make that local projection
 differ from the transmitted one. Consumers should use the transmitted `capture`
 metadata rather than assuming every event contains the full request.
 
+### Dispatch and tool receipts
+
+Prompt audits and metering report the resolved billing tier, provider instance,
+final `dispatch_path` and number of attempts. The path is `direct` or `fleet`
+when an attempt was observed. Cache reads and writes are separate usage fields.
+Thinking tokens are already included in output.
+
+Each native tool receipt carries the parent request ID, execution index,
+provider call ID and source. Client handoffs have status `pending` and no
+execution result. The tool audit masks credential fields in structured
+arguments. It omits arguments and results when the request's privacy policy
+blocks capture. The default `llm.compliance.tool_audit_result_max_chars` is
+4,096. The receipt records the original character count, a SHA-256 digest and
+whether the result was clipped. The transport budget can also replace large
+arguments with an omission marker. These projections leave the live call intact.
+
 ### Routing
 
 legion-llm includes a dynamic weighted routing engine that dispatches requests across local, fleet, OpenAI-compatible, cloud, and frontier tiers based on caller intent, priority rules, time schedules, cost multipliers, and real-time provider health. Routing is enabled by default; set `routing.enabled: false` to bypass routing and call the configured provider directly.
@@ -1226,16 +1270,14 @@ bundle exec rubocop -A
 | `legion-settings` | Configuration defaults and file overrides |
 | `legion-transport` (>= 1.4.31) | Encoded-payload validation and AMQP transport for fleet dispatch, metering, and audit |
 | `lex-knowledge` | Optional knowledge chunking integration when loaded |
-| `lex-llm` (>= 0.8.10) | Shared Canonical types, immutable `Routing::RequestRequirements`, Inventory/Selection contracts, canonical fleet controls, and streaming terminal preservation |
+| `lex-llm` (>= 0.8.14) | Shared Canonical types including `Chunk.tool_progress`, immutable `Routing::RequestRequirements`, Inventory/Selection contracts, fleet controls and stream completion |
 | `pdf-reader` | PDF extraction support |
 | `tzinfo` (>= 2.0) | IANA timezone conversion for schedule windows |
 
-For the coordinated LLM release, publish shared `lex-llm` first, the provider
-gems next, and `legion-llm` last. The current targets are `lex-llm 0.8.8`,
-`lex-llm-vllm 0.4.9`, `lex-llm-anthropic 0.3.8`, and `lex-llm-bedrock 0.5.10`.
-These companion versions are published. All CI runs resolve published gems;
-temporary companion commit pins have been removed. Release depends on CI passing
-against those published dependencies.
+Publish `lex-llm` 0.8.14 or later before releasing this version of `legion-llm`.
+CI and security checks use the same immutable `lex-llm` commit. For local
+development, Bundler can use the sibling `../extensions-ai/lex-llm` checkout.
+Packaged installs resolve the gemspec dependency from RubyGems.
 
 ## License
 

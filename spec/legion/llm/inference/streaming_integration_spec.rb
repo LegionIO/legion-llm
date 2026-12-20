@@ -20,7 +20,7 @@ RSpec.describe 'Pipeline streaming end-to-end' do
       conversation_id: 'conv_stream_test'
     ) { |chunk| chunks << chunk }
 
-    expect(chunks.map(&:content)).to eq(['pipeline response'])
+    expect(chunks.map(&:delta)).to eq(['pipeline response'])
     expect(result).to be_a(Legion::LLM::Inference::Response)
 
     stored = Legion::LLM::Inference::Conversation.messages('conv_stream_test')
@@ -41,11 +41,12 @@ RSpec.describe 'Pipeline streaming end-to-end' do
     )
   end
 
-  it 'yields chunks with a .content method when pipeline is enabled' do
+  it 'yields canonical text deltas when the pipeline is enabled' do
     chunks = []
     result = Legion::LLM.chat(message: 'test', stream: true) { |chunk| chunks << chunk }
 
-    expect(chunks.map(&:content)).to eq(['pipeline response'])
+    expect(chunks).to all(be_a(Legion::Extensions::Llm::Canonical::Chunk))
+    expect(chunks.map(&:delta)).to eq(['pipeline response'])
     expect(result).to be_a(Legion::LLM::Inference::Response)
     expect(result.message[:content]).to eq('pipeline response')
   end
@@ -95,7 +96,7 @@ RSpec.describe 'Pipeline streaming end-to-end' do
       chunks = []
       Legion::LLM.chat(message: 'test', stream: true) { |chunk| chunks << chunk }
 
-      expect(chunks.map(&:content)).to eq(['pipeline response'])
+      expect(chunks.map(&:delta)).to eq(['pipeline response'])
     end
   end
 end

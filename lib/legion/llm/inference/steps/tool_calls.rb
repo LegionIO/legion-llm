@@ -196,7 +196,7 @@ module Legion
 
               tc_id = tool_call_value(tc, :id)
               tc_name = tool_call_value(tc, :name)
-              entry = @pending_tool_history&.find { |e| e[:tool_call_id] == tc_id || e[:tool_name] == tc_name }
+              entry = pending_tool_entry(id: tc_id, name: tc_name)
               next tc unless entry && entry[:result]
 
               tc = tool_call_with_execution_result(tc, entry)
@@ -206,21 +206,18 @@ module Legion
             end
             result = response_with_tool_calls(result, updated_tool_calls)
 
-            # Only emit events for client passthrough tools here.
+            # The client still owns execution. Record the request without
+            # inventing a result, duration or successful server attempt.
             tool_calls.each do |tool_call|
               next unless client_passthrough_tool_call?(tool_call)
 
-              normalized = normalize_native_tool_call(tool_call)
-              emit_tool_call_event(normalized, round)
-              emit_tool_result_event(
-                Executor::ToolResultEvent.new(
-                  result:       "Passthrough to client: #{normalized[:name]}",
-                  tool_call_id: normalized[:id],
-                  tool_name:    normalized[:name],
-                  started_at:   Time.now,
-                  status:       :success
-                )
+              started = Time.now
+              pending = tool_call.with(source: :client, status: :pending, started_at: started)
+              @tool_event_handler&.call(
+                type: :tool_call, tool_call_id: pending.id, tool_name: pending.name,
+                arguments: pending.arguments, round: round, started_at: started
               )
+              publish_tool_audit(pending.id, pending.name, nil, false, nil, started, nil, call: pending)
             end
             log.debug "[llm][executor] action=native_tool_loop.complete rounds=#{round} reason=client_passthrough"
             result
@@ -231,6 +228,12 @@ module Legion
           # split-world seam).
           def tool_call_value(tool_call, field)
             tool_call.public_send(field)
+          end
+
+          def pending_tool_entry(id:, name:)
+            @pending_tool_history&.reverse_each&.find do |entry|
+              entry[:tool_name] == name && entry[:tool_call_id] == id
+            end
           end
 
           def response_with_tool_calls(result, tool_calls)

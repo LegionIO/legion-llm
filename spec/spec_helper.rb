@@ -1,5 +1,13 @@
 # frozen_string_literal: true
 
+require 'tmpdir'
+# Settings resets and background threads can restore the default spool path.
+# Keep every home-relative write in this process away from a running daemon.
+spec_home = Dir.mktmpdir('legion-llm-spec-')
+owner_pid = ::Process.pid
+ENV['HOME'] = spec_home
+at_exit { FileUtils.remove_entry_secure(spec_home) if ::Process.pid == owner_pid && File.directory?(spec_home) }
+
 require 'simplecov'
 require 'base64'
 ENV['LEGION_DNS_BOOTSTRAP'] = 'false'
@@ -76,7 +84,7 @@ class SsotStubCallable
   def stream_chat(messages, model:, **, &block)
     _ = [messages, model]
     result = chat(messages, model: model)
-    block&.call(Struct.new(:content).new(@content))
+    block&.call(Legion::Extensions::Llm::Canonical::Chunk.text_delta(delta: @content, request_id: 'fixture-stream'))
     result
   end
 

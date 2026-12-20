@@ -25,8 +25,11 @@ module Legion
         end
 
         def dispatch_provider_request(capability:, operation:, messages:, stream_block: nil)
-          @stream_observer&.provider_round_started if stream_block
           raw_options = native_dispatch_options
+          if stream_block && @stream_observer
+            client_tools = raw_options.fetch(:tools, {}).values.select { |tool| client_passthrough_source?(tool.source) }
+            @stream_observer.provider_round_started(client_tools: client_tools)
+          end
           dispatch_messages, dispatch_options = if @current_attempt_context
                                                   project_dispatch_arguments(
                                                     messages: messages, options: raw_options
@@ -165,7 +168,7 @@ module Legion
           idempotency_key = next_route_idempotency_key
           selected_lane = fleet_selected_lane(operation)
           log.info "[llm][route_attempts] action=fleet_dispatch provider=#{@resolved_provider} model=#{@resolved_model} lane=#{selected_lane} operation=#{operation}"
-          result = Fleet::Dispatcher.dispatch(
+          result = Legion::LLM::Fleet::Dispatcher.dispatch(
             operation:       operation,
             routing_key:     selected_lane,
             message_context: fleet_message_context,
@@ -440,6 +443,7 @@ module Legion
           attempt = {
             provider:          @resolved_provider,
             provider_instance: @resolved_instance || :default,
+            tier:              @resolved_tier,
             model:             @resolved_model,
             offering_id:       @resolved_offering_id,
             operation:         operation,

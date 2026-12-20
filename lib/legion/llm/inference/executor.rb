@@ -1,11 +1,13 @@
 # frozen_string_literal: true
 
 require 'concurrent'
+require 'digest'
 require 'faraday'
 
 require_relative '../publisher_identity'
 require_relative '../tools/special'
 require_relative '../tools/mcp_execution'
+require 'legion/llm/tools/progress'
 require 'legion/llm/inference/background'
 require_relative 'native_tool_loop'
 require_relative 'route_attempts'
@@ -105,8 +107,8 @@ module Legion
 
         def initialize(request)
           @request = request
-          @profile = Profile.derive(request.caller)
-          @timeline = Timeline.new
+          @profile = Legion::LLM::Inference::Profile.derive(request.caller)
+          @timeline = Legion::LLM::Inference::Timeline.new
           @tracing = nil
           @enrichments = {}
           @audit = {}
@@ -148,7 +150,7 @@ module Legion
             prediction_id:          nil,
             response_stats:         {}
           }
-          @context_accounting = ContextAccounting.empty
+          @context_accounting = Legion::LLM::Inference::ContextAccounting.empty
         end
 
         def call
@@ -521,44 +523,74 @@ module Legion
           )
         end
 
-        def dispatch_native_tool_call(tool_call, round)
-          normalized_call = normalize_native_tool_call(tool_call)
-          source = find_tool_source(normalized_call[:name])
-          log.debug "[llm][executor] action=dispatch_native_tool_call round=#{round} tool=#{normalized_call[:name]} source_type=#{source[:type]}"
-          emit_tool_call_event(normalized_call, round, source: source, metadata: Tools::MCPExecution.metadata_for(source))
+        def dispatch_native_tool_call(tool_call, round, batch: nil, &stream)
+          previous_scope = ::Thread.current[:legion_current_tool_scope]
+          previous_batch = ::Thread.current[:legion_current_tool_batch]
+          # A runner can recognize equivalent operations after it applies
+          # its own defaults. The batch lasts for exactly one provider reply.
+          ::Thread.current[:legion_current_tool_batch] = batch
+          ::Thread.current[:legion_current_tool_scope] = tool_conversation_scope
+          raise ArgumentError, 'dispatch requires a Canonical::ToolCall' unless tool_call.is_a?(Legion::Extensions::Llm::Canonical::ToolCall)
+
+          source = find_tool_source(tool_call.name)
+          log.debug "[llm][executor] action=dispatch_native_tool_call round=#{round} tool=#{tool_call.name} source_type=#{source[:type]}"
+          started_call = emit_tool_call_event(tool_call, round, source: source, metadata: Legion::LLM::Tools::MCPExecution.metadata_for(source))
           tool_exchange_id = Tracing.exchange_id
-          result = Tools::MCPExecution.dispatch(
-            tool_call:   normalized_call,
-            source:      source,
-            definition:  native_dispatch_tools[normalized_call[:name].to_sym],
-            exchange_id: tool_exchange_id
-          )
-          record_tool_execution(tool_call_id: normalized_call[:id], tool_name: normalized_call[:name],
-                                arguments: normalized_call[:arguments], source: source, result: result,
+          result = Legion::LLM::Tools::Progress.during(request: @request, tool_call: started_call, stream: stream, observer: @stream_observer) do
+            Legion::LLM::Tools::MCPExecution.dispatch(
+              tool_call:   normalize_native_tool_call(started_call),
+              source:      source,
+              definition:  native_dispatch_tools[started_call.name.to_sym],
+              exchange_id: tool_exchange_id
+            )
+          end
+          record_tool_execution(tool_call_id: started_call.id, tool_name: started_call.name,
+                                arguments: started_call.arguments, source: source, result: result,
                                 exchange_id: tool_exchange_id)
           if result[:status] == :error
             err_detail = Legion::LLM::Tools::Dispatcher.error_log_detail(result)
             log.warn "[llm][native_tool_loop] action=tool_call_failed round=#{round} " \
-                     "tool=#{normalized_call[:name]} source_type=#{source[:type]} error=#{err_detail}"
+                     "tool=#{started_call.name} source_type=#{source[:type]} error=#{err_detail}"
           else
             log.info "[llm][native_tool_loop] action=tool_result_received round=#{round} " \
-                     "tool=#{normalized_call[:name]} status=#{result[:status]} duration_ms=#{result[:duration_ms]}"
+                     "tool=#{started_call.name} status=#{result[:status]} duration_ms=#{result[:duration_ms]}"
           end
           emit_tool_result_event(
             ToolResultEvent.new(
               result:       native_tool_result_content(result),
-              tool_call_id: normalized_call[:id],
-              tool_name:    normalized_call[:name],
-              started_at:   Thread.current[:legion_current_tool_started_at],
+              tool_call_id: started_call.id,
+              tool_name:    started_call.name,
+              started_at:   started_call.started_at,
               status:       result[:status] || result['status']
             )
           )
           result
         ensure
+          ::Thread.current[:legion_current_tool_scope] = previous_scope
+          ::Thread.current[:legion_current_tool_batch] = previous_batch
           Thread.current[:legion_current_tool_call_id] = nil
           Thread.current[:legion_current_tool_name] = nil
           Thread.current[:legion_current_tool_started_at] = nil
           Thread.current[:legion_current_tool_history_index] = nil
+        end
+
+        # A runner can scope short-lived results to this principal and chat.
+        # Never accept the scope from the model or put caller details on the wire.
+        def tool_conversation_scope
+          return if @request.conversation_id.to_s.empty? || metering_capture_privacy_blocked?
+
+          caller = @request.caller
+          return unless caller.is_a?(Hash)
+
+          principal = caller[:requested_by]
+          return unless principal.is_a?(Hash)
+          return if Legion::LLM::PublisherIdentity.generic_requested_by?(principal)
+
+          identity = extract_rbac_caller_id
+          return if identity.to_s.empty? || identity.to_s == 'anonymous'
+
+          scope = [caller[:tenant_id], principal[:tenant_id], principal[:type], principal[:principal_id], identity, @request.conversation_id]
+          Digest::SHA256.hexdigest(Legion::JSON.dump(scope)).freeze
         end
 
         # G3: the tool loop carries Canonical::ToolCall — the dispatcher is a
@@ -580,9 +612,12 @@ module Legion
             return raw unless raw.to_s.empty?
           end
 
-          raw = result[:result] || result[:content] || result[:error] ||
-                result['result'] || result['content'] || result['error']
-          raw.is_a?(String) ? raw : Legion::JSON.dump(raw || {})
+          raw = result.values_at(:result, :content, :error, 'result', 'content', 'error').compact.first
+          if raw.is_a?(String)
+            raw
+          else
+            Legion::JSON.dump(raw.nil? ? {} : raw)
+          end
         end
 
         def execute_pre_provider_steps
@@ -682,20 +717,20 @@ module Legion
           text_parts.empty? ? nil : text_parts.join("\n\n")
         end
 
-        def emit_tool_call_event(tool_call, round, source: nil, metadata: {})
-          tc_id   = tool_call_field(tool_call, :id)
-          tc_name = tool_call_field(tool_call, :name)
-          tc_args = tool_call_field(tool_call, :arguments)
+        def emit_tool_call_event(tool_call, round, source:, metadata: {})
+          tc_id   = tool_call.id
+          tc_name = tool_call.name
+          tc_args = tool_call.arguments
           started_at = Time.now
 
           # G3: the pending tool history carries Canonical::ToolCall — the
           # response exit and the client edge share one tool-call type. The
           # daemon-internal routing source hash folds to the canonical
           # dispatch-type enum at this boundary (canonical_source_symbol).
-          typed_call = Legion::Extensions::Llm::Canonical::ToolCall.build(
-            name: tc_name, id: tc_id, arguments: tc_args,
-            source: canonical_source_symbol(source),
-            exchange_id: @exchange_id, started_at: started_at, metadata: metadata
+          typed_call = tool_call.with(
+            source: canonical_source_symbol(source), status: :running, result: nil, error: nil,
+            exchange_id: @exchange_id, started_at: started_at, finished_at: nil, duration_ms: nil,
+            metadata: tool_call.metadata.merge(metadata)
           )
 
           log.debug("[pipeline][tool-call] action=emit round=#{round} id=#{tc_id} tool=#{tc_name}")
@@ -725,6 +760,7 @@ module Legion
             type: :tool_call, tool_call_id: tc_id, tool_name: tc_name,
             arguments: tc_args, round: round, started_at: started_at
           )
+          typed_call
         end
 
         def emit_tool_result_event(tool_result)
@@ -743,7 +779,8 @@ module Legion
 
           completed_call = @pending_tool_history_mutex.synchronize do
             entry = @pending_tool_history.find { |e| e[:tool_call_id] == tc_id && e[:result].nil? }
-            entry ||= @pending_tool_history[Thread.current[:legion_current_tool_history_index]]
+            index = Thread.current[:legion_current_tool_history_index]
+            entry ||= @pending_tool_history[index] if index && tc_id.nil?
             if entry
               entry[:result] = result_str.is_a?(String) ? result_str : result_str.to_s
               entry[:error]  = is_error
@@ -767,14 +804,15 @@ module Legion
             started_at: started_at, finished_at: finished_at, duration_ms: duration_ms
           )
 
-          publish_tool_audit(tc_id, tc_name, result_str, is_error, duration_ms, started_at, finished_at)
+          publish_tool_audit(tc_id, tc_name, result_str, is_error, duration_ms, started_at, finished_at, call: completed_call)
           @stream_observer&.server_tool_completed(tool_call: completed_call)
         end
 
-        def publish_tool_audit(tc_id, tc_name, result_str, is_error, duration_ms, started_at, finished_at)
+        def publish_tool_audit(tc_id, tc_name, result_str, is_error, duration_ms, started_at, finished_at, call: nil)
           @deferred_tool_audits << {
             tc_id: tc_id, tc_name: tc_name, result_str: result_str,
-            is_error: is_error, duration_ms: duration_ms,
+            call: call, index: @deferred_tool_audits.size + 1,
+            status: call&.status || (is_error ? :error : :success), duration_ms: duration_ms,
             started_at: started_at, finished_at: finished_at
           }
         end
@@ -794,9 +832,12 @@ module Legion
           caller_data     = @request.caller
           classification  = @request.classification
           tracing         = @tracing
+          blocked         = metering_capture_privacy_blocked?
 
           Concurrent::Promises.future do
             audits.each do |audit|
+              call = audit[:call]
+              source = call && { type: call.source, server: call.metadata&.[](:mcp_server_label) }.compact
               event = {
                 request_id:      request_id,
                 conversation_id: conversation_id,
@@ -804,19 +845,27 @@ module Legion
                 tool_name:       audit[:tc_name],
                 tool_call:       {
                   id:          audit[:tc_id],
+                  index:       audit[:index],
+                  source:      source,
                   name:        audit[:tc_name],
-                  status:      audit[:is_error] ? :error : :success,
+                  status:      audit[:status],
                   duration_ms: audit[:duration_ms],
                   started_at:  audit[:started_at],
                   finished_at: audit[:finished_at]
-                },
-                result:          audit[:result_str][0, result_limit],
+                }.compact,
                 caller:          caller_data,
                 classification:  classification,
                 tracing:         tracing,
-                timestamp:       audit[:finished_at],
+                timestamp:       audit[:finished_at] || audit[:started_at],
                 request_type:    'tool'
               }
+              event[:tool_call][:arguments] = Legion::LLM::AuditProjection.tool_arguments(arguments: call.arguments) if call && !blocked
+              if !blocked && audit[:result_str]
+                result = audit[:result_str]
+                event[:result] = result[0, result_limit]
+                event[:tool_call].merge!(result_chars: result.length, result_truncated: result.length > result_limit,
+                                         result_sha256: Digest::SHA256.hexdigest(result))
+              end
               Legion::LLM::Audit.emit_tools(event)
             rescue StandardError => e
               Legion::Logging.log.warn("[llm][pipeline] publish_tool_audit failed tool=#{audit[:tc_name]}: #{e.message} — spooling")
@@ -940,7 +989,7 @@ module Legion
           @extracted_tokens ||= extract_tokens
           input_tokens  = @extracted_tokens.respond_to?(:input_tokens)  ? @extracted_tokens.input_tokens.to_i  : 0
           output_tokens = @extracted_tokens.respond_to?(:output_tokens) ? @extracted_tokens.output_tokens.to_i : 0
-          tier = @audit.dig(:'routing:provider_selection', :data, :tier)
+          tier = @resolved_tier || @audit.dig(:'routing:provider_selection', :data, :tier)
           latency_ms = if @timestamps[:provider_start] && @timestamps[:provider_end]
                          ((@timestamps[:provider_end] - @timestamps[:provider_start]) * 1000).round
                        else
@@ -956,38 +1005,45 @@ module Legion
           cost_usd = actual_cost || estimate_cost(input_tokens, output_tokens)
           log.debug("[pipeline][metering] action=build provider=#{@resolved_provider} model=#{@resolved_model} input=#{input_tokens} output=#{output_tokens}")
           capture_content = metering_capture_content?
-          event = Steps::Metering.build_event(
-            provider:           @resolved_provider,
-            model_id:           @resolved_model,
-            offering_id:        @resolved_offering_id,
-            offering_metadata:  @resolved_offering_metadata,
-            tier:               tier,
-            request_type:       if @request.respond_to?(:request_type)
-                                  @request.request_type
-                                else
-                                  (@request.respond_to?(:metadata) && @request.metadata.is_a?(Hash) ? (@request.metadata[:task] || @request.metadata[:request_type] || 'chat') : 'chat')
-                                end,
-            input_tokens:       input_tokens,
-            output_tokens:      output_tokens,
-            thinking_tokens:    provider_thinking_tokens_for_accounting,
-            latency_ms:         latency_ms,
-            wall_clock_ms:      wall_clock_ms,
-            cost_usd:           cost_usd,
-            request_id:         @request.id,
-            conversation_id:    @request.conversation_id,
-            correlation_id:     @tracing&.dig(:correlation_id),
-            caller:             @request.caller,
-            identity:           metering_identity,
-            billing:            @request.billing,
-            agent_id:           agent[:id],
-            task_id:            agent[:task_id],
-            routing_reason:     @audit.dig(:'routing:provider_selection', :data, :reason),
-            messages:           capture_content ? @request.messages : nil,
-            response_content:   capture_content ? extract_response_content : nil,
-            response_thinking:  capture_content ? extract_thinking : nil,
-            context_accounting: finalize_context_accounting
+          event = Legion::LLM::Inference::Steps::Metering.build_event(
+            provider:              @resolved_provider,
+            provider_instance:     @resolved_instance,
+            dispatch_path:         @route_attempts.last&.fetch(:dispatch_path, nil),
+            route_attempts:        @route_attempts.size,
+            route_attempt_details: metering_attempt_details,
+            tool_call_ids:         (@deferred_tool_audits.map { |audit| audit[:tc_id] } unless @deferred_tool_audits.empty?),
+            model_id:              @resolved_model,
+            offering_id:           @resolved_offering_id,
+            offering_metadata:     @resolved_offering_metadata,
+            tier:                  tier,
+            request_type:          if @request.respond_to?(:request_type)
+                                     @request.request_type
+                                   else
+                                     (@request.respond_to?(:metadata) && @request.metadata.is_a?(Hash) ? (@request.metadata[:task] || @request.metadata[:request_type] || 'chat') : 'chat')
+                                   end,
+            input_tokens:          input_tokens,
+            output_tokens:         output_tokens,
+            thinking_tokens:       provider_thinking_tokens_for_accounting,
+            cache_read_tokens:     provider_cached_input_tokens_for_accounting,
+            cache_write_tokens:    provider_cache_creation_tokens_for_accounting,
+            latency_ms:            latency_ms,
+            wall_clock_ms:         wall_clock_ms,
+            cost_usd:              cost_usd,
+            request_id:            @request.id,
+            conversation_id:       @request.conversation_id,
+            correlation_id:        @tracing&.dig(:correlation_id),
+            caller:                @request.caller,
+            identity:              metering_identity,
+            billing:               @request.billing,
+            agent_id:              agent[:id],
+            task_id:               agent[:task_id],
+            routing_reason:        @audit.dig(:'routing:provider_selection', :data, :reason),
+            messages:              capture_content ? @request.messages : nil,
+            response_content:      capture_content ? extract_response_content : nil,
+            response_thinking:     capture_content ? extract_thinking : nil,
+            context_accounting:    finalize_context_accounting
           )
-          Steps::Metering.publish_or_spool(event)
+          Legion::LLM::Inference::Steps::Metering.publish_or_spool(event)
           flush_deferred_tool_audits
         rescue StandardError => e
           @warnings << "metering error: #{e.message}"
@@ -1014,6 +1070,16 @@ module Legion
           !metering_capture_privacy_blocked?
         end
 
+        # Preserve evidence if the separate prompt audit is projected or delayed.
+        # Provider errors and the selected lane object belong to the prompt audit.
+        def metering_attempt_details
+          return if @route_attempts.empty?
+
+          @route_attempts.map do |attempt|
+            attempt.slice(:provider, :provider_instance, :model, :tier, :operation, :dispatch_path, :status)
+          end
+        end
+
         def metering_capture_mode?
           Legion::Settings.dig(:llm, :metering, :capture_mode)&.to_sym || :metadata_only
         rescue StandardError => e
@@ -1027,6 +1093,9 @@ module Legion
         def metering_capture_privacy_blocked?
           classification = @request.classification
           scan = @audit.dig(:'classification:scan', :data)
+          detected = @enrichments['classification:scan']
+          return true if detected.is_a?(Hash) && (detected[:contains_pii] || detected[:contains_phi])
+
           return false unless classification.is_a?(Hash) || scan.is_a?(Hash)
 
           declared_blocked = classification.is_a?(Hash) &&
@@ -1105,8 +1174,7 @@ module Legion
               role: :assistant, content: response_text,
               provider: @resolved_provider, model: @resolved_model,
               input_tokens: tokens.respond_to?(:input_tokens) ? tokens.input_tokens : nil,
-              output_tokens: tokens.respond_to?(:output_tokens) ? tokens.output_tokens : nil,
-              tool_calls: tool_loop_final_tool_calls
+              output_tokens: tokens.respond_to?(:output_tokens) ? tokens.output_tokens : nil
             )
           end
           receipt = Legion::LLM::Inference::Conversation.ingest_turn(
@@ -1128,24 +1196,10 @@ module Legion
           )
         end
 
-        # Preserve the existing native-loop selection; journal only stored rows.
+        # Both loops append complete call/result pairs to the prepared input.
+        # The final assistant reply is persisted separately by step_context_store.
         def context_store_generated_messages
-          return [] unless @tool_loop_messages
-
-          @tool_loop_messages[@request.messages.size...-1] || []
-        end
-
-        # The owner projects final tool calls to the existing stored Hash shape.
-        def tool_loop_final_tool_calls
-          return nil if @tool_loop_messages.nil? || @tool_loop_messages.empty?
-
-          last = @tool_loop_messages.last
-          return nil unless last.is_a?(Legion::Extensions::Llm::Canonical::Message) && last.role.to_s == 'assistant'
-
-          tool_calls = last.tool_calls
-          return nil unless tool_calls && !tool_calls.empty?
-
-          tool_calls
+          @generated_tool_messages || []
         end
 
         def trigger_async_curation(conversation_id:, turn_messages:, assistant_response:, generation:)
@@ -1238,7 +1292,7 @@ module Legion
               estimated_input_tokens:         final_estimate,
               delta_tokens:                   provider_input - final_estimate
             }
-            @context_accounting[:events] << ContextAccounting.event(
+            @context_accounting[:events] << Legion::LLM::Inference::ContextAccounting.event(
               event_type:    :provider_reconciliation,
               component:     :provider_input,
               before_tokens: final_estimate,
@@ -1383,12 +1437,15 @@ module Legion
           routing_audit = @audit[:'routing:provider_selection']
           if routing_audit.is_a?(Hash) && routing_audit[:data].is_a?(Hash)
             routing[:strategy] = routing_audit[:data][:strategy]
-            routing[:tier]     = routing_audit[:data][:tier]
+            routing[:tier]   ||= routing_audit[:data][:tier]
           end
 
           routing[:escalated] = @escalation_history.size > 1
           routing[:escalation_chain] = @escalation_history if @escalation_history.any?
-          routing[:route_attempts] = @route_attempts.dup if @route_attempts.any?
+          if @route_attempts.any?
+            routing[:route_attempts] = @route_attempts.dup
+            routing[:dispatch_path] = @route_attempts.last[:dispatch_path]
+          end
 
           routing[:latency_ms] = ((@timestamps[:provider_end] - @timestamps[:provider_start]) * 1000).round if @timestamps[:provider_start] && @timestamps[:provider_end]
 
@@ -1593,9 +1650,7 @@ module Legion
             # G24 execution-proxy invariant: a client-actionable (:client source)
             # tool call is PENDING at the response exit — the client executes it
             # and returns the result on the next turn. It must NEVER inherit a
-            # server/passthrough result (the "Passthrough to client: <name>"
-            # placeholder the tool loop emits for event/audit bookkeeping lands
-            # in pending history). If it did, the client dialect can no longer
+            # server result. If it did, the client dialect can no longer
             # tell a pending client call (result nil → stop_reason tool_use)
             # from a completed one, so format_stop_reason falls through to the
             # provider stop (e.g. end_turn) and the pending call is lost.
@@ -1619,9 +1674,7 @@ module Legion
         end
 
         def pending_tool_call_data(tool_call_id, tool_name)
-          entry = @pending_tool_history&.find do |candidate|
-            candidate[:tool_call_id] == tool_call_id || candidate[:tool_name] == tool_name
-          end
+          entry = pending_tool_entry(id: tool_call_id, name: tool_name)
           return {} unless entry
 
           typed_call = entry[:typed_call]

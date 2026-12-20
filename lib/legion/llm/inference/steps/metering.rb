@@ -46,21 +46,26 @@ module Legion
 
           def identity_fields(opts)
             {
-              node_id:         opts[:node_id],
-              worker_id:       opts[:worker_id],
-              agent_id:        opts[:agent_id],
-              task_id:         opts[:task_id],
-              request_id:      opts[:request_id],
-              conversation_id: opts[:conversation_id],
-              correlation_id:  opts[:correlation_id],
-              caller:          opts[:caller],
-              identity:        opts[:identity],
-              billing:         opts[:billing],
-              request_type:    opts[:request_type],
-              tier:            opts[:tier],
-              provider:        opts[:provider],
-              model_id:        opts[:model_id],
-              offering_id:     opts[:offering_id]
+              node_id:               opts[:node_id],
+              worker_id:             opts[:worker_id],
+              agent_id:              opts[:agent_id],
+              task_id:               opts[:task_id],
+              request_id:            opts[:request_id],
+              conversation_id:       opts[:conversation_id],
+              correlation_id:        opts[:correlation_id],
+              caller:                opts[:caller],
+              identity:              opts[:identity],
+              billing:               opts[:billing],
+              request_type:          opts[:request_type],
+              tier:                  opts[:tier],
+              provider:              opts[:provider],
+              provider_instance:     opts[:provider_instance],
+              dispatch_path:         opts[:dispatch_path],
+              route_attempts:        opts[:route_attempts],
+              route_attempt_details: opts[:route_attempt_details],
+              tool_call_ids:         opts[:tool_call_ids],
+              model_id:              opts[:model_id],
+              offering_id:           opts[:offering_id]
             }.compact
           end
 
@@ -74,8 +79,8 @@ module Legion
               "[llm][steps][metering] action=token_summary request_id=#{opts[:request_id]} " \
               "input=#{input} output=#{output} thinking=#{thinking} total=#{total}"
             )
-            { input_tokens: input, output_tokens: output, thinking_tokens: thinking,
-              total_tokens: total }
+            { input_tokens: input, output_tokens: output, thinking_tokens: thinking, total_tokens: total }
+              .merge(opts.slice(:cache_read_tokens, :cache_write_tokens).compact)
           end
 
           def timing_and_context(opts)

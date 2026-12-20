@@ -25,7 +25,7 @@ RSpec.describe Legion::LLM::Inference::Executor, '#call_stream' do
     responder = proc do |_op, args, kwargs, blk|
       capture_hook&.call(captured, args, kwargs)
       chunks.each { |c| blk&.call(c) }
-      blk&.call(Struct.new(:content).new(content)) if chunks.empty?
+      blk&.call(Legion::Extensions::Llm::Canonical::Chunk.text_delta(delta: content, request_id: request.id)) if chunks.empty?
       result
     end
     callable = SsotV3SnapshotFactory::FactoryCallable.new(responder: responder)
@@ -44,17 +44,30 @@ RSpec.describe Legion::LLM::Inference::Executor, '#call_stream' do
   end
 
   it 'yields chunks to the block' do
-    chunk1 = Struct.new(:content).new('hello ')
-    chunk2 = Struct.new(:content).new('world')
+    chunk1 = Legion::Extensions::Llm::Canonical::Chunk.text_delta(delta: 'hello ', request_id: request.id)
+    chunk2 = Legion::Extensions::Llm::Canonical::Chunk.text_delta(delta: 'world', request_id: request.id)
     captured = register_capturing_stream_callable(chunks: [chunk1, chunk2], content: 'hello world')
     executor = described_class.new(request)
     chunks = []
 
     response = executor.call_stream { |chunk| chunks << chunk }
 
-    expect(chunks.map(&:content)).to eq(['hello ', 'world'])
+    expect(chunks).to eq([chunk1, chunk2])
     expect(response).to be_a(Legion::LLM::Inference::Response)
     _ = captured
+  end
+
+  it 'rejects untyped provider chunks before they reach a consumer' do
+    register_capturing_stream_callable(chunks: [{ type: :text_delta, delta: 'invalid' }])
+    expect { described_class.new(request).call_stream { |chunk| raise "unexpected #{chunk.inspect}" } }
+      .to raise_error(ArgumentError, /Canonical::Chunk/)
+  end
+
+  it 'rejects progress from a provider before it can impersonate server tool activity' do
+    progress = Legion::Extensions::Llm::Canonical::Chunk.tool_progress(request_id: request.id, tool_call_id: 'call', delta: 'Checking')
+    register_capturing_stream_callable(chunks: [progress])
+    expect { described_class.new(request).call_stream { |chunk| raise "unexpected #{chunk.inspect}" } }
+      .to raise_error(ArgumentError, /only server tool execution/)
   end
 
   it 'runs pre-provider steps before streaming' do

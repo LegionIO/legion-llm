@@ -11,7 +11,7 @@ jobs:
     uses: LegionIO/.github/.github/workflows/ci.yml@main
     with:
       companion-gems: >-
-        {"lex-llm":{"repository":"LegionIO/lex-llm","ref":"c283d5e7db85a736cc9394d448dea98f32eee311"}}
+        {"lex-llm":{"repository":"LegionIO/lex-llm","ref":"36c17e2e97f160198898017e2ccfd5cebb00f791"}}
 
   lint:
     uses: LegionIO/.github/.github/workflows/lint-patterns.yml@main
@@ -20,7 +20,7 @@ jobs:
     uses: LegionIO/.github/.github/workflows/security-scan.yml@main
     with:
       companion-gems: >-
-        {"lex-llm":{"repository":"LegionIO/lex-llm","ref":"c283d5e7db85a736cc9394d448dea98f32eee311"}}
+        {"lex-llm":{"repository":"LegionIO/lex-llm","ref":"36c17e2e97f160198898017e2ccfd5cebb00f791"}}
 
   version-changelog:
     uses: LegionIO/.github/.github/workflows/version-changelog.yml@main

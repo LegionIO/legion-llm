@@ -1,11 +1,14 @@
 # frozen_string_literal: true
 
 require 'digest'
+require 'legion/logging/helper'
 
 module Legion
   module LLM
     module Inference
       module NativeToolLoop
+        include Legion::Logging::Helper
+
         # Tag-based markup some Qwen variants emit when a tool is selected via
         # the chat template instead of being returned through the tool_calls
         # field. Captures one block per tool call:
@@ -38,6 +41,7 @@ module Legion
 
         def execute_native_tool_loop
           messages = native_dispatch_messages.dup
+          input_size = messages.size
           max_rounds = Legion::Settings[:llm][:tools][:max_rounds]
           round = 0
           # Track which (tool_name, args) pairs LegionIO executed,
@@ -67,7 +71,6 @@ module Legion
             if tool_calls.empty?
               log_native_tool_loop_result(result, round, action: :exit_no_tool_calls)
               log.debug "[llm][executor] action=native_tool_loop.complete rounds=#{round} reason=no_tool_calls"
-              @last_tool_loop_messages = messages
               return result
             end
             # Split tool calls into LegionIO-executable and client-passthrough.
@@ -105,8 +108,9 @@ module Legion
               execute, deferred = split_tool_calls_by_cap(legion_calls, round)
               round_results = []
 
+              batch = execute.size > 1 ? {} : nil
               execute.each do |tool_call|
-                call_result = dispatch_native_tool_call(tool_call, round)
+                call_result = dispatch_native_tool_call(tool_call, round, batch: batch)
                 round_results << { tool_call: tool_call, result: call_result }
                 messages << native_tool_result_message(tool_call, call_result)
               end
@@ -146,11 +150,19 @@ module Legion
             return client_passthrough_tool_loop_result(result, client_calls, round) if client_calls.any?
           end
         ensure
+          @generated_tool_messages = messages.drop(input_size) if input_size
           @native_tool_loop_round = nil
         end
 
         def execute_native_streaming_tool_loop(&block)
           messages = native_dispatch_messages.dup
+          provider_stream = lambda do |chunk|
+            raise ArgumentError, 'expected a Canonical::Chunk' unless chunk.is_a?(Legion::Extensions::Llm::Canonical::Chunk)
+            raise ArgumentError, 'only server tool execution can report progress' if chunk.tool_progress?
+
+            block.call(chunk)
+          end
+          input_size = messages.size
           max_rounds = Legion::Settings[:llm][:tools][:max_rounds]
           round = 0
           executed_calls = {}
@@ -164,7 +176,7 @@ module Legion
               capability:   :stream,
               operation:    :chat,
               messages:     messages,
-              stream_block: block
+              stream_block: provider_stream
             )
             tool_calls = extract_tool_calls(result)
             if tool_calls.empty?
@@ -180,7 +192,6 @@ module Legion
             if tool_calls.empty?
               log_native_tool_loop_result(result, round, action: :stream_exit_no_tool_calls)
               log.debug "[llm][executor] action=native_streaming_tool_loop.complete rounds=#{round} reason=no_tool_calls"
-              @last_tool_loop_messages = messages
               return result
             end
             legion_calls, client_calls = tool_calls.partition { |tc| !client_passthrough_tool_call?(tc) }
@@ -211,8 +222,9 @@ module Legion
               execute, deferred = split_tool_calls_by_cap(legion_calls, round)
               round_results = []
 
+              batch = execute.size > 1 ? {} : nil
               execute.each do |tool_call|
-                call_result = dispatch_native_tool_call(tool_call, round)
+                call_result = dispatch_native_tool_call(tool_call, round, batch: batch, &block)
                 round_results << { tool_call: tool_call, result: call_result }
                 messages << native_tool_result_message(tool_call, call_result)
               end
@@ -246,6 +258,7 @@ module Legion
             return client_passthrough_tool_loop_result(result, client_calls, round) if client_calls.any?
           end
         ensure
+          @generated_tool_messages = messages.drop(input_size) if input_size
           @native_tool_loop_round = nil
         end
 

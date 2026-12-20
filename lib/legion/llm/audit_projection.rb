@@ -12,6 +12,31 @@ module Legion
 
       module_function
 
+      SENSITIVE_PARAM_NAMES = %w[
+        api_key token secret password bearer_token access_token private_key secret_key
+        auth_token credential authorization proxy_authorization cookie set_cookie client_secret
+        refresh_token credentials x_api_key
+      ].freeze
+
+      def tool_arguments(arguments:, **)
+        project_value(value: redact_arguments(value: arguments), binary_limit: audit_max_binary_data_bytes,
+                      capture: nil, fingerprints: {}.compare_by_identity)
+      end
+
+      def redact_arguments(value:, **)
+        case value
+        when Hash
+          value.to_h do |key, field|
+            sensitive = SENSITIVE_PARAM_NAMES.include?(key.to_s.downcase.tr('-', '_'))
+            [key, sensitive ? '[REDACTED]' : redact_arguments(value: field)]
+          end
+        when Array
+          value.map { |field| redact_arguments(value: field) }
+        else
+          value
+        end
+      end
+
       def capture_metadata(message_count:)
         {
           mode: :full, original_message_count: message_count,

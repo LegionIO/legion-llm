@@ -1,8 +1,10 @@
 # frozen_string_literal: true
 
 require 'legion/logging/helper'
+require 'legion/llm/audit_projection'
 require 'legion/llm/inference/registry_tools'
-require_relative 'logging'
+require 'legion/llm/inference/steps/logging'
+require 'legion/llm/inference/steps/sticky_helpers'
 
 module Legion
   module LLM
@@ -11,19 +13,14 @@ module Legion
         module StickyPersist
           include Legion::LLM::Inference::RegistryTools
           include Legion::Logging::Helper
-          include Steps::Logging
-          include Steps::StickyHelpers
-
-          SENSITIVE_PARAM_NAMES = %w[
-            api_key token secret password bearer_token
-            access_token private_key secret_key auth_token credential
-          ].freeze
+          include Legion::LLM::Inference::Steps::Logging
+          include Legion::LLM::Inference::Steps::StickyHelpers
 
           def step_sticky_persist
             return unless sticky_persist_ready?
 
             conv_id        = @request.conversation_id
-            state          = Inference::Conversation.read_sticky_state(conv_id).dup
+            state          = Legion::LLM::Inference::Conversation.read_sticky_state(conv_id).dup
             runners        = (state[:sticky_runners] || {}).dup
             deferred_count = state[:deferred_tool_calls] || 0
 
@@ -95,7 +92,7 @@ module Legion
                   tool:   entry[:tool_name],
                   runner: runner_key,
                   turn:   @sticky_turn_snapshot,
-                  args:   sanitize_args(truncate_args(normalize_history_args(entry[:args]))),
+                  args:   truncate_args(Legion::LLM::AuditProjection.redact_arguments(value: normalize_history_args(entry[:args]))),
                   result: entry[:result].to_s[0, max_result_length],
                   error:  entry[:error] || false
                 }
@@ -104,7 +101,7 @@ module Legion
               state[:tool_call_history] = history.last(max_history_entries)
             end
 
-            Inference::Conversation.write_sticky_state(conv_id, state)
+            Legion::LLM::Inference::Conversation.write_sticky_state(conv_id, state)
             log_step_debug(
               :sticky_persist,
               :state_written,
@@ -166,7 +163,7 @@ module Legion
             when String
               return {} if args.strip.empty?
 
-              parsed = Legion::JSON.parse(args)
+              parsed = Legion::JSON.load(args)
               parsed.is_a?(Hash) ? parsed : {}
             else
               args.respond_to?(:to_h) ? args.to_h : {}
@@ -174,12 +171,6 @@ module Legion
           rescue StandardError => e
             handle_exception(e, level: :warn, handled: true, operation: 'llm.pipeline.step_sticky_persist.normalize_args')
             {}
-          end
-
-          def sanitize_args(args)
-            args.each_with_object({}) do |(k, v), h|
-              h[k] = SENSITIVE_PARAM_NAMES.include?(k.to_s.downcase) ? '[REDACTED]' : v
-            end
           end
 
           def truncate_args(args)

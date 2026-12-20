@@ -56,6 +56,7 @@ RSpec.describe '[matrix] LegionIO tool injection — registered tools must reach
         else            []
         end
 
+      expect(tool_names.count('legion_list_llm_offerings')).to eq(1)
       expect(tool_names).not_to be_empty,
                                 "tool injection dropped — provider received no tool definitions on #{route_name}"
       expect(tool_names).to include('fake_legion_echo'),

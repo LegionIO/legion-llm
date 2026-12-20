@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require 'concurrent'
 require 'legion/logging/helper'
 require 'legion/extensions/llm/taxonomies'
 require 'legion/extensions/llm/responses/tool_arguments'
@@ -48,6 +49,7 @@ module Legion
         #   on_tool_call_open(block_index:, tool_call:, server_tool:)
         #   on_tool_call_delta(block_index:, partial_arguments_json:)
         #   on_tool_call_close(block_index:)
+        #   on_tool_progress(block_index:, chunk:)
         #   on_server_tool_result(block_index:, tool_call_id:, result_text:)
         #   on_keep_alive
         #   on_message_delta(stop_reason:, output_tokens:)
@@ -110,7 +112,8 @@ module Legion
           @open_tool_calls = {} # tool_call_id => { block_index:, name:, server_tool:, last_args_str: }
           @tool_call_ids_by_index = {}
           @latest_tool_call_id = nil
-          @last_keep_alive_at = nil
+          @tool_writes = ::Mutex.new
+          @last_buffered_ping_ms = nil
         end
 
         def closed?
@@ -134,6 +137,7 @@ module Legion
 
           adapted = ChunkAdapter.normalize(chunk)
           return if adapted.nil?
+          return emit_tool_progress(adapted.tool_progress) if adapted.tool_progress
 
           # Tool call deltas may arrive interleaved with text/thinking — the
           # state machine flushes text/thinking blocks first then opens the
@@ -141,7 +145,7 @@ module Legion
           if adapted.tool_calls.any?
             close_text_block
             close_thinking_block
-            adapted.tool_calls.each { |tc| handle_tool_call_delta(tc) }
+            adapted.tool_calls.each { |tc| handle_tool_call_delta(tc, fragment: true) }
           end
 
           if adapted.thinking_text && !adapted.thinking_text.empty?
@@ -162,7 +166,12 @@ module Legion
 
         # Provider indices restart for each completion, not for the logical request.
         # Completed calls remain available to deduplicate final response emission.
-        def provider_round_started(**)
+        def provider_round_started(client_tools: nil, **)
+          @client_tool_names = client_tools&.to_set do |tool|
+            raise ArgumentError, 'expected a Canonical::ToolDefinition' unless tool.is_a?(Legion::Extensions::Llm::Canonical::ToolDefinition)
+
+            tool.name
+          end
           @tool_call_ids_by_index.clear
           @latest_tool_call_id = nil
         end
@@ -177,6 +186,39 @@ module Legion
           close_thinking_block
           emit_terminal_tool_call(tool_call.to_h.merge(server_tool: true))
           raise StreamClosed if @closed
+
+          @open_tool_calls.fetch(tool_call.id)[:active_call] = tool_call
+        end
+
+        # Only the transport sends idle pings. Dispatch stays on the request
+        # thread with its task, RBAC, logging and inference context intact.
+        # During this scope only progress and pings can write to the stream.
+        def with_tool_keep_alive(**)
+          return yield unless @keep_alive_interval_ms.positive?
+
+          timer = ::Concurrent::TimerTask.new(execution_interval: @keep_alive_interval_ms.fdiv(1000)) do |task|
+            @tool_writes.synchronize do
+              next unless task.running?
+
+              keep_alive!
+              task.shutdown if @closed
+            rescue StandardError => e
+              # TimerTask captures exceptions. Surface them on the stream owner.
+              @keep_alive_error = e
+              task.shutdown
+              raise
+            end
+          end
+          begin
+            timer.execute
+            result = yield
+          ensure
+            @tool_writes.synchronize { timer.shutdown }
+          end
+          raise @keep_alive_error if @keep_alive_error
+          raise StreamClosed if @closed
+
+          result
         end
 
         def server_tool_completed(tool_call:, **)
@@ -333,11 +375,7 @@ module Legion
           }
         end
 
-        # Emitters call this to send a keep-alive ping while a buffered tool
-        # call is being assembled (so large tool args don't make the provider
-        # look dead, per G6c). The assembler invokes it from push() when it
-        # detects mid-tool-call gaps; keeping it public lets routes call it
-        # directly during long executor pre-steps too.
+        # Each translator owns its protocol's transport keepalive.
         def keep_alive!
           return if @closed
 
@@ -349,6 +387,31 @@ module Legion
         end
 
         private
+
+        def buffered_tool_keep_alive
+          return unless @keep_alive_interval_ms.positive?
+
+          now = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC, :millisecond)
+          return if @last_buffered_ping_ms && now - @last_buffered_ping_ms < @keep_alive_interval_ms
+
+          @last_buffered_ping_ms = now
+          keep_alive!
+        end
+
+        def emit_tool_progress(chunk)
+          @tool_writes.synchronize do
+            raise @keep_alive_error if @keep_alive_error
+            raise StreamClosed if @closed
+            raise ArgumentError, 'tool progress belongs to another request' unless chunk.request_id == @request_id
+
+            call = @open_tool_calls.dig(chunk.item_id, :active_call)
+            raise ArgumentError, 'tool progress requires an executing server tool' unless call && @phase != :finished
+            raise ArgumentError, 'tool progress belongs to another exchange' unless call.exchange_id == chunk.exchange_id
+
+            @emitter.on_tool_progress(block_index: @next_block_index, chunk: chunk)
+            @next_block_index += 1
+          end
+        end
 
         # Returns the exact five-tuple for complete internal lane hashes.
         # Opaque or partial public values retain control behavior but are never
@@ -470,7 +533,7 @@ module Legion
           guard { @emitter.on_thinking_delta(block_index: @thinking_block_index, text: text.to_s, signature: signature.to_s) }
         end
 
-        def handle_tool_call_delta(tool_call)
+        def handle_tool_call_delta(tool_call, fragment: false)
           index = tool_call[:index]
           tc_id = tool_call[:id]
           tc_id ||= index.nil? ? @latest_tool_call_id : @tool_call_ids_by_index[index]
@@ -483,18 +546,28 @@ module Legion
           state = @open_tool_calls[tc_id]
           if state.nil?
             state = {
-              block_index: @next_block_index, id: tc_id, name: tool_call[:name],
+              id: tc_id, name: tool_call[:name],
               server_tool: nil, arguments: +'', last_args_str: '',
               opened: false, call_closed: false, result_emitted: false, result: nil
             }
-            @next_block_index += 1
             @open_tool_calls[tc_id] = state
           end
           state[:name] = tool_call[:name] if tool_call[:name]
-          state[:server_tool] ||= tool_call[:server_tool] unless tool_call[:server_tool].nil?
-          state[:result] = tool_call[:result] unless tool_call[:result].nil?
+          # A provider can label every fragment :client. Only tools offered
+          # for client execution may open early. Server calls wait for the
+          # executor's authoritative start, including its MCP metadata.
+          if fragment && @client_tool_names
+            state[:server_tool] = false if @client_tool_names.include?(state[:name])
+          elsif !tool_call[:server_tool].nil?
+            state[:server_tool] = tool_call[:server_tool]
+          end
+          # Provider fragments describe a request. Only an execution receipt
+          # can supply the result or error for a server-owned call.
+          unless fragment
+            state[:result] = tool_call[:result] unless tool_call[:result].nil?
+            state[:error] = tool_call[:error] if tool_call[:error]
+          end
           state[:metadata] = tool_call[:metadata] if tool_call[:metadata]
-          state[:error] = tool_call[:error] if tool_call[:error]
           case tool_call[:arguments]
           when String
             state[:arguments] = +'' unless state[:arguments].is_a?(String)
@@ -505,7 +578,7 @@ module Legion
           @phase = :mid_tool_call
 
           if @tool_call_buffering == :buffered
-            keep_alive! unless state[:call_closed]
+            buffered_tool_keep_alive if fragment && !state[:call_closed]
           elsif !state[:call_closed] && state[:name] && !state[:server_tool].nil?
             open_tool_call(state)
             # Hash arguments are replaceable snapshots, not append-only JSON
@@ -518,6 +591,10 @@ module Legion
         def open_tool_call(state)
           return if state[:opened] || @closed
 
+          # Buffered calls may execute one at a time, interleaved with other
+          # blocks. Assign the index only when this block reaches the wire.
+          state[:block_index] = @next_block_index
+          @next_block_index += 1
           guard do
             @emitter.on_tool_call_open(
               block_index: state[:block_index],
@@ -619,6 +696,7 @@ module Legion
             )
           end
           state[:result_emitted] = true
+          state.delete(:active_call)
         end
 
         # G3: the envelope carries Array<Canonical::ToolCall> — member reads
@@ -727,7 +805,7 @@ module Legion
         # chunks only (the legacy .content/.thinking StreamChunk bridge is
         # gone — a non-canonical chunk is a contract fault, not a shape to
         # duck-type).
-        AdaptedChunk = ::Struct.new(:text, :thinking_text, :thinking_signature, :tool_calls, keyword_init: true) do
+        AdaptedChunk = ::Struct.new(:text, :thinking_text, :thinking_signature, :tool_calls, :tool_progress, keyword_init: true) do
           def initialize(**kwargs)
             kwargs[:tool_calls] ||= []
             super
@@ -767,6 +845,8 @@ module Legion
               AdaptedChunk.new(text: delta_text(chunk.delta))
             when :thinking_delta
               AdaptedChunk.new(thinking_text: delta_text(chunk.delta), thinking_signature: chunk.signature)
+            when :tool_progress
+              AdaptedChunk.new(tool_progress: chunk)
             when :tool_call_delta
               tc = chunk.tool_call
               return AdaptedChunk.new if tc.nil?

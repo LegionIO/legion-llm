@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'faraday'
+require 'legion/logging/helper'
 require 'legion/extensions/llm/inventory/errors'
 require 'legion/extensions/llm/taxonomies'
 
@@ -12,6 +13,8 @@ module Legion
         # Owns the provider-call lifecycle (single + escalating, sync + stream + responses-API),
         # error/retry classification, and the corresponding audit/metering emission.
         module Escalation
+          include Legion::Logging::Helper
+
           # SSOT v4 single engine (sync). There is exactly one selector+executor
           # path: the request-scoped Router loop. No gate, no legacy selector,
           # no fallback.
@@ -312,7 +315,6 @@ module Legion
             result = execute_native_tool_loop
             merge_response_offering_metadata(result.metadata) if result.respond_to?(:metadata)
             @raw_response = result
-            @tool_loop_messages = @last_tool_loop_messages if @last_tool_loop_messages
           end
 
           def record_provider_response

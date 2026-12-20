@@ -43,6 +43,9 @@ RSpec.describe '[matrix] zero-argument inventory and caller schema preservation'
         tools = captured.first
         expect(tools.fetch(:legion_list_special_tools).parameters)
           .to eq(type: 'object', properties: {}, additionalProperties: false)
+        expect(tools.fetch(:legion_list_llm_offerings).parameters).to include(
+          type: 'object', additionalProperties: false, properties: include(:provider, :instance, :model, :chat_eligible)
+        )
         expect(tools.fetch(:open_record).parameters).to eq(open_schema)
       end
     end

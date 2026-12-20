@@ -122,6 +122,7 @@ module Legion
             input_tokens:          usage[:input_tokens],
             output_tokens:         usage[:output_tokens],
             thinking_tokens:       usage[:thinking_tokens] || 0,
+            **usage.slice(:cache_read_tokens, :cache_write_tokens),
             total_tokens:          usage[:input_tokens] + usage[:output_tokens],
             finish_reason:         extract_finish_reason(response),
             error_category:        extract_error_category(response),
@@ -162,9 +163,12 @@ module Legion
 
         usage = extract_hash_value(response, :usage) || {}
         {
-          input_tokens:  extract_hash_value(usage, :input_tokens) || extract_hash_value(usage, :prompt_tokens) || 0,
-          output_tokens: extract_hash_value(usage, :output_tokens) || extract_hash_value(usage, :completion_tokens) || 0
-        }
+          input_tokens:       extract_hash_value(usage, :input_tokens) || extract_hash_value(usage, :prompt_tokens) || 0,
+          output_tokens:      extract_hash_value(usage, :output_tokens) || extract_hash_value(usage, :completion_tokens) || 0,
+          thinking_tokens:    extract_hash_value(usage, :thinking_tokens),
+          cache_read_tokens:  extract_hash_value(usage, :cache_read_tokens) || extract_hash_value(usage, :cached_input_tokens),
+          cache_write_tokens: extract_hash_value(usage, :cache_write_tokens) || extract_hash_value(usage, :cache_creation_tokens)
+        }.compact
       end
 
       def extract_provider(response)
@@ -315,7 +319,7 @@ module Legion
       def extract_tier(response)
         return nil unless response.is_a?(Hash)
 
-        response[:tier] || response.dig(:routing, :tier)
+        extract_hash_value(response, :tier) || extract_hash_value(extract_hash_value(response, :routing), :tier)
       end
 
       def extract_error_category(response)
@@ -339,19 +343,25 @@ module Legion
       def extract_provider_instance(response)
         return nil unless response.is_a?(Hash)
 
-        response[:provider_instance] || response.dig(:routing, :provider_instance) || response[:instance]
+        routing = extract_hash_value(response, :routing)
+        extract_hash_value(response, :provider_instance) || extract_hash_value(routing, :provider_instance) ||
+          extract_hash_value(routing, :instance) || extract_hash_value(response, :instance)
       end
 
       def extract_dispatch_path(response)
         return nil unless response.is_a?(Hash)
 
-        response[:dispatch_path] || response[:tier] || response.dig(:routing, :tier)
+        routing = extract_hash_value(response, :routing)
+        attempts = extract_hash_value(routing, :route_attempts) || extract_hash_value(response, :route_attempts)
+        last = attempts.last if attempts.is_a?(Array)
+        extract_hash_value(last, :dispatch_path) || extract_hash_value(routing, :dispatch_path) || extract_hash_value(response, :dispatch_path)
       end
 
       def extract_route_attempts(response)
         return nil unless response.is_a?(Hash)
 
-        (response[:route_attempts] || 0).to_i
+        attempts = extract_hash_value(extract_hash_value(response, :routing), :route_attempts) || extract_hash_value(response, :route_attempts)
+        attempts.is_a?(Array) ? attempts.size : attempts.to_i
       end
 
       def extract_latency_ms(response)

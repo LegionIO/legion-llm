@@ -34,7 +34,7 @@ RSpec.describe 'Native tool choice lifecycle' do
   def record_server_call(executor, name:, status: :success, result: 'done', source: :registry)
     executor.send(
       :emit_tool_call_event,
-      { id: "call_#{name}", name: name, arguments: {} },
+      Legion::Extensions::Llm::Canonical::ToolCall.build(id: "call_#{name}", name: name, arguments: {}),
       1,
       source: { type: source }
     )
@@ -71,7 +71,7 @@ RSpec.describe 'Native tool choice lifecycle' do
     it 'keeps the named choice when the named call is only pending' do
       executor.send(
         :emit_tool_call_event,
-        { id: 'call_bash', name: 'bash', arguments: {} },
+        Legion::Extensions::Llm::Canonical::ToolCall.build(id: 'call_bash', name: 'bash', arguments: {}),
         1,
         source: { type: :registry }
       )

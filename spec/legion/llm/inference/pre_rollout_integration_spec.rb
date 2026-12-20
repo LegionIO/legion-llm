@@ -144,7 +144,7 @@ RSpec.describe 'Pipeline pre-rollout integration' do
       chunks = []
       result = Legion::LLM.chat(message: 'hello', stream: true) { |chunk| chunks << chunk }
 
-      expect(chunks.map(&:content)).to eq(['pipeline response'])
+      expect(chunks.map(&:delta)).to eq(['pipeline response'])
       expect(result).to be_a(Legion::LLM::Inference::Response)
     end
 

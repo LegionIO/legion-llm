@@ -89,6 +89,31 @@ RSpec.describe Legion::LLM::Transport::Messages::ToolEvent do
     end
   end
 
+  it 'keeps a large argument digest and the result without changing the live call' do
+    input = { text: 'abc' * 5000 }
+    call = base_opts[:tool_call].merge(arguments: input)
+    Legion::Settings.with_overlay(transport: { max_payload_bytes: 2048 }) do
+      message = build(tool_call: call, result: 'done')
+      bytes = message.encode_message
+      expect(bytes.bytesize).to be <= 2048
+      wire = Legion::JSON.load(bytes)
+      expect(wire[:result]).to eq('done')
+      expect(wire.dig(:tool_call, :arguments)).to include(audit_omitted: true, sha256: Digest::SHA256.hexdigest(Legion::JSON.dump(input)))
+      expect(call[:arguments]).to eq(input)
+      expect(message.encode_message).to eq(bytes)
+    end
+  end
+
+  it 'preserves the original result digest if the configured preview exceeds the transport budget' do
+    output = 'a' * 8192
+    call = base_opts[:tool_call].merge(result_truncated: false, result_sha256: Digest::SHA256.hexdigest(output), result_chars: output.length)
+    Legion::Settings.with_overlay(transport: { max_payload_bytes: 2048 }) do
+      wire = Legion::JSON.load(build(tool_call: call, result: output).encode_message)
+      expect(wire[:result]).to eq('')
+      expect(wire[:tool_call]).to include(result_truncated: true, result_chars: output.length, result_sha256: Digest::SHA256.hexdigest(output))
+    end
+  end
+
   describe 'encrypted audit' do
     let(:fake_iv) { Base64.strict_encode64(SecureRandom.random_bytes(12)) }
     let(:fake_ciphertext) { "gcm:#{Base64.strict_encode64('encrypted')}:#{Base64.strict_encode64('tag')}" }

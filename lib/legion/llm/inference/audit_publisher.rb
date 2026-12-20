@@ -9,11 +9,13 @@ module Legion
   module LLM
     module Inference
       module AuditPublisher
-        extend Legion::Logging::Helper
+        class << self
+          include Legion::Logging::Helper
+        end
 
         module_function
 
-        def build_event(request:, response:)
+        def build_event(request:, response:, **)
           log.debug("[audit_publisher][build_event] action=build request_id=#{response.request_id} conversation_id=#{response.conversation_id}")
 
           # G3: the envelope's message member is the canonical rendering
@@ -24,7 +26,8 @@ module Legion
           msg_content = hash_value(resp_message, :content)
 
           tools_data = Array(response.tools).map do |tc|
-            tc.is_a?(Legion::Extensions::Llm::Canonical::ToolCall) ? tc.to_h : tc
+            tool = tc.is_a?(Legion::Extensions::Llm::Canonical::ToolCall) ? tc.to_h : tc
+            mask_tool_arguments(tool: tool)
           end
 
           audit_data = response.audit || {}
@@ -66,11 +69,13 @@ module Legion
           # Ledger column sources (official_record_writer reads these keys directly).
           routing = response.routing.is_a?(Hash) ? response.routing : {}
           event[:finish_reason] = finish_reason_value(response)
-          event[:provider_instance] = hash_value(routing, :instance)
-          event[:dispatch_path] = hash_value(routing, :tier)
+          event[:provider_instance] = hash_value(routing, :instance) || hash_value(routing, :provider_instance)
+          attempts = hash_value(routing, :route_attempts)
+          attempts = [] unless attempts.is_a?(Array)
+          event[:dispatch_path] = hash_value(attempts.last, :dispatch_path) || hash_value(routing, :dispatch_path)
           event[:latency_ms] = hash_value(routing, :latency_ms)
-          event[:route_attempts] = Array(hash_value(routing, :route_attempts)).size
-          event[:route_attempt_details] = hash_value(routing, :route_attempts) if hash_value(routing, :route_attempts)
+          event[:route_attempts] = attempts.size
+          event[:route_attempt_details] = attempts unless attempts.empty?
           event[:escalation_chain] = hash_value(routing, :escalation_chain) if hash_value(routing, :escalation_chain)
           event[:request_content_hash] = request_digest
           event[:response_content_hash] = content_hash(msg_content)
@@ -138,12 +143,23 @@ module Legion
         def compact_timeline(timeline)
           return [] unless timeline.is_a?(Array)
 
-          timeline.select do |event|
+          timeline.filter_map do |event|
             key = (event[:key] || event['key']).to_s
-            key.start_with?('provider:') || key.start_with?('escalation:') || key.start_with?('tool:execute:') ||
-              key.start_with?('rbac:') || key.start_with?('classification:') || key.start_with?('billing:') ||
-              key.start_with?('confidence:')
+            next event if key.start_with?('provider:', 'escalation:', 'rbac:', 'classification:', 'billing:', 'confidence:')
+            next unless key.start_with?('tool:execute:')
+
+            field = event.key?(:data) ? :data : 'data'
+            event.key?(field) ? event.merge(field => mask_tool_arguments(tool: event[field])) : event
           end
+        end
+
+        def mask_tool_arguments(tool:, **)
+          return tool unless tool.is_a?(Hash)
+
+          field = tool.key?(:arguments) ? :arguments : 'arguments'
+          return tool unless tool.key?(field)
+
+          tool.merge(field => Legion::LLM::AuditProjection.redact_arguments(value: tool[field]))
         end
 
         # This identity is intentionally separate from ContentHash's text-only

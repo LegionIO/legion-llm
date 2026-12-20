@@ -1,5 +1,56 @@
 # Legion LLM Changelog
 
+## [0.16.51] - 2026-12-20
+
+### Dependencies
+- Require `lex-llm` 0.8.14 or later for `Canonical::Chunk.tool_progress`.
+
+### Added
+- Stream canonical server tool progress on Messages, Responses and Chat
+  Completions. Keep synchronous calls connected during quiet periods with
+  the existing streaming keepalive interval. Progress never completes a
+  tool or creates an additional provider message.
+
+### Fixed
+- Apply the keepalive interval to buffered argument fragments. Reserve
+  client tool indices for client calls, even when server tools emit status
+  before the handoff.
+
+## [0.16.49] - 2026-12-20
+
+- Share a request-local batch between server tools from one model reply.
+  Restore the parent batch on nested dispatch. Each call still passes
+  through validation, execution and audit with its own provider ID.
+
+## [0.16.48] - 2026-12-20
+
+### Fixed
+- Report the actual dispatch path separately from the billing tier. Preserve
+  per-attempt routing metadata, provider instance and cache reads and writes
+  in metering even when the prompt audit is delayed or projected.
+- Give native runners an opaque caller and conversation scope during tool
+  execution. Restore the previous scope after nested calls and exceptions.
+- Retain complete server tool calls and results in conversation history for
+  streaming and non-streaming requests, even when input was compacted.
+- Match repeated tool calls by execution ID and name and preserve false
+  results through native dispatch.
+- Record client handoffs as pending. Only executed tools produce a result.
+- Isolate test metering and transport spools from running daemons, including
+  after settings resets and during background work.
+- Publish tool provenance, execution order, masked arguments and a digest of
+  the original result. Keep the configured preview limit and withhold tool
+  payloads from restricted tool events.
+
+## [0.16.47] - 2026-12-19
+
+### Added
+- Pin `legion_list_llm_offerings` alongside the tool catalog. It lists policy-visible providers, instances, models and exact lane IDs, with per-lane chat eligibility from the router.
+
+## [0.16.44] - 2026-12-18
+
+### Fixed
+- Both synchronous `POST /api/llm/chat` routes pass the supplied or generated request ID through inference so the prompt audit and metering records use the same ID as the route logs.
+
 ## [0.16.41] - 2026-12-08
 
 ### Fixed
