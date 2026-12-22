@@ -432,7 +432,7 @@ module Legion
 
         def fleet_message_context
           {
-            request_id:   @execution_request_id || @request.id,
+            request_id:      @execution_request_id || @request.id,
             conversation_id: @request.conversation_id
           }.compact
         end
