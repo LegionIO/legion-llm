@@ -1,5 +1,12 @@
 # Legion LLM Changelog
 
+## [0.16.74] - 2026-12-22
+
+### Fixed
+- Forward Ruby chat blocks to the canonical streaming operation. A streaming request without a block returns the terminal response from a single stream.
+- Use one Ruby request builder for sampling values, schema, token limits and caller constraints. Preserve an explicit provider when the model is automatic and keep single message hashes structured.
+- Use provider-reported cost only for a single submission. Keep per-submission estimates for retries.
+
 ## [0.16.73] - 2026-12-22
 
 ### Fixed

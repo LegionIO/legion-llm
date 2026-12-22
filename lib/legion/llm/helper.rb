@@ -38,7 +38,7 @@ module Legion
       # the canonical pipeline can evaluate the complete request before dispatch.
       def llm_chat(prompt = nil, message: nil, model: nil, provider: nil, intent: nil, tier: nil, tools: [],
                    instructions: nil, system: instructions, compress: 0, escalate: false, max_escalations: nil,
-                   quality_check: nil, caller: nil, use_default_intent: false, **)
+                   quality_check: nil, caller: nil, use_default_intent: false, **, &)
         raise ArgumentError, 'provide the message only once' unless prompt.nil? || message.nil?
 
         message = prompt if message.nil?
@@ -53,7 +53,7 @@ module Legion
         Legion::LLM.chat(message: message, system: system, tools: tools, caller: caller,
                          model: model, provider: provider, intent: intent, tier: tier,
                          escalate: escalate, max_escalations: max_escalations,
-                         quality_check: quality_check, **)
+                         quality_check: quality_check, **, &)
       end
 
       def llm_embed(text, **)

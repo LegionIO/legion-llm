@@ -12,7 +12,7 @@
 <p align="center">
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg">
   <img alt="Ruby" src="https://img.shields.io/badge/ruby-3.4%2B-CC342D.svg">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.16.73-informational.svg">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.16.74-informational.svg">
   <img alt="Tests" src="https://img.shields.io/badge/tests-3200%2B%20examples%20·%200%20failures-success.svg">
   <img alt="RuboCop" src="https://img.shields.io/badge/rubocop-0%20offenses-success.svg">
 </p>
@@ -832,6 +832,20 @@ include each actual submission in `context_accounting.usage_by_submission`.
 The top-level token counts cover the responding provider, instance and model.
 A mixed-provider request has no single-provider cost. A combined estimate is
 available in the accounting context only when every submission is priced.
+
+### Ruby chat streaming
+
+Pass a block to receive each canonical chunk and keep the terminal response.
+An explicit `stream: true` also selects streaming when the caller only needs
+the final reply. An automatic model leaves explicit provider, instance and tier
+constraints in place.
+
+```ruby
+reply = llm_chat(message: "Summarize the report", max_tokens: 256) do |chunk|
+  print chunk.delta if chunk.text_delta?
+end
+summary = reply.message.fetch(:content)
+```
 
 ### Routing and generation controls
 

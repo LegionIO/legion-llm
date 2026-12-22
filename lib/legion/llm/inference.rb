@@ -444,7 +444,8 @@ module Legion
           "tier=#{tier} escalate=#{escalate} max_escalations=#{max_escalations} " \
           "quality_check=#{quality_check} message_present=#{!message.nil?} kwargs=#{kwargs.keys.sort}"
         )
-        if (message || kwargs[:messages]) && !block_given?
+        streaming = block_given? || kwargs[:stream] == true
+        if (message || kwargs[:messages]) && !streaming
           return Prompt.dispatch(
             message || kwargs[:messages],
             intent: intent, tier: tier, provider: provider, model: model,
@@ -453,7 +454,7 @@ module Legion
           )
         end
 
-        if (message || kwargs[:messages]) && block_given?
+        if (message || kwargs[:messages]) && streaming
           return chat_via_pipeline(model: model, provider: provider, intent: intent, tier: tier,
                                    message: message, escalate: escalate, max_escalations: max_escalations,
                                    quality_check: quality_check, **kwargs, &)
@@ -489,10 +490,15 @@ module Legion
         false
       end
 
-      def chat_via_pipeline(**, &block)
-        request = Request.from_chat_args(**)
-        executor = Executor.new(request)
-        block ? executor.call_stream(&block) : executor.call
+      def chat_via_pipeline(**options, &block)
+        request = Legion::LLM::Inference::Request.from_chat_args(**options, stream: block_given? || options[:stream] == true)
+        executor = Legion::LLM::Inference::Executor.new(request)
+        return executor.call unless request.stream
+        return executor.call_stream(&block) if block
+
+        # A caller may require a streaming lane but only need its terminal
+        # response. Consume each chunk once without retaining a second copy.
+        executor.call_stream { |_chunk| nil }
       end
 
       def daemon_ask(message:, model: nil, provider: nil, context: {}, tier: nil, **)

@@ -184,8 +184,10 @@ module Legion
           return unless complete_usage?(tokens: tokens) && lane[:provider] && !lane[:pricing_model].to_s.empty?
           return if tokens[:input_tokens].negative? || tokens[:output_tokens].negative?
 
-          actual = @audit.dig(:'provider:response', :data, :estimated_cost_usd) if @submission_lanes.one?
-          return actual if actual.is_a?(Numeric) && actual.real? && actual.finite? && actual >= 0
+          if @submission_lanes.one?
+            actual = @audit.dig(:'provider:response', :data, :estimated_cost_usd)
+            return actual if actual.is_a?(Numeric) && actual.real? && actual.finite? && actual >= 0
+          end
 
           Legion::LLM::Metering::Pricing.estimate(
             model_id: lane[:pricing_model], input_tokens: tokens[:input_tokens], output_tokens: tokens[:output_tokens],
