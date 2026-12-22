@@ -159,6 +159,12 @@ module Legion
             end
           end
 
+          # Resolve wire correlation after admission. A verified caller alone
+          # does not establish that an optional host accepted the turn.
+          def human_reply_reference?(**)
+            !@human_identity.nil? && !@human_exchange_id.nil? && Legion::Settings[:llm][:gaia][:advisory_enabled] == true
+          end
+
           def step_human_turn(**)
             origin = @turn_origin
             @turn_origin = nil # preflight, provider retries and tool rounds cannot re-admit it
@@ -218,6 +224,8 @@ module Legion
             @human_message = message
             @human_project = project
             @human_plain_text = origin.plain_text && @request.response_format.is_a?(Hash) && @request.response_format[:type].to_s == 'text'
+          rescue IOError, SystemCallError => e
+            handle_exception(e, level: :warn, operation: 'llm.pipeline.steps.human_turn')
           ensure
             outer&.each { |field, value| Thread.current[field] = value }
           end

@@ -55,11 +55,11 @@ module Legion
               )
 
               executor = Legion::LLM::Inference::Executor.new(pipeline_request)
-              message_id = Legion::LLM::API::Anthropic::Reply.message_id(request: pipeline_request, client_id: body[:request_id])
               model = body[:model]
 
               if streaming
                 executor.stream_preflight!
+                message_id = Legion::LLM::API::Anthropic::Reply.message_id(request: pipeline_request, client_id: body[:request_id], executor: executor)
                 content_type 'text/event-stream'
                 headers 'Cache-Control'     => 'no-cache',
                         'Connection'        => 'keep-alive',
@@ -112,6 +112,7 @@ module Legion
                 Legion::LLM::API::ResponseDelivery.wrap(env: env, body: rendered)
               else
                 pipeline_response = executor.call
+                message_id = Legion::LLM::API::Anthropic::Reply.message_id(request: pipeline_request, client_id: body[:request_id], executor: executor)
                 formatted = Legion::LLM::API::Translators::AnthropicResponse.format(
                   pipeline_response,
                   model:      model,

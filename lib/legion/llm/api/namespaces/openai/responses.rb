@@ -66,12 +66,12 @@ module Legion
                     emitter = if canonical_format
                                 Legion::LLM::API::DebugFormats.canonical_event_emitter(out)
                               else
-                                translator.events_emitter(out, request_id: reply.wire_id, model: model)
+                                translator.events_emitter(out, request_id: reply.wire_id(executor: executor), model: model)
                               end
                     Legion::LLM::API::DebugFormats.emit_echo_request_sse(out, canonical_request) if echo_request
 
                     assembler = Legion::LLM::API::StreamAssembler.new(
-                      emitter: emitter, request_id: reply.wire_id, model: model, initial_lane: preflight_lane || { id: 'unknown:pending' }
+                      emitter: emitter, request_id: reply.wire_id(executor: executor), model: model, initial_lane: preflight_lane || { id: 'unknown:pending' }
                     )
                     # N×N: Canonical streaming path — responses body is already
                     # translated to canonical form by the translator above.
@@ -116,7 +116,7 @@ module Legion
                     response_headers.each { |k, v| headers k => v }
                     body_string
                   else
-                    formatted = translator.format_response(pipeline_response, request_id: reply.wire_id, model: model)
+                    formatted = translator.format_response(pipeline_response, request_id: reply.wire_id(executor: executor), model: model)
                     formatted = Legion::LLM::API::DebugFormats.attach_echo_request(formatted, canonical_request) if echo_request
                     content_type :json
                     status 200

@@ -15,17 +15,26 @@ module Legion
           include Legion::Logging::Helper
           include Legion::LLM::API::ClientTranslators::SharedExtractors
 
-          attr_reader :wire_id
-
           # A client correlation ID can be a thread ID reused on every turn.
           # Keep it on the inference request, separate from the wire reply.
           def initialize(request_id:, client_id:, caller:, origin:, **)
             owner = caller[:requested_by]
+            @request_id = request_id
             @eligible = origin.key?(:human_turn) && owner.is_a?(Hash) && owner[:type].to_s == 'human' && !owner[:principal_id].to_s.strip.empty?
-            @wire_id = request_id
-            return unless @eligible && client_id
+            @client_id = client_id
+            @responses = caller[:source] == 'openai_responses'
+          end
 
-            @wire_id = caller[:source] == 'openai_responses' ? "resp_#{SecureRandom.hex(16)}" : SecureRandom.uuid
+          def wire_id(executor: nil, **)
+            return @request_id unless @eligible && @client_id
+
+            @wire_id ||= if executor && !executor.human_reply_reference?
+                           @request_id
+                         elsif @responses
+                           "resp_#{SecureRandom.hex(16)}"
+                         else
+                           SecureRandom.uuid
+                         end
           end
 
           def serialize(body:, response:, executor:, env:, **)

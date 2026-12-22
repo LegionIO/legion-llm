@@ -55,13 +55,13 @@ module Legion
 
               executor = Legion::LLM::Inference::Executor.new(inference_request)
               conv_id = inference_request.conversation_id
-              message_id = Legion::LLM::API::Anthropic::Reply.message_id(request: inference_request, client_id: env['HTTP_X_CLIENT_REQUEST_ID'])
 
               if streaming
                 # SSOT v3 §19: select + acquire the exact lane BEFORE opening SSE.
                 # A routing rejection raises Errors::RoutingRejected here (rescued
                 # below → RoutingErrorMapper) instead of an SSE error after headers.
                 preflight_lane = executor.stream_preflight!
+                message_id = Legion::LLM::API::Anthropic::Reply.message_id(request: inference_request, client_id: env['HTTP_X_CLIENT_REQUEST_ID'], executor: executor)
 
                 content_type 'text/event-stream'
                 headers 'Cache-Control' => 'no-cache', 'Connection' => 'keep-alive',
@@ -112,6 +112,7 @@ module Legion
                 Legion::LLM::API::ResponseDelivery.wrap(env: env, body: rendered)
               else
                 pipeline_response = executor.call
+                message_id = Legion::LLM::API::Anthropic::Reply.message_id(request: inference_request, client_id: env['HTTP_X_CLIENT_REQUEST_ID'], executor: executor)
                 log_api_completion_summary(
                   namespace:         'anthropic',
                   request_id:        request_id,

@@ -13,8 +13,9 @@ module Legion
 
           # Keep the client's correlation ID on the request. An attributable
           # assistant message needs its own server-issued ID on the wire.
-          def self.message_id(request:, client_id:, **)
+          def self.message_id(request:, client_id:, executor: nil, **)
             return unless request.metadata[:human_turn]
+            return if client_id && executor && !executor.human_reply_reference?
             return unless request.caller.dig(:requested_by, :type).to_s == 'human'
             return if request.caller.dig(:requested_by, :principal_id).to_s.strip.empty?
 

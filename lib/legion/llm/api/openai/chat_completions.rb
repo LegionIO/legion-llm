@@ -88,14 +88,14 @@ module Legion
 
                   pipeline_response = executor.call_stream do |chunk|
                     Legion::LLM::API::OpenAI::ChatCompletions.emit_reasoning_delta(
-                      out, chunk, model, reply.wire_id, include_reasoning
+                      out, chunk, model, reply.wire_id(executor: executor), include_reasoning
                     )
                     text = evidence.text_delta(chunk: chunk)
                     next if text.empty?
 
                     full_text << text
                     chunk_obj = Legion::LLM::API::Translators::OpenAIResponse.format_stream_chunk(
-                      text, model: model, request_id: reply.wire_id
+                      text, model: model, request_id: reply.wire_id(executor: executor)
                     )
                     text_delta_lines << "data: #{Legion::JSON.dump(chunk_obj)}\n\n"
                   end
@@ -112,7 +112,7 @@ module Legion
 
                   transcript = Legion::LLM::API::Translators::OpenAIResponse.completed_server_transcript(tools: pipeline_response.tools)
                   unless transcript.empty?
-                    exchange = Legion::LLM::API::Translators::OpenAIResponse.format_stream_chunk(transcript, model: model, request_id: reply.wire_id)
+                    exchange = Legion::LLM::API::Translators::OpenAIResponse.format_stream_chunk(transcript, model: model, request_id: reply.wire_id(executor: executor))
                     out << "data: #{Legion::JSON.dump(exchange)}\n\n"
                   end
                   text_delta_lines.each { |line| out << line }
@@ -121,14 +121,14 @@ module Legion
                   final_model = (routing[:model] || routing['model'] || model).to_s
                   tool_calls.each_with_index do |tool_call, index|
                     tc_chunk = Legion::LLM::API::Translators::OpenAIResponse.format_stream_tool_call_chunk(
-                      tool_call, model: final_model, request_id: reply.wire_id, index: index
+                      tool_call, model: final_model, request_id: reply.wire_id(executor: executor), index: index
                     )
                     out << "data: #{Legion::JSON.dump(tc_chunk)}\n\n"
                   end
                   done_chunk = Legion::LLM::API::Translators::OpenAIResponse.format_stream_chunk(
                     nil,
                     model:         final_model,
-                    request_id:    reply.wire_id,
+                    request_id:    reply.wire_id(executor: executor),
                     finish_reason: tool_calls.empty? ? Legion::LLM::API::Translators::OpenAIResponse.map_finish_reason(pipeline_response.stop&.dig(:reason)) : 'tool_calls',
                     usage:         {
                       prompt_tokens:     Legion::LLM::API::Translators::OpenAIResponse.extract_token_count(pipeline_response.tokens, :input),
@@ -156,7 +156,7 @@ module Legion
               else
                 pipeline_response = executor.call
                 response_body = Legion::LLM::API::Translators::OpenAIResponse.format_chat_completion(
-                  pipeline_response, model: model, request_id: reply.wire_id,
+                  pipeline_response, model: model, request_id: reply.wire_id(executor: executor),
                   include_reasoning: include_reasoning
                 )
 

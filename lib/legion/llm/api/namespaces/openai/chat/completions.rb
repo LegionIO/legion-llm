@@ -70,7 +70,7 @@ module Legion
                                   Legion::LLM::API::DebugFormats.canonical_event_emitter(out)
                                 else
                                   translator.events_emitter(
-                                    out, request_id: reply.wire_id, model: model,
+                                    out, request_id: reply.wire_id(executor: executor), model: model,
                                          include_reasoning: include_reasoning
                                   )
                                 end
@@ -78,7 +78,7 @@ module Legion
 
                       assembler = Legion::LLM::API::StreamAssembler.new(
                         emitter:      emitter,
-                        request_id:   reply.wire_id,
+                        request_id:   reply.wire_id(executor: executor),
                         model:        model,
                         initial_lane: preflight_lane || { id: 'unknown:pending' }
                       )
@@ -123,7 +123,7 @@ module Legion
                       body_string
                     else
                       response_body = translator.format_response(
-                        pipeline_response, model: model, request_id: reply.wire_id, include_reasoning: include_reasoning
+                        pipeline_response, model: model, request_id: reply.wire_id(executor: executor), include_reasoning: include_reasoning
                       )
                       response_body = Legion::LLM::API::DebugFormats.attach_echo_request(response_body, canonical_request) if echo_request
                       content_type :json

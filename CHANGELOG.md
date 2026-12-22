@@ -1,5 +1,11 @@
 # Legion LLM Changelog
 
+## [0.16.71] - 2026-12-22
+
+### Fixed
+- Preserve the normal Chat, Responses and Messages correlation IDs when GAIA is absent, disabled or declines a human turn. Give admitted human replies a separate server reference without changing execution accounting.
+- Continue ordinary inference when optional turn observation encounters an I/O error. Do not credit a response to a turn the host did not admit.
+
 ## [0.16.70] - 2026-12-22
 
 ### Fixed

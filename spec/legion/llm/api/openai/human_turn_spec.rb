@@ -16,7 +16,7 @@ RSpec.describe 'OpenAI turn identity and response rendering' do
 
   let(:owner) { { identity: 'display-only', type: :human, principal_id: 'verified-owner' } }
   let(:requests) { [] }
-  let(:executor) { instance_double(Legion::LLM::Inference::Executor, stream_preflight!: nil, delivery_receipt: nil) }
+  let(:executor) { instance_double(Legion::LLM::Inference::Executor, stream_preflight!: nil, delivery_receipt: nil, human_reply_reference?: true) }
   let(:answer) { 'Visible answer' }
   let(:reason) { :end_turn }
   let(:tools) { [] }
