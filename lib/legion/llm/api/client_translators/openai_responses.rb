@@ -198,6 +198,10 @@ module Legion
 
           alias build_tool_choice extract_tool_choice
 
+          def output_tool_items(response:, **)
+            build_output_server_tool_items(response) + build_output_tool_calls(response)
+          end
+
           def format_response(pipeline_response, model:, request_id:)
             routing = pipeline_response.respond_to?(:routing) ? pipeline_response.routing || {} : {}
             tokens = pipeline_response.respond_to?(:tokens) ? pipeline_response.tokens || {} : {}
@@ -208,12 +212,11 @@ module Legion
             reason = stop.is_a?(Hash) ? (stop[:reason] || stop['reason']) : nil
             terminal_state = response_terminal_state(reason)
 
-            actionable_tool_calls = build_output_tool_calls(pipeline_response)
-            server_tool_items = build_output_server_tool_items(pipeline_response)
+            tool_items = output_tool_items(response: pipeline_response)
             reasoning = build_output_reasoning(pipeline_response)
 
-            output = [*reasoning, *server_tool_items, *actionable_tool_calls]
-            unless content.to_s.strip.empty? && (actionable_tool_calls.any? || server_tool_items.any?)
+            output = [*reasoning, *tool_items]
+            unless content.to_s.strip.empty? && tool_items.any?
               output << {
                 type:    'message',
                 id:      "msg_#{SecureRandom.hex(12)}",
@@ -893,7 +896,7 @@ module Legion
               name = tc.name
               args = tc.arguments
               next if name.nil?
-              next if server_tool_resolved?(tc)
+              next unless pending_client_tool?(tool_call: tc)
 
               { type: 'function_call', id: "fc_#{SecureRandom.hex(12)}", call_id: tc.id,
                 name: name.to_s, arguments: args_as_json_string(args), status: 'completed' }
@@ -930,7 +933,7 @@ module Legion
             return false if source.nil?
             return false unless %i[special registry extension mcp].include?(source.to_sym)
 
-            !tool_call.result.nil?
+            !tool_call.result.nil? || !tool_call.error.nil? || tool_call.success? || tool_call.error?
           end
 
           # Surface provider thinking as a Responses-API reasoning item. Codex

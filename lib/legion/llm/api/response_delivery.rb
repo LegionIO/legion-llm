@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
 require 'English'
+require 'digest/sha2'
+require 'legion/llm/inference/conversation'
 require 'legion/logging/helper'
 
 module Legion
@@ -26,6 +28,16 @@ module Legion
 
             delivery = env[ENV_KEY] ||= new(callbacks: env['rack.response_finished'])
             delivery.capture!(receipt: receipt, response_id: response_id)
+          end
+
+          def rendered_transcript!(env:, executor:, **)
+            return unless supported?(env: env)
+
+            target = executor.rendered_reply_target
+            return unless target
+
+            delivery = env[ENV_KEY] ||= new(callbacks: env['rack.response_finished'])
+            delivery.capture_transcript!(target: target, digest: yield)
           end
 
           def wrap(env:, body:, **)
@@ -111,6 +123,17 @@ module Legion
           nil
         end
 
+        def capture_transcript!(target:, digest:, **)
+          candidate = target.merge(digest: digest.freeze).freeze
+          @lock.synchronize do
+            return unless %i[pending reading].include?(@state)
+
+            @state = :failed if @transcript && @transcript != candidate
+            @transcript ||= candidate
+          end
+          nil
+        end
+
         # Deliberately expose only Rack's each/close protocol. Delegating to_ary
         # lets a server extract an array before writing, bypassing this observer.
         def each
@@ -158,14 +181,18 @@ module Legion
         end
 
         def finish!(env:, status:, headers:, error:)
-          receipt = @lock.synchronize do
-            pending = @receipt if @state == :closed
-            @receipt = nil
+          receipt, transcript = @lock.synchronize do
+            pending = @state == :closed ? [@receipt, @transcript] : nil
+            @receipt = @transcript = nil
             @state = :finished
             pending
           end
-          return unless receipt && status == 200 && headers && error.nil?
+          return unless (receipt || transcript) && status == 200 && headers && error.nil?
           return if env['sinatra.error'] || env['puma.connection_closed?']&.call
+
+          Legion::LLM::Inference::Conversation.record_rendered_reply(**transcript) if transcript
+          return unless receipt
+
           # Standalone hosts may omit GAIA or load a version without receipts.
           return unless defined?(Legion::Gaia) && Legion::Gaia.respond_to?(:record_response_applied)
 

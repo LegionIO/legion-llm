@@ -41,6 +41,12 @@ module Legion
                     :audit, :warnings, :discovered_tools, :confidence_score
         attr_accessor :tool_event_handler
 
+        # Only the renderer knows the exact assistant text delivered to the
+        # client. The target contains identifiers, independent of advice credit.
+        def rendered_reply_target(**)
+          @rendered_reply_target if @rendered_reply_target && completed_human_response?
+        end
+
         # Internal handoff to the Rack response owner. Never serialize the
         # principal, scoped selection or its source IDs in an inference response.
         def delivery_receipt(**)
@@ -763,6 +769,7 @@ module Legion
             @pending_tool_history << {
               tool_call_id:  tc_id,
               pending_index: pending_index,
+              submission:    @submitted_attempts,
               tool_name:     tc_name,
               args:          tc_args,
               result:        nil,
@@ -1197,6 +1204,11 @@ module Legion
           # The owner may have deleted the conversation during generation.
           return if receipt.nil? && Legion::LLM::Inference::Conversation.tombstoned?(conversation_id: conv_id)
 
+          if @human_identity && receipt[:assistant_message] && @pending_tool_history.any? { |row| row[:typed_call] }
+            prompt_id = receipt[:request_messages].last&.dig(:id) || receipt[:matched_message_ids].last
+            @rendered_reply_target = { conversation_id: conv_id, generation: receipt.fetch(:generation), prompt_id: prompt_id,
+                                       message_id: receipt[:assistant_message].fetch(:id) }.freeze
+          end
           trigger_async_curation(
             conversation_id: conv_id, turn_messages: receipt[:request_messages] + receipt[:generated_messages],
             assistant_response: receipt[:assistant_message]&.dig(:content), generation: receipt[:generation]

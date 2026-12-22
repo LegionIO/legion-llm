@@ -31,7 +31,7 @@ RSpec.describe 'Legion::LLM::API::Namespaces::Native::Inference' do
     double(
       'Inference::Response',
       id:              'resp_native',
-      message:         { content: 'Hello, world!' },
+      message:         { role: :assistant, content: 'Hello, world!' },
       routing:         { model: 'llama3.2', provider: 'ollama', instance: 'local', tier: 'local' },
       tokens:          { input: 15, output: 25 },
       tools:           [],

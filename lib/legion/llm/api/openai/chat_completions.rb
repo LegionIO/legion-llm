@@ -76,7 +76,7 @@ module Legion
               executor = Legion::LLM::Inference::Executor.new(inference_request)
 
               if streaming
-                executor.stream_preflight!
+                preflight = executor.stream_preflight!
                 content_type 'text/event-stream'
                 headers 'Cache-Control'     => 'no-cache',
                         'Connection'        => 'keep-alive',
@@ -84,19 +84,20 @@ module Legion
 
                 rendered = stream do |out|
                   full_text = +''
-                  evidence = Legion::LLM::API::StreamAssembler::DeliveryEvidence.new
+                  evidence = Legion::LLM::API::StreamAssembler::DeliveryEvidence.new { executor.submitted_attempts if preflight }
                   text_delta_lines = [] # buffer until we know if tool calls exist
 
                   pipeline_response = executor.call_stream do |chunk|
+                    active_model = preflight ? executor.submitted_model : model
                     Legion::LLM::API::OpenAI::ChatCompletions.emit_reasoning_delta(
-                      out, chunk, model, reply.wire_id(executor: executor), include_reasoning
+                      out, chunk, active_model, reply.wire_id(executor: executor), include_reasoning
                     )
                     text = evidence.text_delta(chunk: chunk)
                     next if text.empty?
 
                     full_text << text
                     chunk_obj = Legion::LLM::API::Translators::OpenAIResponse.format_stream_chunk(
-                      text, model: model, request_id: reply.wire_id(executor: executor)
+                      text, model: active_model, request_id: reply.wire_id(executor: executor)
                     )
                     text_delta_lines << "data: #{Legion::JSON.dump(chunk_obj)}\n\n"
                   end
@@ -111,11 +112,10 @@ module Legion
                     text_delta_lines.clear
                   end
 
-                  transcript = Legion::LLM::API::Translators::OpenAIResponse.completed_server_transcript(tools: pipeline_response.tools)
-                  unless transcript.empty?
-                    exchange = Legion::LLM::API::Translators::OpenAIResponse.format_stream_chunk(transcript, model: model, request_id: reply.wire_id(executor: executor))
-                    out << "data: #{Legion::JSON.dump(exchange)}\n\n"
-                  end
+                  transcript = Legion::LLM::API::OpenAI::ChatCompletions.emit_server_transcript(
+                    out: out, tools: pipeline_response.tools, model: model, executor: preflight ? executor : nil,
+                    request_id: reply.wire_id(executor: executor)
+                  )
                   text_delta_lines.each { |line| out << line }
 
                   routing = pipeline_response.routing || {}
@@ -145,7 +145,10 @@ module Legion
                   out << "data: [DONE]\n\n"
                   log.info('[llm][api][openai][chat_completions] action=stream_complete ' \
                            "request_id=#{request_id} model=#{final_model}")
-                  reply.legacy_stream_finished!(evidence: evidence, response: pipeline_response, executor: executor, response_id: done_chunk[:id], env: env) { full_text } if tool_calls.empty?
+                  if tool_calls.empty?
+                    reply.legacy_stream_finished!(evidence: evidence, response: pipeline_response, executor: executor,
+                                                  response_id: done_chunk[:id], env: env, transcript: transcript) { full_text }
+                  end
                 rescue StandardError => e
                   handle_exception(e, level: :error, handled: false,
                                    operation: 'llm.api.openai.chat_completions.stream',
@@ -193,6 +196,22 @@ module Legion
               halt 500, { 'Content-Type' => 'application/json' },
                    Legion::JSON.dump({ error: { message: e.message, type: 'server_error' } })
             end
+          end
+
+          # Completed calls can belong to different provider submissions.
+          # Return the transcript in wire order for exact replay matching.
+          def self.emit_server_transcript(out:, tools:, model:, executor:, request_id:, **)
+            transcript = +''
+            groups = Array(tools).chunk { |receipt| executor ? executor.submitted_model(tool_call: receipt) : model }
+            groups.each do |source_model, receipts|
+              section = Legion::LLM::API::Translators::OpenAIResponse.completed_server_transcript(tools: receipts)
+              next if section.empty?
+
+              transcript << section
+              exchange = Legion::LLM::API::Translators::OpenAIResponse.format_stream_chunk(section, model: source_model, request_id: request_id)
+              out << "data: #{Legion::JSON.dump(exchange)}\n\n"
+            end
+            transcript
           end
 
           # Extract extended pipeline fields from body + X-Legion-* headers.

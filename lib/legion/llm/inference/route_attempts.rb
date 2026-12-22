@@ -18,6 +18,21 @@ module Legion
         NONCONTRACT_GENERATION_KEYS = %i[top_p top_k frequency_penalty presence_penalty seed].freeze
         private_constant :CONTRACT_OPTION_KEYS, :NONCONTRACT_GENERATION_KEYS
 
+        attr_reader :submitted_attempts
+
+        # A preflight selection can be replaced before submission. Render only
+        # the submitted lane, including a receipt from an earlier tool round.
+        def submitted_model(tool_call: nil, **)
+          number = @submitted_attempts
+          if tool_call
+            entry = @pending_tool_history.find { |item| item[:typed_call].equal?(tool_call) }
+            return unless entry
+
+            number = entry.fetch(:submission)
+          end
+          @submission_lanes&.dig(number, :model)
+        end
+
         private
 
         def fleet_dispatch?
@@ -28,7 +43,9 @@ module Legion
           raw_options = native_dispatch_options
           if stream_block && @stream_observer
             declared = raw_options.fetch(:tools, {}).values.select { |definition| client_passthrough_source?(definition.source) }
-            deliver_tool_event { @stream_observer.provider_round_started(client_tools: declared) }
+            deliver_tool_event do
+              @stream_observer.provider_round_started(client_tools: declared) { submitted_model }
+            end
           end
           dispatch_messages, dispatch_options = if @current_attempt_context
                                                   project_dispatch_arguments(

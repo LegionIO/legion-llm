@@ -2,6 +2,7 @@
 
 require 'securerandom'
 require 'legion/logging/helper'
+require 'legion/llm/api/client_translators/shared_extractors'
 
 module Legion
   module LLM
@@ -9,6 +10,7 @@ module Legion
       module Translators
         module OpenAIRequest
           extend Legion::Logging::Helper
+          extend Legion::LLM::API::ClientTranslators::SharedExtractors
 
           TEXT_BLOCK_SEPARATOR = "\n\n"
 
@@ -37,29 +39,13 @@ module Legion
             result.compact
           end
 
-          def extract_messages_and_system(raw_messages)
-            system_content = nil
-            messages = []
-
-            raw_messages.each do |msg|
-              m = msg.respond_to?(:transform_keys) ? msg.transform_keys(&:to_sym) : msg
-              role = (m[:role] || m['role']).to_sym
-
-              case role
-              when :system
-                system_content = extract_content(m[:content])
-              when :assistant
-                entry = { role: role, content: extract_content(m[:content]) }
-                entry[:tool_calls] = normalize_assistant_tool_calls(m[:tool_calls]) if m[:tool_calls]
-                messages << entry
-              when :tool
-                messages << { role: role, content: extract_content(m[:content]), tool_call_id: m[:tool_call_id] }.compact
-              else
-                messages << { role: role, content: extract_content(m[:content]) }
-              end
+          def extract_messages_and_system(raw)
+            split_chat_messages(messages: raw) do |message, role|
+              entry = { role: role, content: extract_content(message[:content]) }
+              entry[:tool_calls] = normalize_assistant_tool_calls(message[:tool_calls]) if role == :assistant && message[:tool_calls]
+              entry[:tool_call_id] = message[:tool_call_id] if role == :tool
+              role == :tool ? entry.compact : entry
             end
-
-            [messages, system_content]
           end
 
           def normalize_assistant_tool_calls(tool_calls)

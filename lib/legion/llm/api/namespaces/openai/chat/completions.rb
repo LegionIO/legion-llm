@@ -92,7 +92,7 @@ module Legion
                         stream:            true,
                         started_at:        request_started_at
                       )
-                      reply.stream_finished!(assembler: assembler, emitter: emitter, executor: executor, env: env) unless canonical_format
+                      reply.stream_finished!(assembler: assembler, emitter: emitter, executor: executor, env: env) { emitter.rendered_digest } unless canonical_format
                     rescue Legion::LLM::API::StreamAssembler::StreamClosed
                       # Client disconnected — caller treats as cancellation per G10.
                     rescue IOError, Errno::EPIPE

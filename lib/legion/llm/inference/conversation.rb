@@ -112,7 +112,7 @@ module Legion
             with_record(conversation_id, create: true) do |record|
               record[:replay_mutex].synchronize do
                 state = record[:write_monitor].synchronize { record[:replay_state] } # rubocop:disable Legion/Framework/MutexNestedSync -- fixed replay -> payload lock order
-                matches = history_mode == :replay ? state.align(signatures: input_signatures) : []
+                matches = history_mode == :replay ? state.align(signatures: input_signatures, messages: input) : []
                 matches_by_input = matches.to_h
                 matched_ids = matches.map { |(_, journal_index)| state.entries[journal_index][:message_id] }
                 new_input = []
@@ -202,6 +202,20 @@ module Legion
           def replay_state(conversation_id:, **)
             with_record(conversation_id, create: false) do |record|
               record[:write_monitor].synchronize { record[:replay_state] }
+            end
+          end
+
+          # A late Rack callback must not recreate a deleted record or
+          # bind a reply to a replacement conversation with the same ID.
+          def record_rendered_reply(conversation_id:, generation:, prompt_id:, message_id:, digest:, **)
+            return unless conversation_id.is_a?(Legion::LLM::Inference::Conversation::HistoryKey)
+
+            with_record(conversation_id, create: false) do |record|
+              next unless record[:generation] == generation
+
+              record[:replay_mutex].synchronize do
+                bind_rendered_reply(record: record, prompt_id: prompt_id, message_id: message_id, digest: digest)
+              end
             end
           end
 
@@ -405,7 +419,7 @@ module Legion
                   entries = source[:replay_state].entries.filter_map do |binding|
                     next unless id_map.key?(binding[:message_id])
 
-                    binding.merge(message_id: id_map[binding[:message_id]])
+                    binding.except(:rendered_signature).merge(message_id: id_map[binding[:message_id]])
                   end
                   represented = entries.to_set { |binding| binding[:message_id] }
                   prefix.each do |message|
@@ -661,6 +675,19 @@ module Legion
                 end
                 unpin_record(record) if record
               end
+            end
+          end
+
+          def bind_rendered_reply(record:, prompt_id:, message_id:, digest:)
+            record[:write_monitor].synchronize do
+              latest = record[:messages].reverse_each.find { |row| !internal_role?(row[:role]) }
+              next unless latest && latest[:id] == message_id && latest[:role].to_s == 'assistant'
+              next if latest[:__deleted__] || record[:deleted]
+
+              prompt = record[:messages].reverse_each.find { |row| row[:id] == prompt_id }
+              next unless prompt && prompt[:role].to_s == 'user' && !prompt[:__deleted__]
+
+              record[:replay_state] = record[:replay_state].with_rendered_reply(message_id: message_id, digest: digest)
             end
           end
 

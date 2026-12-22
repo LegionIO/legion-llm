@@ -65,6 +65,29 @@ RSpec.describe 'Ruby chat through the canonical router' do
     end
     let(:definition) { { name: 'book', description: 'Selected book', strict: false, schema: schema }.freeze }
 
+    %i[error max_tokens content_filter end_turn stop_sequence].product([false, true]).each do |reason, retrying|
+      it "requires completion before reading structured output, stop=#{reason}, corrective request=#{retrying}" do
+        Legion::Settings[:llm][:structured_output] = { retry_on_parse_failure: true, max_retries: 1 }
+        raw = Legion::JSON.dump({ name: 'private-fragment', strict: false })
+        answer = FakeProvider::Fixtures.text_response('fast-model')
+        replies = [answer.with(text: raw, stop_reason: reason)]
+        replies.unshift(answer.with(text: 'invalid input')) if retrying
+        allow(FakeProvider::Fixtures).to receive(:chat_response).and_return(*replies)
+        result = Legion::LLM.structured(
+          messages: [{ role: :user, content: 'Choose.' }], system: 'Return a book.', schema: schema,
+          tools: [], tool_choice: { mode: :none }, debate: false, caller: owner
+        )
+        expect(calls.size).to eq(retrying ? 2 : 1)
+        if %i[end_turn stop_sequence].include?(reason)
+          expect(result).to include(valid: true, data: { name: 'private-fragment', strict: false }, raw: raw)
+        else
+          expect(result).to include(valid: false, data: nil)
+          expect(result.inspect).not_to include('private-fragment')
+        end
+        expect(result[:retried]).to be(true) if retrying
+      end
+    end
+
     it 'keeps the original Ruby member while reserving the complete dispatch envelope' do
       request = Legion::LLM::Inference::Request.from_chat_args(message: 'Choose.', schema: schema)
       format = { type: 'json_schema', json_schema: { schema: schema } }

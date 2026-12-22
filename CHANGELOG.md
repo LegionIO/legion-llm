@@ -1,5 +1,13 @@
 # Legion LLM Changelog
 
+## [0.16.82] - 2026-12-22
+
+### Fixed
+- Match human delivery to the exact final assistant text, completion reason and completed Rack write. Recognize exact rendered server-tool transcripts on replay through a scoped signature without copying their text into history.
+- Project completed Responses tools as server results on both registrations. Label streamed replies and server receipts with the submitted model, including after a lane change.
+- Keep developer and system instructions in order on Chat Completions. Reject unknown roles before model submission or human observation.
+- Reject incomplete structured responses before parsing JSON, including on corrective requests. Preserve the valid result shape and withhold partial content.
+
 ## [0.16.81] - 2026-12-22
 
 ### Fixed

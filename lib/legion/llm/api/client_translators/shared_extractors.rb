@@ -207,6 +207,30 @@ module Legion
             end
           end
 
+          # Chat and Responses fold instructions into one ordered system
+          # string. Leave the original wire items intact for turn admission.
+          def split_chat_messages(messages:, **)
+            instructions = []
+            dialogue = []
+            messages.each do |item|
+              raise Legion::LLM::Errors::InvalidRequest, 'each Chat message must be an object' unless item.is_a?(Hash)
+
+              message = item.transform_keys(&:to_sym)
+              role = message[:role].to_s
+              case role
+              when 'system', 'developer'
+                text = extract_system_text(message[:content])
+                instructions << text unless text.to_s.empty?
+              when 'user', 'assistant', 'tool'
+                dialogue << yield(message, role.to_sym)
+              else
+                raise Legion::LLM::Errors::InvalidRequest, 'unsupported Chat message role'
+              end
+            end
+
+            [dialogue, instructions.empty? ? nil : instructions.join("\n\n")]
+          end
+
           # Map client content parts to canonical content blocks (03 O03a).
           # Canonical::ContentBlock accepts canonical types only; the dialect
           # spellings are translated at the client edge. String parts (e.g.

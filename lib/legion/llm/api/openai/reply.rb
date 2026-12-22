@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require 'digest/sha2'
 require 'securerandom'
 require 'legion/logging/helper'
 require 'legion/llm/api/response_delivery'
@@ -39,23 +40,35 @@ module Legion
 
           def serialize(body:, response:, executor:, env:, **)
             json = Legion::JSON.dump(body)
-            text = rendered_answer(body: body) if @eligible && terminal?(response: response)
-            Legion::LLM::API::ResponseDelivery.rendered!(env: env, executor: executor, response_id: body[:id]) { text } unless text.to_s.strip.empty?
+            text = @eligible && terminal?(response: response) ? rendered_answer(body: body) : nil
+            unless text.to_s.strip.empty?
+              Legion::LLM::API::ResponseDelivery.rendered!(env: env, executor: executor, response_id: body[:id]) { text }
+              Legion::LLM::API::ResponseDelivery.rendered_transcript!(env: env, executor: executor) { Digest::SHA256.hexdigest(text) } if body[:object] == 'chat.completion'
+            end
             Legion::LLM::API::ResponseDelivery.wrap(env: env, body: json)
           end
 
-          def stream_finished!(assembler:, emitter:, executor:, env:, **)
+          def stream_finished!(assembler:, emitter:, executor:, env:, **, &)
             return unless @eligible && assembler.reply_rendered? && emitter.completed_response_id
 
             Legion::LLM::API::ResponseDelivery.rendered!(env: env, executor: executor, response_id: emitter.completed_response_id) do
               assembler.safe_replay_snapshot[:emitted_text]
             end
+            Legion::LLM::API::ResponseDelivery.rendered_transcript!(env: env, executor: executor, &) if block_given?
           end
 
-          def legacy_stream_finished!(evidence:, response:, executor:, response_id:, env:, **, &)
-            return unless @eligible && evidence.reply_rendered?(response: response)
+          def legacy_stream_finished!(evidence:, response:, executor:, response_id:, env:, transcript: nil, **)
+            return unless @eligible
 
-            Legion::LLM::API::ResponseDelivery.rendered!(env: env, executor: executor, response_id: response_id, &)
+            text = yield
+            return unless evidence.reply_rendered?(response: response, emitted: text)
+
+            Legion::LLM::API::ResponseDelivery.rendered!(env: env, executor: executor, response_id: response_id) { text }
+            return if transcript.to_s.empty?
+
+            Legion::LLM::API::ResponseDelivery.rendered_transcript!(env: env, executor: executor) do
+              Digest::SHA256.new.update(transcript).update(text).hexdigest
+            end
           end
 
           private

@@ -96,6 +96,7 @@ module Legion
                   @pending_tool_history << {
                     tool_call_id:  tool_call_id,
                     pending_index: @pending_tool_history.size,
+                    submission:    @submitted_attempts,
                     tool_name:     tool_name,
                     args:          tc.arguments,
                     result:        result_string,

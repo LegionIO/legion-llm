@@ -1,11 +1,13 @@
 # frozen_string_literal: true
 
+require 'digest/sha2'
 require 'securerandom'
 require 'sinatra/base'
 require 'sinatra/namespace'
 require 'legion/logging/helper'
 require 'legion/llm/api/native/tool_handoff'
 require 'legion/llm/api/response_delivery'
+require 'legion/llm/api/stream_assembler'
 require 'legion/llm/inference/steps/human_turn'
 require 'legion/llm/inference/request'
 require 'legion/llm/inference/executor'
@@ -107,7 +109,7 @@ module Legion
                 executor = Legion::LLM::Inference::Executor.new(pipeline_request)
 
                 if streaming
-                  executor.stream_preflight!
+                  preflight = executor.stream_preflight!
                   content_type 'text/event-stream'
                   headers 'Cache-Control'     => 'no-cache',
                           'Connection'        => 'keep-alive',
@@ -115,6 +117,7 @@ module Legion
 
                   rendered = stream do |out|
                     full_text = +''
+                    evidence = Legion::LLM::API::StreamAssembler::DeliveryEvidence.new { executor.submitted_attempts if preflight }
                     terminal = nil
                     stream_failed = false
 
@@ -148,6 +151,8 @@ module Legion
                     }
 
                     pipeline_response = executor.call_stream do |chunk|
+                      text = chunk.type == :text_delta ? extract_text_content(chunk.delta) : ''
+                      evidence.record!(chunk: chunk, text: text)
                       case chunk.type
                       when :done
                         terminal = chunk.stop_reason.to_s
@@ -157,7 +162,6 @@ module Legion
                         thinking = extract_text_content(chunk.delta)
                         emit_sse_event(out, 'thinking-delta', { delta: thinking }) if include_thinking && !thinking.empty?
                       when :text_delta
-                        text = extract_text_content(chunk.delta)
                         next if text.empty?
 
                         full_text << text
@@ -199,7 +203,7 @@ module Legion
                       stop_reason:       stop_reason
                     )
                     if !stream_failed && terminal == stop_reason && %w[end_turn stop_sequence stop].include?(stop_reason) &&
-                       tool_calls.empty? && !full_text.strip.empty?
+                       tool_calls.empty? && evidence.reply_rendered?(response: pipeline_response, emitted: full_text)
                       Legion::LLM::API::ResponseDelivery.rendered!(env: env, executor: executor, response_id: done_payload[:response_id]) { full_text }
                     end
                   rescue IOError, Errno::EPIPE, Errno::ECONNRESET, Errno::ECONNABORTED => e
@@ -254,6 +258,7 @@ module Legion
                   json = json_response(payload, status_code: 200)
                   if %w[end_turn stop_sequence stop].include?(stop_reason) && tool_calls.empty? && !content.strip.empty?
                     Legion::LLM::API::ResponseDelivery.rendered!(env: env, executor: executor, response_id: payload[:response_id]) { content }
+                    Legion::LLM::API::ResponseDelivery.rendered_transcript!(env: env, executor: executor) { Digest::SHA256.hexdigest(content) }
                   end
                   Legion::LLM::API::ResponseDelivery.wrap(env: env, body: json)
                 end

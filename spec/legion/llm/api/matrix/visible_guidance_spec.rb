@@ -13,6 +13,7 @@ RSpec.describe 'Visible GAIA questions through the client renderers' do
   let(:question) { 'Should I remember this preference for similar tasks?' }
   let(:answer) { "Here is the result.\n#{question}" }
   let(:stream_text) { answer }
+  let(:stream_reason) { :end_turn }
   let(:receipts) { [] }
   let(:caller_data) { { requested_by: { type: :human, principal_id: 'reader', identity: 'display' } } }
   let(:advisory) do
@@ -46,14 +47,14 @@ RSpec.describe 'Visible GAIA questions through the client renderers' do
       [stream_text[0...-7], stream_text[-7..]].each do |part|
         emit.call(canonical::Chunk.text_delta(delta: part, request_id: 'stream'))
       end
-      emit.call(canonical::Chunk.done(request_id: 'stream', stop_reason: :end_turn))
+      emit.call(canonical::Chunk.done(request_id: 'stream', stop_reason: stream_reason))
       result
     end
   end
 
   after { MatrixHelper.restore_started_state! }
 
-  def deliver(path:, stream:, error: nil, **)
+  def deliver(path:, stream:, error: nil, expected_calls: 1, **)
     message = { role: 'user', content: 'Review the proposed change.' }
     input = path == '/v1/responses' ? { input: [message] } : { messages: [message], max_tokens: 256 }
     request = input.merge(model: MatrixHelper::FAKE_MODEL, stream: stream, request_id: SecureRandom.uuid, **)
@@ -68,7 +69,7 @@ RSpec.describe 'Visible GAIA questions through the client renderers' do
     body.close if body.respond_to?(:close)
     expect(status).to eq(200), bytes
     expect(receipts).to be_empty
-    expect(FakeProvider.calls.size).to eq(1)
+    expect(FakeProvider.calls.size).to eq(expected_calls)
     callbacks.reverse_each { |callback| callback.call(env, status, headers, error) }
     expect(bytes).not_to include('private-proposal', 'private-choice', 'visible_adjustment_ids')
     bytes
@@ -95,6 +96,25 @@ RSpec.describe 'Visible GAIA questions through the client renderers' do
       else part[:delta]
       end
     end.join
+  end
+
+  def server_exchange(narration: '', emitted: answer, **)
+    canonical = Legion::Extensions::Llm::Canonical
+    tool = FakeProvider::Fixtures.tool_call(name: MatrixHelper::FakeLegionEcho.tool_name, args: { value: 'ping' }, id: 'call-echo')
+    base = FakeProvider::Fixtures.text_response(MatrixHelper::FAKE_MODEL)
+    first = base.with(text: narration, tool_calls: [tool], stop_reason: :tool_use)
+    last = base.with(text: answer)
+    allow(FakeProvider::Fixtures).to receive(:chat_response).and_return(first, last)
+    rounds = [[first, narration], [last, emitted]]
+    allow(FakeProvider::Fixtures).to receive(:stream_response) do |*, &emit|
+      current, text = rounds.shift
+      emit.call(canonical::Chunk.text_delta(delta: text, request_id: 'stream')) unless text.empty?
+      current.tool_calls.each do |call|
+        emit.call(canonical::Chunk.tool_call_delta(tool_call: call, request_id: 'stream', block_index: 0))
+      end
+      emit.call(canonical::Chunk.done(request_id: 'stream', stop_reason: current.stop_reason, usage: current.usage))
+      current
+    end
   end
 
   %i[namespaces legacy].each do |tree|
@@ -140,6 +160,59 @@ RSpec.describe 'Visible GAIA questions through the client renderers' do
             expect(visible_text(path: path, stream: true, bytes: bytes)).to eq(stream_text)
             expect(receipts).to be_empty
           end
+        end
+
+        context "when only the approved last line matches at #{path}" do
+          let(:stream_text) { "Different result.\n#{question}" }
+
+          it 'withholds all credit for a divergent answer' do
+            bytes = deliver(path: path, stream: true)
+            expect(visible_text(path: path, stream: true, bytes: bytes)).to eq(stream_text)
+            expect(receipts).to be_empty
+          end
+        end
+
+        context "when the stream and response disagree about the terminal at #{path}" do
+          let(:stream_reason) { :stop_sequence }
+
+          it 'withholds all credit even if every byte arrived' do
+            deliver(path: path, stream: true)
+            expect(receipts).to be_empty
+          end
+        end
+      end
+
+      context 'when a server tool runs before the answer' do
+        before do
+          MatrixHelper.register_legion_tool!
+          allow(MatrixHelper::FakeLegionEcho).to receive(:call).and_call_original
+        end
+
+        after { MatrixHelper.unregister_legion_tool! }
+
+        [false, true].each do |stream|
+          it "keeps a completed server receipt separate from client actions on Responses, stream=#{stream}" do
+            server_exchange
+            bytes = deliver(path: '/v1/responses', stream: stream, expected_calls: 2)
+            body = stream ? MatrixHelper.parse_sse(bytes).last.last.fetch(:response) : Legion::JSON.load(bytes)
+            expect(body[:output].map { |item| item[:type] }).to eq(%w[mcp_call message])
+            expect(body[:output].first).to include(status: 'completed', output: 'echo:ping')
+            expect(body[:output].last.dig(:content, 0, :text)).to eq(answer)
+            expect(MatrixHelper::FakeLegionEcho).to have_received(:call).once
+            expect(receipts.map { |receipt| receipt.dig(:applied, :visible_adjustment_ids) }).to eq([['private-choice']])
+          end
+        end
+
+        it 'does not credit earlier native narration when the final submission emits no text' do
+          server_exchange(narration: answer, emitted: '')
+          deliver(path: '/api/llm/inference', stream: true, expected_calls: 2)
+          expect(receipts).to be_empty
+        end
+
+        it 'credits the exact final native answer after tool narration' do
+          server_exchange(narration: 'Checking. ')
+          deliver(path: '/api/llm/inference', stream: true, expected_calls: 2)
+          expect(receipts.size).to eq(1)
         end
       end
 

@@ -41,6 +41,11 @@ module Legion
         # count without retaining a second copy of the answer.
         class DeliveryEvidence
           include Legion::Logging::Helper
+          include Legion::LLM::API::ClientTranslators::SharedExtractors
+
+          def initialize(&submission)
+            @submission = submission
+          end
 
           def start_round!(**)
             @visible = false
@@ -54,6 +59,13 @@ module Legion
           end
 
           def record!(chunk:, text:, **)
+            # Flat API streams receive the submitted attempt number instead
+            # of the assembler's round callback. Do not credit prior narration.
+            number = @submission&.call
+            if number && number != @seen_submission
+              @seen_submission = number
+              start_round!
+            end
             if text.is_a?(String)
               @bytes = @bytes.to_i + text.bytesize
               @visible = true if text.match?(/\S/)
@@ -65,7 +77,8 @@ module Legion
             if chunk.tool_call_delta? || %i[tool_use pause_turn].include?(reason)
               start_round!
               @tool_round = true
-            elsif chunk.done?
+            elsif reason
+              fail! if @terminal && reason != @terminal
               @terminal = reason
             end
           end
@@ -102,8 +115,17 @@ module Legion
             text
           end
 
-          def reply_rendered?(response:, **)
-            completed?(reason: response.stop&.dig(:reason))
+          def reply_rendered?(response:, emitted:, **)
+            reason = response.stop&.dig(:reason)
+            return false unless completed?(reason: reason) && !@tool_round
+            return false if @terminal && @terminal.to_s != reason.to_s
+            return false if @submission && @submission.call != @seen_submission
+
+            message = response.message
+            return false unless message.is_a?(Hash) && message[:role].to_s == 'assistant'
+
+            answer = extract_content_text(message)
+            answer.bytesize == @bytes && emitted.byteslice(-@bytes, @bytes) == answer
           end
 
           def completed?(reason:, **)
@@ -202,7 +224,10 @@ module Legion
         def start!
           return if @started || @closed
 
-          guard { @emitter.on_start(model: @model, request_id: @request_id, input_tokens: @input_tokens) }
+          model = @submitted_model ? @submitted_model.call : @model
+          return if model.nil?
+
+          guard { @emitter.on_start(model: model, request_id: @request_id, input_tokens: @input_tokens, &@submitted_model) }
           @started = true
         end
 
@@ -261,7 +286,8 @@ module Legion
 
         # Provider indices restart for each completion, not for the logical request.
         # Completed calls remain available to deduplicate final response emission.
-        def provider_round_started(client_tools: nil, **)
+        def provider_round_started(client_tools: nil, **, &submitted_model)
+          @submitted_model = submitted_model if submitted_model
           @provider_failure = false
           @client_tool_names = client_tools&.map(&:name)
           @delivery_evidence.start_round!
@@ -826,7 +852,7 @@ module Legion
         # G3: the envelope's tokens member is a plain Hash (or {}) — one
         # shape, no dual reader.
         def final_response_usage(final_response)
-          tokens = final_response.respond_to?(:tokens) ? final_response.tokens : nil
+          tokens = final_response.respond_to?(:tokens) ? final_response.tokens.to_h : nil
           {
             input_tokens:    token_value(tokens, :input, :input_tokens) || @input_tokens,
             output_tokens:   token_value(tokens, :output, :output_tokens) || 0,

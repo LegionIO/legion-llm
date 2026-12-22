@@ -22,6 +22,13 @@ module Legion
                                tool_call_id: message.tool_call_id, tool_calls: message.tool_calls)
             end
 
+            def rendered_signature(message:, **)
+              return unless message.role == :assistant && !message.name && !message.tool_call_id && Array(message.tool_calls).empty?
+
+              text = content_projection(content: message.content)
+              "wire:#{Digest::SHA256.hexdigest(text)}" if text.is_a?(String)
+            end
+
             def legacy_signature(attributes:, **)
               raise ArgumentError, 'legacy message attributes must be a Hash' unless attributes.is_a?(Hash)
 
@@ -177,10 +184,14 @@ module Legion
               end
               raise ArgumentError, 'duplicate replay message ID' if @by_id.key?(entry[:message_id])
 
-              binding = { message_id: entry[:message_id].dup.freeze, signature: entry[:signature]&.dup&.freeze,
-                          origin: entry[:origin] }.freeze
+              binding = { message_id: entry[:message_id].dup.freeze, signature: entry[:signature]&.dup&.freeze, origin: entry[:origin] }
+              if entry[:rendered_signature] && entry[:origin] == :generated
+                binding[:rendered_signature] = entry[:rendered_signature].dup.freeze
+                (@signature_positions[binding[:rendered_signature]] ||= []) << @by_id.size
+                @has_rendered_replies = true
+              end
               (@signature_positions[binding[:signature]] ||= []) << @by_id.size if binding[:signature]
-              @by_id[binding[:message_id]] = binding
+              @by_id[binding[:message_id]] = binding.freeze
             end.freeze
             @latest_pair = latest_pair_ids&.map { |id| @by_id.fetch(id) }&.freeze
             @by_id.freeze
@@ -193,10 +204,23 @@ module Legion
             @by_id[message_id]
           end
 
-          def align(signatures:, **)
+          # Preserve the canonical message and its signature. A completed
+          # server tool transcript has an additional exact wire signature.
+          def with_rendered_reply(message_id:, digest:, **)
+            binding = @by_id[message_id]
+            return self unless binding && binding[:origin] == :generated && !binding[:rendered_signature]
+            return self unless digest.is_a?(String) && digest.match?(/\A[0-9a-f]{64}\z/)
+
+            replacement = binding.merge(rendered_signature: "wire:#{digest}")
+            updated = entries.map { |entry| entry.equal?(binding) ? replacement : entry }
+            self.class.new(entries: updated, latest_pair_ids: latest_pair&.map { |entry| entry[:message_id] })
+          end
+
+          def align(signatures:, messages: nil, **)
             raise ArgumentError, 'incoming signatures must be an Array of Strings or nil' unless signatures.is_a?(Array) && signatures.all? { |value| value.nil? || value.is_a?(String) }
             return [] if signatures.size < 2
 
+            signatures = rendered_signatures(messages: messages, signatures: signatures) if messages && @has_rendered_replies
             pairs = []
             prefix = 0
             while prefix < signatures.size && prefix < entries.size && matching?(signature: signatures[prefix], journal_index: prefix)
@@ -286,8 +310,16 @@ module Legion
             end
           end
 
+          def rendered_signatures(messages:, signatures:)
+            signatures.each_with_index.map do |signature, index|
+              key = self.class.rendered_signature(message: messages.fetch(index))
+              key && @signature_positions.key?(key) ? key : signature
+            end
+          end
+
           def matching?(signature:, journal_index:)
-            !signature.nil? && signature == entries[journal_index][:signature]
+            entry = entries[journal_index]
+            !signature.nil? && (signature == entry[:signature] || signature == entry[:rendered_signature])
           end
 
           def rightmost_subsequence(signatures:, start:)

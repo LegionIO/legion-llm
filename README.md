@@ -12,7 +12,7 @@
 <p align="center">
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg">
   <img alt="Ruby" src="https://img.shields.io/badge/ruby-3.4%2B-CC342D.svg">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.16.81-informational.svg">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.16.82-informational.svg">
   <img alt="Tests" src="https://img.shields.io/badge/tests-3200%2B%20examples%20·%200%20failures-success.svg">
   <img alt="RuboCop" src="https://img.shields.io/badge/rubocop-0%20offenses-success.svg">
 </p>
@@ -894,6 +894,17 @@ that still requests an action cannot trigger a tool, a retry or a follow-up
 submission. An explicit named tool remains distinct from a requirement to
 use any tool. Ruby `schema:` requests keep their public shape and use the
 same provider payload and input budget as an HTTP JSON schema.
+
+Chat Completions preserves system and developer instructions in order.
+A streamed reply earns delivery credit only when its final assistant text
+matches the provider response and the transport finishes successfully.
+A completed server-tool transcript can also match the original scoped turn
+by exact signature. Failed writes and edited transcripts cannot establish
+that match.
+
+`Legion::LLM.structured` returns `valid: false` and `data: nil` for an
+interrupted, filtered or failed provider reply, even if it contains valid
+JSON. The same rule applies to the corrective response after a parse error.
 
 ### Routing and generation controls
 

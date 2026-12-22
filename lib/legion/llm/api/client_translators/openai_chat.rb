@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require 'digest/sha2'
 require 'securerandom'
 require 'time'
 require 'legion/logging/helper'
@@ -233,10 +234,16 @@ module Legion
               @include_reasoning = include_reasoning
               @done_emitted = false
               @server_tool_calls = {}
+              @rendered = Digest::SHA256.new
             end
 
-            def on_start(model:, request_id:, input_tokens:)
-              _ = model
+            def rendered_digest(**)
+              @rendered.hexdigest
+            end
+
+            def on_start(model:, request_id:, input_tokens:, &submitted_model)
+              @submitted_model = submitted_model
+              @model = model
               _ = request_id
               _ = input_tokens
               # Chat completions stream has no equivalent of "message_start";
@@ -251,6 +258,7 @@ module Legion
             def on_text_delta(block_index:, text:)
               _ = block_index
               emit_chunk(delta_envelope({ content: text }))
+              @rendered.update(text)
             end
 
             def on_text_close(block_index:)
@@ -380,7 +388,7 @@ module Legion
                 id:      "chatcmpl-#{@request_id.to_s.delete('-')}",
                 object:  'chat.completion.chunk',
                 created: Time.now.to_i,
-                model:   @model,
+                model:   @submitted_model ? @submitted_model.call : @model,
                 choices: [{ index: 0, delta: delta, finish_reason: finish_reason }]
               }
             end
@@ -413,25 +421,12 @@ module Legion
           end
 
           def extract_messages_and_system(raw)
-            system_content = nil
-            messages = []
-            raw.each do |msg|
-              m = symbolize(msg)
-              role = m[:role].to_sym
-              case role
-              when :system
-                system_content = extract_system_text(m[:content])
-              when :assistant
-                entry = { role: role, content: canonicalize_content_parts(m[:content]) }
-                entry[:tool_calls] = normalize_assistant_tool_calls(m[:tool_calls]) if m[:tool_calls]
-                messages << entry
-              when :tool
-                messages << { role: role, content: canonicalize_content_parts(m[:content]), tool_call_id: m[:tool_call_id] }.compact
-              else
-                messages << { role: role, content: canonicalize_content_parts(m[:content]) }
-              end
+            split_chat_messages(messages: raw) do |message, role|
+              entry = { role: role, content: canonicalize_content_parts(message[:content]) }
+              entry[:tool_calls] = normalize_assistant_tool_calls(message[:tool_calls]) if role == :assistant && message[:tool_calls]
+              entry[:tool_call_id] = message[:tool_call_id] if role == :tool
+              role == :tool ? entry.compact : entry
             end
-            [messages, system_content]
           end
 
           def normalize_assistant_tool_calls(tool_calls)

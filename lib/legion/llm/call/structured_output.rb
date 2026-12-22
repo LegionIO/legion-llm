@@ -18,6 +18,8 @@ module Legion
           def generate(messages:, schema:, model: nil, provider: nil, **opts)
             result = run_structured_chat(messages: messages, schema: schema, model: model,
                                          provider: provider, **opts.except(:attempt))
+            return incomplete_result if incomplete_response?(result: result)
+
             content = strip_markdown_fences(response_content(result))
             raw_model = response_model(result)
 
@@ -30,6 +32,24 @@ module Legion
           end
 
           private
+
+          # A complete JSON fragment can still be part of a failed or
+          # truncated reply. Older callers can return a value without a stop.
+          def incomplete_response?(result:, **)
+            stop = if result.respond_to?(:stop)
+                     result.stop
+                   elsif result.is_a?(Hash) && (result.key?(:stop) || result.key?('stop'))
+                     result[:stop] || result['stop']
+                   else
+                     return false
+                   end
+            reason = stop.is_a?(Hash) ? (stop[:reason] || stop['reason']) : stop
+            !%w[end_turn stop_sequence stop].include?(reason.to_s)
+          end
+
+          def incomplete_result
+            { data: nil, valid: false, error: 'Structured response did not complete.' }
+          end
 
           # Route the structured turn through the canonical pipeline. Prompt.dispatch
           # translates `schema:` into a json_schema response_format, so capability
@@ -66,6 +86,7 @@ module Legion
             retry_messages = messages_with_instruction(messages, instruction)
             result = run_structured_chat(messages: retry_messages, schema: schema, model: model,
                                          provider: provider, **opts.except(:attempt))
+            return incomplete_result.merge(retried: true) if incomplete_response?(result: result)
 
             retry_content = strip_markdown_fences(response_content(result))
             retry_model = response_model(result)

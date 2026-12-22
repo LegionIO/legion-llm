@@ -276,7 +276,7 @@ module Legion
             return unless state && state.entries.last&.fetch(:origin) == :generated
 
             signatures = @request.messages.map { |message| Legion::LLM::Inference::Conversation::ReplayState.signature(message: message) }
-            matches = state.align(signatures: signatures)
+            matches = state.align(signatures: signatures, messages: @request.messages)
             # A repeated answer alone cannot establish which turn preceded it.
             reply_index = signatures.size - 2
             return unless matches.last&.first == reply_index && matches[-2]&.first == reply_index - 1
@@ -306,6 +306,7 @@ module Legion
 
             prompt, latest = state.latest_pair
             return unless prompt[:signature] == signatures[-3] && latest[:signature] == reply[:signature]
+            return if signatures[-2] != reply[:signature] && latest[:rendered_signature] != reply[:rendered_signature]
             return latest if index == state.entries.size - 1 && latest.equal?(reply)
 
             prompt_index = matches[-2].last
