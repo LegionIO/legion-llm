@@ -189,9 +189,16 @@ RSpec.describe 'Reported provider usage across submissions', type: :request do
     submit(scenario: :server_tool_legion)
     expect(last_response.status).to eq(200)
     expect(FakeProvider.calls.size).to eq(3)
-    expect(meters.first[:provider].to_s).to eq('other')
+    # The two eligible lanes have equal weights. The request seed can
+    # legitimately choose either one first.
+    rows = accounting.fetch(:usage_by_submission)
+    lanes = rows.map { |row| row.values_at(:provider, :provider_instance) }
+    expect(lanes.first).to eq(lanes[1])
+    expect([lanes.first, lanes.last]).to contain_exactly(%i[fake test], %i[other another])
+    expect(meters.first.values_at(:provider, :provider_instance)).to eq(lanes.last)
     [audits.first, meters.first].each do |event|
-      expect(event).to include(tier: :local, provider_instance: :another, dispatch_path: :direct, route_attempts: 3)
+      expect(event).to include(tier: :local, provider_instance: lanes.last.last, dispatch_path: :direct, route_attempts: 3)
+      expect(event[:route_attempt_details].map { |row| row.values_at(:provider, :provider_instance) }).to eq(lanes)
       expect(event[:route_attempt_details].map { |row| row[:status] }).to eq(%i[success failure success])
     end
     expect(meters.first).to include(input_tokens: 8, output_tokens: 5, total_tokens: 13)
@@ -199,10 +206,7 @@ RSpec.describe 'Reported provider usage across submissions', type: :request do
     expect(audits.first[:tokens]).to include(total_tokens: 13)
     expect(accounting).to include(usage_complete: false, reported_usage: include(total_tokens: 21))
     expect(accounting).not_to have_key(:estimated_cost_usd)
-    rows = accounting.fetch(:usage_by_submission)
     expect(rows.map { |row| row[:attempt_no] }).to eq([1, 2, 3])
-    expect(rows.map { |row| row[:provider].to_s }).to eq(%w[fake fake other])
-    expect(rows.map { |row| row[:provider_instance].to_s }).to eq(%w[test test another])
     expect(rows.map { |row| row[:model] }.uniq).to eq([MatrixHelper::FAKE_MODEL])
     expect(rows[0]).to include(tokens: include(input_tokens: 5, output_tokens: 3), estimated_cost_usd: 0.000022)
     expect(rows[1].keys).not_to include(:tokens, :estimated_cost_usd)
