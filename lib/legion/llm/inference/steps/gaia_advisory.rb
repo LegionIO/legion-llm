@@ -1,7 +1,6 @@
 # frozen_string_literal: true
 
 require 'legion/logging/helper'
-require 'timeout'
 require 'legion/llm/inference/enrichment_injector'
 require 'legion/llm/inference/registry_tools'
 require_relative 'logging'
@@ -85,7 +84,7 @@ module Legion
               has_system_prompt: !@gaia_projection.nil?,
               has_routing_hint:  advisory.key?(:routing_hint)
             )
-          rescue IOError, SystemCallError, Timeout::Error, RuntimeError, EncodingError => e
+          rescue IOError, SystemCallError, RuntimeError, EncodingError => e
             @gaia_projection = nil
             @warnings << 'GAIA advisory unavailable'
             handle_exception(e, level: :warn, operation: 'llm.pipeline.steps.gaia_advisory')
@@ -159,7 +158,7 @@ module Legion
               conversation_id: @human_conversation_id, exchange_id: @human_exchange_id,
               context_key: @gaia_projection.fetch(:context_key)
             ) == true
-          rescue IOError, SystemCallError, Timeout::Error, RuntimeError => e
+          rescue IOError, SystemCallError, RuntimeError => e
             handle_exception(e, level: :warn, operation: 'llm.pipeline.steps.gaia_advisory.current')
             false
           end

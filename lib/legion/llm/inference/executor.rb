@@ -1210,7 +1210,7 @@ module Legion
             conversation_id: @human_conversation_id,
             exchange_id:     @human_exchange_id
           )
-        rescue IOError, SystemCallError, Timeout::Error, RuntimeError => e
+        rescue IOError, SystemCallError, RuntimeError => e
           handle_exception(e, level: :warn, operation: 'llm.pipeline.response_return.observe_pipeline')
         end
 
