@@ -24,7 +24,9 @@ module Legion
             @failure_accounted = true
             submitted = @submitted_attempts.to_i.positive?
             details = failure_details(error: error, submitted: submitted)
-            usage = reported_usage
+            accounting = submission_accounting
+            details[:context_accounting] = accounting[:context] if accounting
+            usage = accounting ? accounting[:tokens] : {}
             emit_failed_prompt(details: details, usage: usage) unless @audit_publication_started || Legion::LLM::Inference::Profile.skip?(@profile, :post_response)
             emit_failed_meter(details: details.merge(usage)) unless @meter_publication_started
             flush_deferred_tool_audits if submitted && @deferred_tool_audits.any?
@@ -46,23 +48,15 @@ module Legion
 
             # Provider exception messages and tool arguments may contain input.
             # Persist only the routing facts required for reconciliation.
-            attempts = @route_attempts.map { |attempt| attempt.slice(:provider, :provider_instance, :model, :operation, :dispatch_path, :status) }
+            attempts = @route_attempts.map { |attempt| attempt.slice(:provider, :provider_instance, :model, :tier, :operation, :dispatch_path, :status) }
+            # A later selection can fail the final context check before it
+            # reaches a provider. Attribute work only to actual submissions.
+            lane = @submission_lanes.fetch(@submitted_attempts)
             fields.merge(
-              provider: @resolved_provider, provider_instance: @resolved_instance, model_id: @resolved_model, tier: @resolved_tier,
+              provider: lane[:provider], provider_instance: lane[:provider_instance], model_id: lane[:model], tier: lane[:tier],
               dispatch_path: attempts.last&.dig(:dispatch_path), route_attempts: attempts.length, route_attempt_details: attempts,
               caller: @request.caller, identity: metering_identity, classification: @request.classification
             ).compact
-          end
-
-          def reported_usage
-            return {} unless @usage_by_submission
-
-            counts = {}
-            @usage_by_submission.each_value do |report|
-              report.each { |field, count| counts[field] = counts.fetch(field, 0) + count }
-            end
-            counts[:total_tokens] = counts[:input_tokens] + counts[:output_tokens] if counts.key?(:input_tokens) && counts.key?(:output_tokens)
-            counts
           end
 
           def emit_failed_prompt(details:, usage:)

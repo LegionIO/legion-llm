@@ -66,11 +66,12 @@ module Legion
           # Ledger column sources (official_record_writer reads these keys directly).
           routing = response.routing.is_a?(Hash) ? response.routing : {}
           event[:finish_reason] = finish_reason_value(response)
-          event[:provider_instance] = hash_value(routing, :instance)
-          event[:dispatch_path] = hash_value(routing, :tier)
+          attempts = Array(hash_value(routing, :route_attempts))
+          event[:provider_instance] = hash_value(attempts.last, :provider_instance) || hash_value(routing, :instance)
+          event[:dispatch_path] = hash_value(attempts.last, :dispatch_path) || hash_value(routing, :dispatch_path)
           event[:latency_ms] = hash_value(routing, :latency_ms)
-          event[:route_attempts] = Array(hash_value(routing, :route_attempts)).size
-          event[:route_attempt_details] = hash_value(routing, :route_attempts) if hash_value(routing, :route_attempts)
+          event[:route_attempts] = attempts.size
+          event[:route_attempt_details] = attempts unless attempts.empty?
           event[:escalation_chain] = hash_value(routing, :escalation_chain) if hash_value(routing, :escalation_chain)
           event[:request_content_hash] = request_digest
           event[:response_content_hash] = content_hash(msg_content)

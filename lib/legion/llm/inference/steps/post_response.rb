@@ -17,6 +17,7 @@ module Legion
             # The public envelope retains the client's request ID. Ledger
             # joins prompt, metering and tool events by execution instead.
             response = response.with(request_id: @execution_request_id) if @execution_request_id
+            response = audit_usage(response: response) if @submission_lanes
             log_step_debug(:post_response, :publish_audit, provider: @resolved_provider || 'none', model: @resolved_model || 'none')
 
             @audit_publication_started = true
@@ -47,6 +48,18 @@ module Legion
           end
 
           private
+
+          # The client and context-window estimates keep the terminal
+          # response. The two accounting publications share measured usage.
+          def audit_usage(response:)
+            accounting = submission_accounting
+            counts = accounting.fetch(:tokens)
+            aliases = { input: counts[:input_tokens], output: counts[:output_tokens], total: counts[:total_tokens] }.compact
+            context = (response.audit[:context_accounting] || {}).merge(accounting[:context])
+            cost = { estimated_usd: accounting[:cost_usd] }.compact
+            window = response.tokens.is_a?(Hash) ? response.tokens.slice(:context_window, :utilization, :headroom) : {}
+            response.with(tokens: window.merge(counts, aliases), cost: cost, audit: response.audit.merge(context_accounting: context))
+          end
 
           def extract_tokens
             usage_source = if @raw_response.respond_to?(:usage) && @raw_response.usage.respond_to?(:input_tokens)

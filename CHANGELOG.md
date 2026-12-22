@@ -1,5 +1,11 @@
 # Legion LLM Changelog
 
+## [0.16.73] - 2026-12-22
+
+### Fixed
+- Reconcile reported token counters separately for every submitted provider operation. Count repeated cumulative updates once and distinguish missing measurements from zero.
+- Join prompt audit and metering to the last submitted instance, tier and dispatch path. Keep complete execution totals and per-submission measurements available without assigning another provider's work to the terminal model.
+
 ## [0.16.72] - 2026-12-22
 
 ### Fixed

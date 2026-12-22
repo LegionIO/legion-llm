@@ -997,7 +997,7 @@ module Legion
           @extracted_tokens ||= extract_tokens
           input_tokens  = @extracted_tokens.respond_to?(:input_tokens)  ? @extracted_tokens.input_tokens.to_i  : 0
           output_tokens = @extracted_tokens.respond_to?(:output_tokens) ? @extracted_tokens.output_tokens.to_i : 0
-          tier = @audit.dig(:'routing:provider_selection', :data, :tier)
+          tier = @resolved_tier || @audit.dig(:'routing:provider_selection', :data, :tier)
           latency_ms = if @timestamps[:provider_start] && @timestamps[:provider_end]
                          ((@timestamps[:provider_end] - @timestamps[:provider_start]) * 1000).round
                        else
@@ -1009,11 +1009,24 @@ module Legion
                             0
                           end
           agent = request_agent_context
-          actual_cost = @audit.dig(:'provider:response', :data, :estimated_cost_usd)
-          cost_usd = actual_cost || estimate_cost(input_tokens, output_tokens)
+          accounting = submission_accounting
+          cost_usd = if accounting
+                       accounting[:cost_usd]
+                     else
+                       @audit.dig(:'provider:response', :data, :estimated_cost_usd) || estimate_cost(input_tokens, output_tokens)
+                     end
           log.debug("[pipeline][metering] action=build provider=#{@resolved_provider} model=#{@resolved_model} input=#{input_tokens} output=#{output_tokens}")
           capture_content = metering_capture_content?
-          event = Steps::Metering.build_event(
+          attempts = @route_attempts.map do |attempt|
+            attempt.slice(:provider, :provider_instance, :model, :tier, :operation, :dispatch_path, :status)
+          end
+          routing = {
+            provider_instance:     @resolved_instance,
+            dispatch_path:         attempts.last&.dig(:dispatch_path),
+            route_attempts:        attempts.size,
+            route_attempt_details: attempts
+          }
+          event = Legion::LLM::Inference::Steps::Metering.build_event(
             provider:           @resolved_provider,
             model_id:           @resolved_model,
             offering_id:        @resolved_offering_id,
@@ -1027,6 +1040,7 @@ module Legion
             input_tokens:       input_tokens,
             output_tokens:      output_tokens,
             thinking_tokens:    provider_thinking_tokens_for_accounting,
+            reported_usage:     accounting&.fetch(:tokens),
             latency_ms:         latency_ms,
             wall_clock_ms:      wall_clock_ms,
             cost_usd:           cost_usd,
@@ -1042,7 +1056,8 @@ module Legion
             messages:           capture_content ? @request.messages : nil,
             response_content:   capture_content ? extract_response_content : nil,
             response_thinking:  capture_content ? extract_thinking : nil,
-            context_accounting: finalize_context_accounting
+            context_accounting: finalize_context_accounting.merge(accounting ? accounting[:context] : {}),
+            **routing
           )
           @meter_publication_started = true
           Steps::Metering.publish_or_spool(event)
@@ -1120,13 +1135,6 @@ module Legion
         rescue StandardError => e
           handle_exception(e, level: :warn, handled: true, operation: 'llm.pipeline.estimate_cost')
           nil
-        end
-
-        def metering_model_id
-          metadata = @resolved_offering_metadata
-          return @resolved_model unless metadata.is_a?(Hash)
-
-          metadata[:canonical_model_alias] || metadata['canonical_model_alias'] || @resolved_model
         end
 
         def request_agent_context
@@ -1449,12 +1457,15 @@ module Legion
           routing_audit = @audit[:'routing:provider_selection']
           if routing_audit.is_a?(Hash) && routing_audit[:data].is_a?(Hash)
             routing[:strategy] = routing_audit[:data][:strategy]
-            routing[:tier]     = routing_audit[:data][:tier]
+            routing[:tier]   ||= routing_audit[:data][:tier]
           end
 
           routing[:escalated] = @escalation_history.size > 1
           routing[:escalation_chain] = @escalation_history if @escalation_history.any?
-          routing[:route_attempts] = @route_attempts.dup if @route_attempts.any?
+          if @route_attempts.any?
+            routing[:route_attempts] = @route_attempts.dup
+            routing[:dispatch_path] = @route_attempts.last[:dispatch_path]
+          end
 
           routing[:latency_ms] = ((@timestamps[:provider_end] - @timestamps[:provider_start]) * 1000).round if @timestamps[:provider_start] && @timestamps[:provider_end]
 

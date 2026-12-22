@@ -12,7 +12,7 @@
 <p align="center">
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg">
   <img alt="Ruby" src="https://img.shields.io/badge/ruby-3.4%2B-CC342D.svg">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.16.72-informational.svg">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.16.73-informational.svg">
   <img alt="Tests" src="https://img.shields.io/badge/tests-3200%2B%20examples%20·%200%20failures-success.svg">
   <img alt="RuboCop" src="https://img.shields.io/badge/rubocop-0%20offenses-success.svg">
 </p>
@@ -822,6 +822,16 @@ The input budget includes the injected system prompt. Each provider submission
 rechecks the final messages, tool definitions and output reservation against
 the selected context limit. Use `tool_choice: { mode: :none }` to omit optional
 tools. The same setting works on the native inference endpoint.
+
+### Provider usage and retries
+
+The client receives the terminal provider's usage. Prompt audits and metering
+include each actual submission in `context_accounting.usage_by_submission`.
+`reported_usage` adds the available measurements across the execution and
+`usage_complete` indicates whether every submission reported input and output.
+The top-level token counts cover the responding provider, instance and model.
+A mixed-provider request has no single-provider cost. A combined estimate is
+available in the accounting context only when every submission is priced.
 
 ### Routing and generation controls
 

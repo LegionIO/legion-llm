@@ -100,6 +100,15 @@ module Legion
 
         def mark_submission!
           @submitted_attempts = @submitted_attempts.to_i + 1
+          # A retry can move the request to another instance or model.
+          # Record the lane at submission even if it never reports usage.
+          @submission_accounting = nil
+          @submission_lanes ||= {}
+          @submission_lanes[@submitted_attempts] = {
+            provider: @resolved_provider, provider_instance: @resolved_instance,
+            model: @resolved_model, tier: @resolved_tier, pricing_model: metering_model_id
+          }.compact
+          @submitted_attempts
         end
 
         def observe_stream_usage(consumer:)
@@ -119,6 +128,72 @@ module Legion
 
           @usage_by_submission ||= {}
           (@usage_by_submission[@submitted_attempts] ||= {}).merge!(counters)
+        end
+
+        def metering_model_id
+          metadata = @resolved_offering_metadata
+          return @resolved_model unless metadata.is_a?(Hash)
+
+          metadata[:canonical_model_alias] || metadata['canonical_model_alias'] || @resolved_model
+        end
+
+        def submission_accounting
+          return unless @submission_lanes
+
+          @submission_accounting ||= reconcile_submissions
+        end
+
+        def reconcile_submissions
+          attempts = @submission_lanes.map do |number, lane|
+            tokens = @usage_by_submission&.fetch(number, nil)
+            path = @route_attempts[number - 1]&.fetch(:dispatch_path, nil)
+            row = lane.except(:pricing_model).merge(attempt_no: number, dispatch_path: path).compact
+            next row unless tokens
+
+            row.merge(tokens: tokens.dup, estimated_cost_usd: submission_cost(lane: lane, tokens: tokens)).compact
+          end
+          last = attempts.last.values_at(:provider, :provider_instance, :model)
+          terminal = attempts.select { |row| row.values_at(:provider, :provider_instance, :model) == last }
+          prices = attempts.filter_map { |row| row[:estimated_cost_usd] }
+          total_cost = prices.sum.round(6) if prices.size == attempts.size
+          context = {
+            usage_by_submission: attempts, reported_usage: reported_usage(submissions: attempts),
+            usage_complete: attempts.all? { |row| complete_usage?(tokens: row[:tokens]) },
+            estimated_cost_usd: total_cost
+          }.compact
+          # Ledger's flat metric identifies the responding lane. A mixed
+          # execution has no single provider to which its total can be billed.
+          { tokens: reported_usage(submissions: terminal), context: context, cost_usd: (total_cost if terminal.size == attempts.size) }
+        end
+
+        def complete_usage?(tokens:)
+          tokens&.key?(:input_tokens) && tokens.key?(:output_tokens)
+        end
+
+        def reported_usage(submissions:)
+          reports = submissions.filter_map { |row| row[:tokens] }
+          counts = {}
+          reports.each do |report|
+            report.each { |field, value| counts[field] = counts.fetch(field, 0) + value }
+          end
+          counts[:total_tokens] = counts[:input_tokens] + counts[:output_tokens] if reports.any? && reports.all? { |tokens| complete_usage?(tokens: tokens) }
+          counts
+        end
+
+        def submission_cost(lane:, tokens:)
+          return unless complete_usage?(tokens: tokens) && lane[:provider] && !lane[:pricing_model].to_s.empty?
+          return if tokens[:input_tokens].negative? || tokens[:output_tokens].negative?
+
+          actual = @audit.dig(:'provider:response', :data, :estimated_cost_usd) if @submission_lanes.one?
+          return actual if actual.is_a?(Numeric) && actual.real? && actual.finite? && actual >= 0
+
+          Legion::LLM::Metering::Pricing.estimate(
+            model_id: lane[:pricing_model], input_tokens: tokens[:input_tokens], output_tokens: tokens[:output_tokens],
+            configured_only: true
+          )
+        rescue ArgumentError, TypeError, RangeError => e
+          handle_exception(e, level: :warn, operation: :estimate_submission_cost)
+          nil
         end
 
         # A normalized provider outcome already has an attempt. A rejected
@@ -503,6 +578,7 @@ module Legion
           attempt = {
             provider:          @resolved_provider,
             provider_instance: @resolved_instance || :default,
+            tier:              @resolved_tier,
             model:             @resolved_model,
             offering_id:       @resolved_offering_id,
             operation:         operation,
