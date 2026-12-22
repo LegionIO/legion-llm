@@ -1,9 +1,7 @@
 # frozen_string_literal: true
 
 require_relative 'matrix_helper'
-require 'legion/apollo'
-require 'sequel'
-require 'sequel/extensions/migration'
+require_relative '../../../../support/isolated_apollo_archive'
 require 'timeout'
 require 'legion/llm/api/namespaces/native/inference'
 require 'legion/llm/api/namespaces/openai/conversations/items'
@@ -11,8 +9,9 @@ require 'legion/llm/api/namespaces/openai/conversations/items'
 RSpec.describe '[matrix] history replay and confirmed archival', type: :request do
   include Rack::Test::Methods
 
+  include_context 'isolated Apollo archive'
+
   let(:app) { MatrixHelper.app_class }
-  let(:db) { Sequel.sqlite }
   let(:conversation_id) { SecureRandom.uuid }
   let(:archive_intents) { {} }
   let(:confirmed_coverage) { [] }
@@ -29,17 +28,12 @@ RSpec.describe '[matrix] history replay and confirmed archival', type: :request 
   before do
     MatrixHelper.configure_for_fake!
     Legion::LLM::Inference::Conversation.reset!
-    Legion::Settings.register_library(:apollo, Legion::Apollo::Settings.default)
     Legion::Settings[:llm][:rag][:enabled] = false
     Legion::Settings[:llm][:context_curation][:enabled] = false
     Legion::Settings[:llm][:context_curation][:archive_dropped_turns] = false
     Legion::Settings[:llm][:context_curation][:target_context_tokens] = 1
     Legion::Settings[:llm][:context_curation][:archive_preserve_recent] = 2
     Legion::Settings[:llm][:conversation][:auto_compact] = false
-    allow(Legion::Apollo::Local).to receive(:started?).and_return(true)
-    allow(Legion::Apollo::Local).to receive(:db).and_return(db)
-    allow(Legion::Apollo::Local).to receive(:generate_embedding).and_return([nil, nil])
-    Sequel::Migrator.run(db, Legion::Apollo::Local::MIGRATION_PATH, table: :schema_migrations_apollo_local)
     allow(Legion::LLM::Inference::Conversation).to receive(:begin_archive).and_wrap_original do |original, **arguments|
       original.call(**arguments).tap { |intent| archive_intents[intent.operation_id] = intent }
     end
@@ -55,7 +49,6 @@ RSpec.describe '[matrix] history replay and confirmed archival', type: :request 
     Legion::LLM::Inference::Background.shutdown
     Legion::LLM::Inference::Background.start
     Legion::LLM::Inference::Conversation.reset!
-    db.disconnect
     MatrixHelper.restore_started_state!
   end
 
@@ -177,7 +170,7 @@ RSpec.describe '[matrix] history replay and confirmed archival', type: :request 
           history << { role: :assistant, content: text }
         end
         stored = Legion::LLM::Inference::Conversation.messages(conversation_id)
-        archives = db[:local_knowledge].order(:id).all
+        archives = archive_rows.order(:id).all
         expect(stored.map { |row| row.values_at(:role, :content) }).to eq(history.last(4).map { |row| row.values_at(:role, :content) })
         expect(archives.size).to eq(4)
         all_content = archives.map { |row| row[:content] } + stored.map { |row| row[:content] }
@@ -215,7 +208,7 @@ RSpec.describe '[matrix] history replay and confirmed archival', type: :request 
             history << { role: :assistant, content: text }
           end
           stored = Legion::LLM::Inference::Conversation.messages(conversation_id)
-          archive_text = db[:local_knowledge].order(:id).select_map(:content).join("\n")
+          archive_text = archive_rows.order(:id).select_map(:content).join("\n")
           combined = "#{archive_text}\n#{stored.map { |row| row[:content] }.join("\n")}"
           6.times { |index| expect(combined.scan("mixed-user-turn-#{index + 1}.").size).to eq(1) }
           expect(combined.scan('Hello there.').size).to eq(6)
@@ -253,7 +246,7 @@ RSpec.describe '[matrix] history replay and confirmed archival', type: :request 
         stored = Legion::LLM::Inference::Conversation.messages(conversation_id)
         expect(stored.map { |row| row.values_at(:role, :content) }).to eq(history.last(4).map { |row| row.values_at(:role, :content) })
         expect(confirmed_coverage.flatten).to eq(original_ids.first(original_ids.size - 2))
-        expect(db[:local_knowledge].count).to eq(1)
+        expect(archive_rows.count).to eq(1)
       end
     end
 
@@ -440,10 +433,10 @@ RSpec.describe '[matrix] history replay and confirmed archival', type: :request 
         expected_ids = receipt[:request_messages].map { |row| row[:id] } + [receipt[:assistant_message][:id]]
         expect(Legion::LLM::Inference::Conversation.messages(conversation_id).map { |row| row[:id] }).to include(*expected_ids)
         expect(Legion::LLM::Inference::Conversation.raw_messages(conversation_id)).to include(include(curation_marker: true))
-        expect(db[:local_knowledge].count).to eq(1)
-        expect(db[:local_knowledge].first[:content]).not_to include(appended[:content])
+        expect(archive_rows.count).to eq(1)
+        expect(archive_rows.first[:content]).not_to include(appended[:content])
         expect(Legion::LLM::Inference::Conversation.messages(conversation_id).last(2).map { |row| row[:id] }).to eq(follower_ids)
-        expect(db[:local_knowledge].first[:content]).not_to include('follower completes first')
+        expect(archive_rows.first[:content]).not_to include('follower completes first')
       ensure
         release << true if release
         follower.kill if follower&.alive?

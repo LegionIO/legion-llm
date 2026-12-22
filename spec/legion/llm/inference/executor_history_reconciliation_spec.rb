@@ -1,14 +1,13 @@
 # frozen_string_literal: true
 
 require_relative '../api/matrix/matrix_helper'
-require 'legion/apollo'
-require 'sequel'
-require 'sequel/extensions/migration'
+require_relative '../../../support/isolated_apollo_archive'
 require 'timeout'
 
 RSpec.describe Legion::LLM::Inference::Executor, 'history reconciliation' do
+  include_context 'isolated Apollo archive'
+
   let(:conversation_id) { SecureRandom.uuid }
-  let(:db) { Sequel.sqlite }
 
   before do
     MatrixHelper.configure_for_fake!
@@ -22,11 +21,6 @@ RSpec.describe Legion::LLM::Inference::Executor, 'history reconciliation' do
     Legion::Settings[:llm][:context_curation][:dedup_enabled] = false
     Legion::Settings[:llm][:context_curation][:superseded_eviction] = false
     Legion::Settings[:llm][:context_curation][:harness_noise_strip] = false
-    Legion::Settings.register_library(:apollo, Legion::Apollo::Settings.default)
-    allow(Legion::Apollo::Local).to receive(:started?).and_return(true)
-    allow(Legion::Apollo::Local).to receive(:db).and_return(db)
-    allow(Legion::Apollo::Local).to receive(:generate_embedding).and_return([nil, nil])
-    Sequel::Migrator.run(db, Legion::Apollo::Local::MIGRATION_PATH, table: :schema_migrations_apollo_local)
   end
 
   after do
@@ -35,7 +29,6 @@ RSpec.describe Legion::LLM::Inference::Executor, 'history reconciliation' do
     Legion::LLM::Inference::Conversation.reset!
     MatrixHelper.unregister_legion_tool!
     MatrixHelper.restore_started_state!
-    db.disconnect
   end
 
   def message(role:, content:, **attrs)
@@ -298,8 +291,8 @@ RSpec.describe Legion::LLM::Inference::Executor, 'history reconciliation' do
       retried = executor_for(messages: [message(role: :user, content: 'confirmation request')])
       retried.send(:step_context_load)
       expect(submissions).to all(eq(submissions.first))
-      expect(db[:local_knowledge].count).to eq(1)
-      expect(db[:local_knowledge].first[:content]).not_to include('concurrent pending tail', 'next server-managed request')
+      expect(archive_rows.count).to eq(1)
+      expect(archive_rows.first[:content]).not_to include('concurrent pending tail', 'next server-managed request')
       expect(stored_messages.map { |row| row[:id] }).not_to include(*initial_ids.first(2))
       expect(stored_messages.map { |row| row[:id] }).to include(*initial_ids.last(2))
       expect(stored_messages.map { |row| row[:content] }).to include('concurrent pending tail', 'next server-managed request', 'Hello there.')
@@ -329,7 +322,7 @@ RSpec.describe Legion::LLM::Inference::Executor, 'history reconciliation' do
     retrying.send(:step_context_load)
     expect(submissions.size).to eq(2)
     expect(submissions.last).to eq(submissions.first)
-    expect(db[:local_knowledge].count).to eq(1)
+    expect(archive_rows.count).to eq(1)
     expect(stored_messages.size).to eq(4)
     expect(stored_messages.map { |row| row[:content] }.join).to include('Earlier context summarized.')
     expect(stored_messages.map { |row| row[:id] } & compacted_ids).to eq([])
@@ -380,8 +373,8 @@ RSpec.describe Legion::LLM::Inference::Executor, 'history reconciliation' do
       expect(stored_messages.last(2).map { |row| row[:id] }).to eq(tail_ids)
       expect(stored_messages.map { |row| row[:id] } & original_ids).to eq([])
       expect(submissions).to all(eq(submissions.first))
-      expect(db[:local_knowledge].count).to eq(1)
-      expect(db[:local_knowledge].first[:content]).not_to include('pending-turn-', 'independent-summary-')
+      expect(archive_rows.count).to eq(1)
+      expect(archive_rows.first[:content]).not_to include('pending-turn-', 'independent-summary-')
       expect(Legion::LLM).to have_received(:chat_direct).exactly(4).times
     end
   end
@@ -394,7 +387,7 @@ RSpec.describe Legion::LLM::Inference::Executor, 'history reconciliation' do
     allow(executor).to receive(:record_history_archive).and_raise(IOError, 'bookkeeping failed')
     expect { executor.send(:step_context_load) }.to raise_error(IOError, 'bookkeeping failed')
     expect(stored_messages.map { |row| row[:id] }).to eq(original_ids.last(2))
-    expect(db[:local_knowledge].count).to eq(1)
+    expect(archive_rows.count).to eq(1)
     expect(Legion::Apollo::Local).not_to receive(:ingest)
     executor_for(messages: [message(role: :user, content: 'retry after bookkeeping failure')]).send(:step_context_load)
     expect(stored_messages.map { |row| row[:id] }).to eq(original_ids.last(2))
