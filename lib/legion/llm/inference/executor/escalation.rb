@@ -72,6 +72,7 @@ module Legion
           ensure
             @current_attempt_context = nil
             @native_tool_progress = nil
+            @tool_output_error = nil
           end
 
           # Run one selected attempt through the exact callable. Returns a Phase 1
@@ -190,6 +191,7 @@ module Legion
           ensure
             @current_attempt_context = nil
             @native_tool_progress = nil
+            @tool_output_error = nil
           end
 
           # Resolve the (router, attempt_context) pair for streaming dispatch.
@@ -386,8 +388,19 @@ module Legion
           #   (3) daemon/programming errors (NoMethodError/ArgumentError) — internal_error?
           # Provider-agnostic: matches on exception family, never on provider name.
           def non_provider_failure?(err)
+            return true if err.equal?(@tool_output_error)
+            return true if err.is_a?(Legion::LLM::PipelineError) && err.step == :tool_calls
+
             client_stream_error?(err) || sse_translation_error?(err) || internal_error?(err)
           end
+
+          def deliver_tool_event(**)
+            yield
+          rescue StandardError => e
+            @tool_output_error = e
+            raise
+          end
+          private :deliver_tool_event
 
           # SSOT v4 single engine (streaming). Preflight (Executor#stream_preflight!)
           # already selected + acquired the exact lane before SSE opened; this runs

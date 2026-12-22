@@ -1,5 +1,11 @@
 # Legion LLM Changelog
 
+## [0.16.77] - 2026-12-22
+
+### Fixed
+- Associate completed server tools with actual execution receipts. Reused IDs in later rounds can identify independent client work. Reject duplicate IDs in one round and withhold actions from incomplete provider output.
+- Stop delivery on failed tool callbacks and observers, preserving the original exception, completed work and audit records without retrying an action.
+
 ## [0.16.76] - 2026-12-22
 
 ### Fixed

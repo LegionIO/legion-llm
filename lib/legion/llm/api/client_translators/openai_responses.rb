@@ -503,7 +503,7 @@ module Legion
             end
 
             def on_server_tool_result(block_index:, tool_call_id:, result_text:, error: nil)
-              state = @pending_tool_calls.values.find { |call| call[:id] == tool_call_id }
+              state = @pending_tool_calls.values.reverse_each.find { |call| call[:server_tool] && call[:id] == tool_call_id }
               if state && state[:server_label]
                 item = mcp_item(id: state[:id], name: state[:name], arguments: state[:arguments_str],
                                 server_label: state[:server_label], result: result_text, error: error)
@@ -573,6 +573,7 @@ module Legion
               # Client function handoffs complete normally. Truncated or failed
               # turns use their documented terminal event and retain any earlier
               # completed server-tool items in the final output.
+              @output_items.reject! { |item| item[:type] == 'function_call' && item[:status] == 'in_progress' } unless terminal_state[:status] == 'completed'
               event_type = "response.#{terminal_state[:status]}"
               emit(event_type, {
                      type: event_type, sequence_number: next_seq,

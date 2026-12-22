@@ -636,9 +636,10 @@ module Legion
             return raw unless raw.to_s.empty?
           end
 
-          raw = result[:result] || result[:content] || result[:error] ||
-                result['result'] || result['content'] || result['error']
-          raw.is_a?(String) ? raw : Legion::JSON.dump(raw || {})
+          raw = result.values_at(:result, :content, :error, 'result', 'content', 'error').find { |value| !value.nil? }
+          return raw if raw.is_a?(String)
+
+          Legion::JSON.dump(raw.nil? ? {} : raw)
         end
 
         def execute_pre_provider_steps
@@ -776,11 +777,13 @@ module Legion
           Thread.current[:legion_current_tool_name] = tc_name
           Thread.current[:legion_current_tool_started_at] = started_at
 
-          @stream_observer&.server_tool_started(tool_call: typed_call)
-          @tool_event_handler&.call(
-            type: :tool_call, tool_call_id: tc_id, tool_name: tc_name,
-            arguments: tc_args, round: round, started_at: started_at
-          )
+          deliver_tool_event do
+            @stream_observer&.server_tool_started(tool_call: typed_call)
+            @tool_event_handler&.call(
+              type: :tool_call, tool_call_id: tc_id, tool_name: tc_name,
+              arguments: tc_args, round: round, started_at: started_at
+            )
+          end
         end
 
         def emit_tool_result_event(tool_result)
@@ -798,33 +801,40 @@ module Legion
           is_error = status.to_s == 'error' || (raw.is_a?(Hash) && (raw[:error] || raw['error']) ? true : false)
 
           completed_call = @pending_tool_history_mutex.synchronize do
-            entry = @pending_tool_history.find { |e| e[:tool_call_id] == tc_id && e[:result].nil? }
-            entry ||= @pending_tool_history[Thread.current[:legion_current_tool_history_index]]
-            if entry
-              entry[:result] = result_str.is_a?(String) ? result_str : result_str.to_s
-              entry[:error]  = is_error
-              if entry[:typed_call]
-                entry[:typed_call] = entry[:typed_call].with_result(
-                  result:      result_str,
-                  status:      is_error ? :error : :success,
-                  duration_ms: duration_ms,
-                  finished_at: finished_at
-                )
-              end
+            index = Thread.current[:legion_current_tool_history_index]
+            entry = if index
+                      @pending_tool_history[index]
+                    else
+                      @pending_tool_history.find { |e| e[:tool_call_id] == tc_id && e[:result].nil? }
+                    end
+            unless entry && entry[:tool_call_id] == tc_id && entry[:result].nil? && (!entry[:tool_name] || entry[:tool_name] == tc_name)
+              raise Legion::LLM::PipelineError.new('Tool result does not match a pending invocation', step: :tool_calls)
+            end
+
+            entry[:result] = result_str
+            entry[:error]  = is_error
+            if entry[:typed_call]
+              entry[:typed_call] = entry[:typed_call].with_result(
+                result:      result_str,
+                status:      is_error ? :error : :success,
+                duration_ms: duration_ms,
+                finished_at: finished_at
+              )
             end
           end
 
           log.debug("[pipeline][tool-result] action=emit id=#{tc_id} tool=#{tc_name} status=#{is_error ? :error : :success} duration_ms=#{duration_ms}")
           log.info("[pipeline][tool-result] id=#{tc_id} tool=#{tc_name} duration_ms=#{duration_ms}")
 
-          @tool_event_handler&.call(
-            type: :tool_result, tool_call_id: tc_id, tool_name: tc_name,
-            result: result_str[0, Legion::Settings[:llm][:compliance][:tool_audit_result_max_chars]], result_size: result_str.bytesize, status: is_error ? :error : :success,
-            started_at: started_at, finished_at: finished_at, duration_ms: duration_ms
-          )
-
           publish_tool_audit(tc_id, tc_name, result_str, is_error, duration_ms, started_at, finished_at)
-          @stream_observer&.server_tool_completed(tool_call: completed_call)
+          deliver_tool_event do
+            @tool_event_handler&.call(
+              type: :tool_result, tool_call_id: tc_id, tool_name: tc_name,
+              result: result_str[0, Legion::Settings[:llm][:compliance][:tool_audit_result_max_chars]], result_size: result_str.bytesize, status: is_error ? :error : :success,
+              started_at: started_at, finished_at: finished_at, duration_ms: duration_ms
+            )
+            @stream_observer&.server_tool_completed(tool_call: completed_call)
+          end
         end
 
         def publish_tool_audit(tc_id, tc_name, result_str, is_error, duration_ms, started_at, finished_at)
@@ -1626,118 +1636,22 @@ module Legion
           {}
         end
 
+        # Only the dispatcher can supply a server receipt. A later provider
+        # round can reuse an ID without inheriting an earlier call's outcome.
         def response_tool_calls
-          raw_tool_calls = @raw_response.respond_to?(:tool_calls) ? @raw_response.tool_calls : nil
-          current = raw_tool_calls&.any? ? build_response_tool_calls(raw_tool_calls) : []
-          # Earlier server rounds remain visible when the last round asks the
-          # client to execute a different tool. Execution IDs, not names, dedupe.
-          executed = @pending_tool_history.filter_map { |entry| entry[:typed_call] }
-                                          .select { |call| %i[special registry extension mcp].include?(call.source) && !call.result.nil? }
-          executed_ids = executed.map(&:id)
-          executed + current.reject { |call| executed_ids.include?(call.id) }
-        end
+          executed = @pending_tool_history.filter_map do |entry|
+            call = entry[:typed_call]
+            next unless call && %i[special registry extension mcp].include?(call.source)
+            next unless call.success? || call.error?
 
-        # G3: the response exit carries Canonical::ToolCall — one tool-call
-        # type from execution through the client edge. Every source fallback
-        # (response member, pending history, timeline) is the canonical
-        # dispatch-type enum, so the strict build validates clean.
-        def build_response_tool_calls(tool_calls)
-          tool_timeline = build_tool_timeline_index
-
-          # Track per-tool-name call order so each tool call maps to its timeline entry
-          call_index = Hash.new(0)
-
-          Array(tool_calls).map do |tool_call|
-            tc_id   = tool_call_field(tool_call, :id)
-            tc_name = tool_call_field(tool_call, :name)
-            tc_args = tool_call_field(tool_call, :arguments) || {}
-
-            call_index[tc_name] += 1
-            entry_key = call_index[tc_name] > 1 ? "#{tc_name}:#{call_index[tc_name]}" : tc_name
-            timeline_data = tool_timeline[entry_key] || tool_timeline[tc_name] || {}
-            pending_data = pending_tool_call_data(tc_id, tc_name)
-
-            # SSOT: executor resolves execution authority by tool NAME. The
-            # provider may omit source (vLLM/qwen does); pending_data carries
-            # source only if the tool loop already dispatched it; timeline_data
-            # carries source_type only for tools the step_tool_calls step ran.
-            # Final fallback: find_tool_source(tc_name) resolves from the
-            # request's tool map (builtin → :client via canonical_source_symbol).
-            source = canonical_source_symbol(
-              tool_call_field(tool_call, :source) || pending_data[:source] || timeline_data[:source_type] || find_tool_source(tc_name)
-            )
-
-            # A client handoff must never inherit a result from a server
-            # execution in a previous round.
-            client_pending = source == :client
-
-            Legion::Extensions::Llm::Canonical::ToolCall.build(
-              name:        tc_name,
-              id:          tc_id,
-              arguments:   tc_args,
-              exchange_id: tool_call_field(tool_call, :exchange_id) || pending_data[:exchange_id] || timeline_data[:exchange_id],
-              source:      source,
-              status:      client_pending ? nil : (tool_call_field(tool_call, :status) || pending_data[:status] || timeline_data[:status]),
-              duration_ms: tool_call_field(tool_call, :duration_ms) || pending_data[:duration_ms] || timeline_data[:duration_ms],
-              result:      client_pending ? nil : (tool_call_field(tool_call, :result) || pending_data[:result] || timeline_data[:result]),
-              error:       client_pending ? nil : (tool_call_field(tool_call, :error) || pending_data[:error]),
-              metadata:    (tool_call_field(tool_call, :metadata) || {}).merge(pending_data[:metadata] || {})
-            )
+            call
           end
-        end
+          return executed unless @raw_response.respond_to?(:tool_calls)
 
-        def pending_tool_call_data(tool_call_id, tool_name)
-          entry = @pending_tool_history&.find do |candidate|
-            candidate[:tool_call_id] == tool_call_id || candidate[:tool_name] == tool_name
+          pending = Array(@raw_response.tool_calls).select do |call|
+            call.source == :client && [nil, :pending].include?(call.status) && call.result.nil? && call.error.nil?
           end
-          return {} unless entry
-
-          typed_call = entry[:typed_call]
-          {
-            exchange_id: typed_call&.exchange_id,
-            source:      typed_call&.source,
-            status:      typed_call&.status,
-            duration_ms: typed_call&.duration_ms,
-            result:      typed_call&.result || entry[:result],
-            error:       typed_call&.error || (entry[:result] if entry[:error]),
-            metadata:    typed_call&.metadata
-          }.compact
-        end
-
-        # Reconstruct per-tool execution facts for the response exit. The
-        # timeline carries the canonical dispatch-type enum under :source_type
-        # (G3 — the response exit is canonical); the display string
-        # (describe_tool_source) stays under :source for the native SSE surface.
-        # A :passthrough dispatcher status means "not executed by the daemon"
-        # and maps to nil (no canonical execution state), never to a
-        # fabricated :success.
-        def build_tool_timeline_index
-          index = {}
-          call_counts = Hash.new(0)
-          @timeline.events.each do |event|
-            key = event[:key]
-            data = event[:data] || {}
-
-            if key&.start_with?('tool:execute:')
-              tool_name = key.sub('tool:execute:', '')
-              call_counts[tool_name] += 1
-              entry_key = call_counts[tool_name] > 1 ? "#{tool_name}:#{call_counts[tool_name]}" : tool_name
-              index[entry_key] = {
-                tool_name:   tool_name,
-                exchange_id: event[:exchange_id],
-                source_type: data[:source_type],
-                status:      data[:status] == :passthrough ? nil : data[:status],
-                duration_ms: event[:duration_ms]
-              }
-            elsif key&.start_with?('tool:result:')
-              tool_name = key.sub('tool:result:', '')
-              # Match result to the most recent execute entry for this tool
-              entry_key = (call_counts[tool_name] > 1 ? "#{tool_name}:#{call_counts[tool_name]}" : tool_name)
-              index[entry_key][:result] = data[:result] if index[entry_key]
-            end
-          end
-
-          index
+          executed + pending
         end
       end
     end

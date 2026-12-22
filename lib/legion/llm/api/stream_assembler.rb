@@ -152,6 +152,7 @@ module Legion
           @full_thinking = +''
           @full_thinking_signature = nil
           @open_tool_calls = {} # tool_call_id => { block_index:, name:, server_tool:, last_args_str: }
+          @completed_server_calls = {}.compare_by_identity
           @tool_call_ids_by_index = {}
           @latest_tool_call_id = nil
           @last_keep_alive_at = nil
@@ -224,6 +225,7 @@ module Legion
         def provider_round_started(client_tools: nil, **)
           @client_tool_names = client_tools&.map(&:name)
           @delivery_evidence.start_round!
+          @open_tool_calls.clear
           @tool_call_ids_by_index.clear
           @latest_tool_call_id = nil
         end
@@ -243,14 +245,18 @@ module Legion
         def server_tool_completed(tool_call:, **)
           raise ArgumentError, 'server tool events require Canonical::ToolCall' unless tool_call.is_a?(Legion::Extensions::Llm::Canonical::ToolCall)
           return unless server_tool_source?(tool_call.source)
-          raise ArgumentError, 'completed server tool event requires a result' if tool_call.result.nil?
+
+          result = tool_call.result.nil? ? tool_call.error : tool_call.result
+          raise ArgumentError, 'completed server tool event requires a result' if result.nil?
           raise StreamClosed if @closed
 
           start!
           close_text_block
           close_thinking_block
-          emit_terminal_tool_call(tool_call.to_h.merge(server_tool: true))
+          emit_terminal_tool_call(tool_call.to_h.merge(server_tool: true, result: result))
           raise StreamClosed if @closed
+
+          @completed_server_calls[tool_call] = true
         end
 
         # Close the SSE stream. No-ops on a closed stream (per R5).
@@ -695,12 +701,15 @@ module Legion
           tools = final_response.respond_to?(:tools) ? final_response.tools : nil
           return [] unless tools.respond_to?(:any?) && tools.any?
 
-          tools.map do |tc|
+          tools.filter_map do |tc|
+            next if @completed_server_calls.key?(tc)
+            next if tc.source == :client && (tc.success? || tc.error? || !tc.result.nil? || !tc.error.nil?)
+
             {
               id:          tc.id,
               name:        tc.name,
               arguments:   tc.arguments,
-              result:      tc.result,
+              result:      tc.result.nil? ? tc.error : tc.result,
               error:       tc.error,
               metadata:    tc.metadata,
               server_tool: server_tool_source?(tc.source)

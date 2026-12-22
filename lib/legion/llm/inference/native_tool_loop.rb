@@ -102,6 +102,8 @@ module Legion
           while round <= max_rounds
             @native_tool_loop_round = round
             result = dispatch_provider_request(capability: :chat, operation: :chat, messages: messages)
+            return incomplete_tool_result(result, messages) if incomplete_tool_stop?(result.stop_reason)
+
             tool_calls = extract_tool_calls(result)
             if tool_calls.empty?
               # Provider may have emitted tool arguments as plain text JSON
@@ -149,7 +151,7 @@ module Legion
               if repeated.any?
                 log.warn "[llm][native_tool_loop] action=repeated_tool_calls detected round=#{round} " \
                          "repeated=#{repeated.map(&:name).join(',')} total_calls=#{executed_calls.size}"
-                # Return failures + any client tools so the client can adapt.
+                # Preserve client handoffs without crediting skipped calls.
                 return client_passthrough_tool_loop_result(result, client_calls, round)
               end
 
@@ -180,10 +182,8 @@ module Legion
               end
             end
 
-            # If there are client passthrough tools, exit the loop and return them
-            # to the client for execution. client_passthrough_tool_loop_result
-            # merges LegionIO-executed tool calls (with results) alongside
-            # client tool calls (passthrough) in the result.
+            # The terminal provider result carries only client handoffs.
+            # Dispatcher receipts supply completed server calls at response exit.
             return client_passthrough_tool_loop_result(result, client_calls, round) if client_calls.any?
           end
         ensure
@@ -198,12 +198,9 @@ module Legion
 
           while round <= max_rounds
             @native_tool_loop_round = round
-            result = dispatch_provider_request(
-              capability:   :stream,
-              operation:    :chat,
-              messages:     messages,
-              stream_block: block
-            )
+            result = dispatch_tool_stream(messages: messages, &block)
+            return incomplete_tool_result(result, messages) if incomplete_tool_stop?(result.stop_reason)
+
             tool_calls = extract_tool_calls(result)
             if tool_calls.empty?
               tool_calls = maybe_synthesize_tool_call_from_content(result, round)
@@ -648,11 +645,76 @@ module Legion
           [name, Legion::JSON.load(Legion::JSON.dump(args))].freeze
         end
 
-        # G3: the loop's result is the canonical provider response — tool
-        # calls are the .tool_calls member (nil → empty array). The Hash-index
-        # fallback was the split-world seam.
+        # A failed or truncated provider round cannot authorize actions,
+        # including those synthesized from its text. Keep earlier receipts.
+        def incomplete_tool_stop?(reason)
+          %i[error max_tokens content_filter].include?(reason)
+        end
+
+        def incomplete_tool_result(result, messages)
+          @last_tool_loop_messages = messages
+          result.with(tool_calls: [])
+        end
+
+        # The provider accumulator can collapse two declarations under one
+        # ID. Inspect their wire indices before dispatch, while continuing
+        # to forward valid argument fragments immediately.
+        def dispatch_tool_stream(messages:, &block)
+          declarations = {}
+          ambiguous = false
+          interrupted = nil
+          consumer = lambda do |chunk|
+            next if ambiguous || interrupted
+            next block.call(chunk) unless chunk.is_a?(Legion::Extensions::Llm::Canonical::Chunk)
+
+            if chunk.error? || incomplete_tool_stop?(chunk.stop_reason)
+              interrupted = chunk.error? ? :error : chunk.stop_reason
+              block.call(chunk) unless chunk.tool_call_delta?
+            elsif conflicting_tool_fragment?(chunk, declarations)
+              ambiguous = true
+            else
+              block.call(chunk)
+            end
+          end
+          result = dispatch_provider_request(capability: :stream, operation: :chat, messages: messages, stream_block: consumer)
+          return result.with(stop_reason: interrupted) if interrupted
+          return result if incomplete_tool_stop?(result.stop_reason)
+
+          raise Legion::LLM::PipelineError.new('Ambiguous tool call ID in stream', step: :tool_calls) if ambiguous
+
+          result
+        end
+
+        def conflicting_tool_fragment?(chunk, declarations)
+          return false unless chunk.tool_call_delta? && chunk.tool_call
+
+          fragment = chunk.tool_call.to_h
+          id = fragment[:id] || fragment['id']
+          return false if id.nil?
+          return true unless id.is_a?(String) && !id.strip.empty?
+
+          name = fragment[:name] || fragment['name']
+          index = fragment[:index] || fragment['index'] || chunk.block_index
+          previous = declarations[id] ||= {}
+          return true if index && previous[:index] && index != previous[:index]
+          return true if name && previous[:name] && name != previous[:name]
+
+          previous[:name] ||= name
+          previous[:index] ||= index
+          false
+        end
+
+        # IDs belong to one provider round. Reuse in a later exchange is
+        # legal, but a duplicate in this batch has no unambiguous owner.
         def extract_tool_calls(result)
-          result.tool_calls.to_a
+          calls = result.tool_calls.to_a
+          ids = {}
+          calls.each do |call|
+            raise Legion::LLM::PipelineError.new('Invalid or duplicate tool call ID', step: :tool_calls) unless call.id.is_a?(String) && !call.id.strip.empty? && !ids.key?(call.id)
+
+            ids[call.id] = true
+          end
+          calls
         end
 
         def normalize_native_tool_calls(tool_calls)

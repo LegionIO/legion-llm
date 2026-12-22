@@ -12,7 +12,7 @@
 <p align="center">
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg">
   <img alt="Ruby" src="https://img.shields.io/badge/ruby-3.4%2B-CC342D.svg">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.16.76-informational.svg">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.16.77-informational.svg">
   <img alt="Tests" src="https://img.shields.io/badge/tests-3200%2B%20examples%20·%200%20failures-success.svg">
   <img alt="RuboCop" src="https://img.shields.io/badge/rubocop-0%20offenses-success.svg">
 </p>
@@ -862,6 +862,11 @@ encoded those words in big-endian order.
 Omitting `model` selects an eligible embedding provider independently from
 the chat default. An explicit model is honored unless overridden by
 `X-Legion-Model`. The provider, instance, tier and attempt headers also apply.
+
+A server tool result belongs to a particular execution. A matching name or
+an ID from another round cannot supply a missing result. The proxy rejects
+ambiguous IDs in one provider round. Interrupted or incomplete replies do
+not authorize a tool handoff.
 
 ### Routing and generation controls
 

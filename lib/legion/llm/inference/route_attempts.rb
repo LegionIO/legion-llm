@@ -28,7 +28,7 @@ module Legion
           raw_options = native_dispatch_options
           if stream_block && @stream_observer
             declared = raw_options.fetch(:tools, {}).values.select { |definition| client_passthrough_source?(definition.source) }
-            @stream_observer.provider_round_started(client_tools: declared)
+            deliver_tool_event { @stream_observer.provider_round_started(client_tools: declared) }
           end
           dispatch_messages, dispatch_options = if @current_attempt_context
                                                   project_dispatch_arguments(

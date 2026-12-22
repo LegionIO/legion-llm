@@ -2,6 +2,7 @@
 
 require_relative 'matrix_helper'
 require 'legion/llm/helper'
+require 'legion/llm/api/stream_assembler'
 
 RSpec.describe 'Stream consumer failures through the LLM helper' do
   let(:helper) { Object.new.extend(Legion::LLM::Helper) }
@@ -16,6 +17,47 @@ RSpec.describe 'Stream consumer failures through the LLM helper' do
   end
 
   after { MatrixHelper.restore_started_state! }
+
+  context 'when delivering server tool activity' do
+    before do
+      MatrixHelper.register_legion_tool!
+      allow(MatrixHelper::FakeLegionEcho).to receive(:call).and_call_original
+    end
+
+    after { MatrixHelper.unregister_legion_tool! }
+
+    %i[provider_round_started server_tool_started server_tool_completed tool_call tool_result].product([IOError, RuntimeError]).each do |stage, kind|
+      it "propagates #{stage} #{kind} once without resubmitting an action" do
+        failure = kind.new('delivery stopped')
+        request = Legion::LLM::Inference::Request.from_chat_args(message: 'list legionio tools', stream: true, maximum_attempts: 2)
+        executor = Legion::LLM::Inference::Executor.new(request)
+        lane = executor.stream_preflight!
+        observer = Legion::LLM::API::StreamAssembler.new(
+          emitter: double('events').as_null_object, request_id: request.id, model: MatrixHelper::FAKE_MODEL, initial_lane: lane
+        )
+        tools = Queue.new
+        allow(Legion::LLM::Audit).to receive(:emit_tools) { |event| tools << event }
+        if %i[tool_call tool_result].include?(stage)
+          executor.tool_event_handler = ->(event) { raise failure if event[:type] == stage }
+        else
+          expect(observer).to receive(stage).once.and_raise(failure)
+        end
+
+        lease = executor.instance_variable_get(:@preflight_lease)
+        expect do
+          FakeProvider.with_scenario(:server_tool_legion) { executor.call_stream(stream_observer: observer) { |_chunk| nil } }
+        end.to raise_error(kind) { |error| expect(error).to equal(failure) }
+        expect(lease).to be_released
+        expect(FakeProvider.calls.size).to eq(stage == :provider_round_started ? 0 : 1)
+        if %i[server_tool_completed tool_result].include?(stage)
+          expect(MatrixHelper::FakeLegionEcho).to have_received(:call).once
+          expect(tools.pop(timeout: 5).dig(:tool_call, :status)).to eq(:success)
+        else
+          expect(MatrixHelper::FakeLegionEcho).not_to have_received(:call)
+        end
+      end
+    end
+  end
 
   it 'releases the real preflight lease once when the first chunk is refused' do
     leases = []
