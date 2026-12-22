@@ -219,12 +219,12 @@ module Legion
 
           def on_server_tool_result(block_index:, tool_call_id:, result_text:, error: nil, **)
             emit_event({
-                         type:         'server_tool_result',
-                         block_index:  block_index,
-                         tool_call_id: tool_call_id,
-                         result:       result_text,
-                         error:        error
-                       }.compact)
+              type:         'server_tool_result',
+              block_index:  block_index,
+              tool_call_id: tool_call_id,
+              result:       result_text,
+              error:        error
+            }.compact)
           end
 
           def on_keep_alive
