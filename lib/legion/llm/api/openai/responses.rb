@@ -35,18 +35,14 @@ module Legion
               request_id = "resp_#{SecureRandom.hex(16)}"
 
               input = body[:input]
-              messages = case input
-                         when Array
-                           Responses.normalize_input_array(input)
-                         when String
-                           [{ role: 'user', content: input }]
-                         else
-                           halt 400, { 'Content-Type' => 'application/json' },
-                                Legion::JSON.dump({ error: { message: 'input is required (string or array)',
-                                                             type: 'invalid_request_error', code: nil } })
-                         end
+              unless input.is_a?(Array) || input.is_a?(String)
+                halt 400, { 'Content-Type' => 'application/json' },
+                     Legion::JSON.dump({ error: { message: 'input is required (string or array)',
+                                                  type: 'invalid_request_error', code: nil } })
+              end
 
-              messages = [{ role: 'system', content: body[:instructions].to_s }] + messages if body[:instructions]
+              translator = Legion::LLM::API::ClientTranslators::OpenAIResponses.new
+              system, messages = translator.build_system_and_messages(input: input, instructions: body[:instructions])
 
               model = body[:model] || Legion::Settings[:llm][:default_model] || 'default'
               streaming = body[:stream] == true
@@ -81,6 +77,7 @@ module Legion
                 history_mode:    history_mode,
                 id:              request_id,
                 messages:        messages,
+                system:          system,
                 tools:           tool_declarations,
                 caller:          effective_caller,
                 conversation_id: conversation,
@@ -163,48 +160,11 @@ module Legion
           end
 
           def self.normalize_input_array(input)
-            messages = []
-            pending_tool_calls = []
-
-            input.each do |item|
-              item = item.transform_keys(&:to_sym) if item.respond_to?(:transform_keys)
-              case item[:type]&.to_s
-              when 'function_call'
-                pending_tool_calls << {
-                  id:        item[:call_id] || item[:id],
-                  name:      item[:name].to_s,
-                  arguments: item[:arguments].is_a?(String) ? item[:arguments] : Legion::JSON.dump(item[:arguments] || {})
-                }
-              when 'function_call_output'
-                flush_pending_tool_calls(messages, pending_tool_calls)
-                messages << { role: 'tool', tool_call_id: item[:call_id], content: item[:output].to_s }
-              else
-                flush_pending_tool_calls(messages, pending_tool_calls)
-                role = item[:role]&.to_s
-                next unless role
-
-                role = 'system' if role == 'developer'
-
-                content = canonicalize_content_parts(item[:content])
-                content = content.to_s if content && !content.is_a?(Array)
-                messages << { role: role, content: content }.compact
-              end
-            end
-            flush_pending_tool_calls(messages, pending_tool_calls)
-            messages
+            Legion::LLM::API::ClientTranslators::OpenAIResponses.new.normalize_input_array(input: input)
           end
 
           def self.flush_pending_tool_calls(messages, pending)
-            return if pending.empty?
-
-            messages << {
-              role:       'assistant',
-              content:    '',
-              tool_calls: pending.map do |tc|
-                { id: tc[:id], type: 'function', function: { name: tc[:name], arguments: tc[:arguments] } }
-              end
-            }
-            pending.clear
+            Legion::LLM::API::ClientTranslators::OpenAIResponses.new.flush_pending_tool_calls(messages: messages, pending: pending)
           end
 
           def self.build_tool_declarations(tools)

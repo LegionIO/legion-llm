@@ -12,7 +12,7 @@
 <p align="center">
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg">
   <img alt="Ruby" src="https://img.shields.io/badge/ruby-3.4%2B-CC342D.svg">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.16.83-informational.svg">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.16.84-informational.svg">
   <img alt="Tests" src="https://img.shields.io/badge/tests-3200%2B%20examples%20·%200%20failures-success.svg">
   <img alt="RuboCop" src="https://img.shields.io/badge/rubocop-0%20offenses-success.svg">
 </p>
@@ -910,6 +910,14 @@ Client requests use Apollo’s global knowledge scope. A login identifier or
 conversation tag does not authorize a private database lookup. Existing
 process-bound retrieval remains available to internal work. GAIA guidance
 and scoped conversation state remain separate from general retrieval.
+
+Both Responses registrations accept a returned `function_call` item and its
+matching `function_call_output`. Replay each output with the original
+`call_id`. A replayed server result remains part of the history.
+
+The compatibility routes accept the same inline image forms as the current
+Chat and Messages APIs. Media and tool-result turns stay outside human
+observations. A later standalone user question remains eligible.
 
 ### Routing and generation controls
 

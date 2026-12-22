@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'legion/logging/helper'
+require 'legion/llm/api/client_translators/anthropic_messages'
 
 module Legion
   module LLM
@@ -78,36 +79,7 @@ module Legion
           end
 
           def self.normalize_user_message(content)
-            return [{ role: :user, content: content }] if content.is_a?(String)
-            return [{ role: :user, content: content.to_s }] unless content.is_a?(Array)
-
-            messages = []
-            text_parts = []
-
-            content.each do |block|
-              bs = block.respond_to?(:transform_keys) ? block.transform_keys(&:to_sym) : block
-              type = (bs[:type] || '').to_s
-              case type
-              when 'text'
-                text_parts << bs[:text].to_s
-              when 'tool_result'
-                if text_parts.any?
-                  messages << { role: :user, content: text_parts.join("\n\n") }
-                  text_parts = []
-                end
-                result_content = bs[:content]
-                messages << if result_content.is_a?(Array)
-                              { role: :tool, tool_call_id: bs[:tool_use_id], content: result_content }
-                            else
-                              { role: :tool, tool_call_id: bs[:tool_use_id], content: result_content.to_s }
-                            end
-              else
-                text_parts << bs.to_s
-              end
-            end
-
-            messages << { role: :user, content: text_parts.join } if text_parts.any?
-            messages.empty? ? [{ role: :user, content: '' }] : messages
+            Legion::LLM::API::ClientTranslators::AnthropicMessages.new.normalize_user_message(content: content)
           end
 
           def self.extract_text_content(content)

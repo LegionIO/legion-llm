@@ -31,6 +31,7 @@ module Legion
               log.debug("[llm][api][anthropic][messages] action=received request_id=#{request_id} model=#{body[:model]}")
 
               normalized = Legion::LLM::API::Translators::AnthropicRequest.normalize(body)
+              translator = Legion::LLM::API::ClientTranslators::AnthropicMessages.new
               streaming  = normalized[:stream] == true && request.preferred_type.to_s.include?('text/event-stream')
               log.debug("[llm][api][anthropic][messages] action=normalized stream=#{streaming} messages=#{normalized[:messages].size}")
 
@@ -48,7 +49,7 @@ module Legion
                 conversation_id: conversation,
                 metadata:        origin,
                 messages:        normalized[:messages],
-                system:          normalized[:system],
+                system:          translator.extract_system_text(normalized[:system]),
                 routing:         normalized[:routing],
                 tools:           Legion::LLM::API::Anthropic::Messages.build_tool_classes(tool_specs: normalized[:tools] || []),
                 caller:          server_caller,
@@ -70,7 +71,6 @@ module Legion
                         'X-Accel-Buffering' => 'no'
 
                 rendered = stream do |out|
-                  translator = Legion::LLM::API::ClientTranslators::AnthropicMessages.new
                   emitter = translator.events_emitter(out, request_id: message_id || request_id, model: model)
                   assembler = Legion::LLM::API::StreamAssembler.new(
                     emitter: emitter, request_id: request_id, model: model, initial_lane: preflight_lane || { id: 'unknown:pending' }

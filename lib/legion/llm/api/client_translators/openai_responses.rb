@@ -106,7 +106,7 @@ module Legion
             log.debug('[llm][client_translator][openai_responses] action=parse_request')
             body = symbolize(body)
 
-            system, messages = build_system_and_messages(body[:input], body[:instructions])
+            system, messages = build_system_and_messages(input: body[:input], instructions: body[:instructions])
             tools = build_tools(body[:tools])
             params = build_params(body)
             thinking = build_thinking(body[:reasoning])
@@ -645,9 +645,9 @@ module Legion
           # Anthropic translator does), NOT as a role:system message. Extract it
           # from top-level `instructions` and from any inline system/developer
           # input items, and return [system_string_or_nil, non_system_messages].
-          def build_system_and_messages(input, instructions)
+          def build_system_and_messages(input:, instructions: nil, **)
             raw = case input
-                  when Array  then normalize_input_array(input)
+                  when Array  then normalize_input_array(input: input)
                   when String then [{ role: 'user', content: input }]
                   else             []
                   end
@@ -677,7 +677,7 @@ module Legion
             [system.empty? ? nil : system, normalized]
           end
 
-          def normalize_input_array(input)
+          def normalize_input_array(input:, **)
             messages = []
             pending_tool_calls = []
 
@@ -685,7 +685,7 @@ module Legion
               item = symbolize(item)
               case item[:type].to_s
               when 'mcp_call'
-                flush_pending_tool_calls(messages, pending_tool_calls)
+                flush_pending_tool_calls(messages: messages, pending: pending_tool_calls)
                 append_mcp_history(messages, item)
               when 'image_generation_call'
                 raise Legion::LLM::Errors::InvalidRequest, 'Generated image history is not supported'
@@ -696,7 +696,7 @@ module Legion
                   arguments: item[:arguments].is_a?(String) ? item[:arguments] : Legion::JSON.dump(item[:arguments] || {})
                 }
               when 'function_call_output'
-                flush_pending_tool_calls(messages, pending_tool_calls)
+                flush_pending_tool_calls(messages: messages, pending: pending_tool_calls)
                 messages << { role: 'tool', tool_call_id: item[:call_id], content: item[:output].to_s }
               else
                 role = item[:role]&.to_s
@@ -715,11 +715,11 @@ module Legion
                 if role == 'assistant' && !pending_tool_calls.empty?
                   content = canonicalize_content_parts(item[:content])
                   content = content.to_s if content && !content.is_a?(Array)
-                  flush_pending_tool_calls(messages, pending_tool_calls, assistant_content: content)
+                  flush_pending_tool_calls(messages: messages, pending: pending_tool_calls, assistant_content: content)
                   next
                 end
 
-                flush_pending_tool_calls(messages, pending_tool_calls)
+                flush_pending_tool_calls(messages: messages, pending: pending_tool_calls)
                 next unless role
 
                 role = 'system' if role == 'developer'
@@ -739,7 +739,7 @@ module Legion
                 messages << { role: role, content: content }.compact
               end
             end
-            flush_pending_tool_calls(messages, pending_tool_calls)
+            flush_pending_tool_calls(messages: messages, pending: pending_tool_calls)
             messages
           end
 
@@ -750,7 +750,7 @@ module Legion
           # ToolCall(name: nil) — provider translators then drop the call,
           # leaving an orphan tool_result that Bedrock rejects with
           # "unexpected tool_use_id in tool_result".
-          def flush_pending_tool_calls(messages, pending, assistant_content: nil)
+          def flush_pending_tool_calls(messages:, pending:, assistant_content: nil, **)
             if pending.empty?
               # No pending calls but an assistant text turn wants flushing — emit it
               # so a trailing/standalone assistant message is never dropped.
@@ -781,6 +781,9 @@ module Legion
             end
             pending.clear
           end
+
+          # The compatibility route accepts these same Responses input items.
+          public :build_system_and_messages, :normalize_input_array, :flush_pending_tool_calls
 
           def append_mcp_history(messages, item)
             raise Legion::LLM::Errors::InvalidRequest, 'MCP history requires a completed result or error' if item[:output].nil? && item[:error].nil?

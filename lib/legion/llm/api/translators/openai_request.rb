@@ -77,8 +77,8 @@ module Legion
               block.respond_to?(:transform_keys) ? block.transform_keys(&:to_sym) : block
             end
 
-            has_non_text = normalized.any? { |b| b[:type].to_s != 'text' }
-            return normalized if has_non_text
+            has_non_text = normalized.any? { |part| !part.is_a?(Hash) || part[:type].to_s != 'text' }
+            return canonicalize_content_parts(normalized) if has_non_text
 
             normalized.filter_map do |b|
               b[:text] if b[:type].to_s == 'text'

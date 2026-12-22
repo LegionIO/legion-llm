@@ -1,5 +1,11 @@
 # Legion LLM Changelog
 
+## [0.16.84] - 2026-12-22
+
+### Fixed
+- Replay Responses function calls, tool results and completed MCP history through one canonical converter on both HTTP registrations. Keep parallel IDs and assistant text together.
+- Preserve inline images and ordered text in the legacy Chat and Messages routes, including images in tool results. Retain cache annotations on supported blocks and keep media outside human observations.
+
 ## [0.16.83] - 2026-12-22
 
 ### Fixed

@@ -523,7 +523,7 @@ module Legion
             when :assistant
               normalize_assistant_message(content)
             when :user
-              normalize_user_message(content)
+              normalize_user_message(content: content)
             else
               [{ role: role, content: extract_text_content(content) }]
             end
@@ -558,7 +558,7 @@ module Legion
             [msg]
           end
 
-          def normalize_user_message(content)
+          def normalize_user_message(content:, **)
             return [{ role: :user, content: content }] if content.is_a?(String)
             return [{ role: :user, content: content.to_s }] unless content.is_a?(Array)
 
@@ -585,6 +585,9 @@ module Legion
             messages << { role: :user, content: canonical_message_content(parts: parts) } unless parts.empty?
             messages.empty? ? [{ role: :user, content: '' }] : messages
           end
+
+          # Both registrations split mixed user/tool-result items at the same boundaries.
+          public :normalize_user_message
 
           # Both user images and tool-result images use the same source envelope.
           def anthropic_content_block(part:)
