@@ -380,7 +380,7 @@ module Legion
             log.info("[llm][api][openai][responses] action=stream_complete request_id=#{request_id} model=#{resolved_model}")
             return unless reply && function_calls.empty?
 
-            reply.legacy_stream_finished!(evidence: evidence, response: pipeline_response, executor: executor, response_id: request_id, env: env)
+            reply.legacy_stream_finished!(evidence: evidence, response: pipeline_response, executor: executor, response_id: request_id, env: env) { full_text }
           end
 
           def self.call_streaming_executor(executor, upstream_body: nil, &)

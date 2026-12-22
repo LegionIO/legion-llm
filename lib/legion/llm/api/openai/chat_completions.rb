@@ -134,7 +134,7 @@ module Legion
                   out << "data: [DONE]\n\n"
                   log.info('[llm][api][openai][chat_completions] action=stream_complete ' \
                            "request_id=#{request_id} model=#{final_model}")
-                  reply.legacy_stream_finished!(evidence: evidence, response: pipeline_response, executor: executor, response_id: done_chunk[:id], env: env) if tool_calls.empty?
+                  reply.legacy_stream_finished!(evidence: evidence, response: pipeline_response, executor: executor, response_id: done_chunk[:id], env: env) { full_text } if tool_calls.empty?
                 rescue StandardError => e
                   handle_exception(e, level: :error, handled: false,
                                    operation: 'llm.api.openai.chat_completions.stream',

@@ -94,7 +94,9 @@ module Legion
                     started_at:        request_started_at
                   )
                   if message_id && assembler.reply_rendered? && emitter.completed_response_id == message_id
-                    Legion::LLM::API::ResponseDelivery.rendered!(env: env, executor: executor, response_id: emitter.completed_response_id)
+                    Legion::LLM::API::ResponseDelivery.rendered!(env: env, executor: executor, response_id: emitter.completed_response_id) do
+                      assembler.safe_replay_snapshot[:emitted_text]
+                    end
                   end
                 rescue Legion::LLM::API::StreamAssembler::StreamClosed
                   # Client disconnected — assembler logged the disconnect; treat as cancellation (G10).

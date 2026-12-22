@@ -38,7 +38,8 @@ module Legion
 
             if @human_identity
               @gaia_projection = Legion::LLM::Inference::EnrichmentInjector.gaia_projection(
-                advisory: advisory, identity: @human_identity, conversation_id: @human_conversation_id, context_key: @human_observation[:context_key]
+                advisory: advisory, identity: @human_identity, conversation_id: @human_conversation_id,
+                context_key: @human_observation[:context_key], plain_text: @human_plain_text
               )
               if @gaia_projection && !gaia_guidance_current?
                 @gaia_projection = nil

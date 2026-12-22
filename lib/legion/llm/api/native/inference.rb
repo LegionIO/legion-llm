@@ -225,7 +225,7 @@ module Legion
                   )
                   if !stream_failed && terminal == stop_reason && %w[end_turn stop_sequence stop].include?(stop_reason) &&
                      tool_calls.empty? && !full_text.strip.empty?
-                    Legion::LLM::API::ResponseDelivery.rendered!(env: env, executor: executor, response_id: done_payload[:response_id])
+                    Legion::LLM::API::ResponseDelivery.rendered!(env: env, executor: executor, response_id: done_payload[:response_id]) { full_text }
                   end
                 rescue StandardError => e
                   handle_exception(e, level: :error, handled: false, operation: 'llm.api.inference.stream', request_id: request_id)
@@ -282,7 +282,7 @@ module Legion
                 )
                 json = json_response(payload, status_code: 200)
                 if %w[end_turn stop_sequence stop].include?(stop_reason) && tool_calls.empty? && !content.strip.empty?
-                  Legion::LLM::API::ResponseDelivery.rendered!(env: env, executor: executor, response_id: payload[:response_id])
+                  Legion::LLM::API::ResponseDelivery.rendered!(env: env, executor: executor, response_id: payload[:response_id]) { content }
                 end
                 Legion::LLM::API::ResponseDelivery.wrap(env: env, body: json)
               end

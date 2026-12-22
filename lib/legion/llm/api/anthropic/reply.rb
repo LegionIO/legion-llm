@@ -25,7 +25,9 @@ module Legion
             rendered = Legion::JSON.dump(body)
             if message_id && message_id == body[:id] && terminal?(response: response, stop_reason: body[:stop_reason]) &&
                body[:content].any? { |block| block[:type] == 'text' && !block[:text].to_s.strip.empty? }
-              Legion::LLM::API::ResponseDelivery.rendered!(env: env, executor: executor, response_id: body[:id])
+              Legion::LLM::API::ResponseDelivery.rendered!(env: env, executor: executor, response_id: body[:id]) do
+                body[:content].reverse_each.find { |block| block[:type] == 'text' }[:text]
+              end
             end
             Legion::LLM::API::ResponseDelivery.wrap(env: env, body: rendered)
           end
@@ -40,7 +42,9 @@ module Legion
             end
             return unless visible
 
-            Legion::LLM::API::ResponseDelivery.rendered!(env: env, executor: executor, response_id: message_id)
+            Legion::LLM::API::ResponseDelivery.rendered!(env: env, executor: executor, response_id: message_id) do
+              events.filter_map { |name, payload| payload.dig(:delta, :text) if name == 'content_block_delta' && payload.dig(:delta, :type) == 'text_delta' }.join
+            end
           end
 
           # The legacy renderer can show end_turn for an unrecognized stop.

@@ -1,5 +1,11 @@
 # Legion LLM Changelog
 
+## [0.16.64] - 2026-12-22
+
+### Fixed
+- Count an optional GAIA introduction, clarification or milestone only when the approved wording appears in the delivered assistant reply. Verify the final text in JSON and streamed replies across native inference, Chat Completions, Responses and Anthropic Messages.
+- Leave structured output requests unchanged. Keep the visibility check internal and send only matching adjustment IDs after the server completes the response.
+
 ## [0.16.63] - 2026-12-22
 
 ### Fixed

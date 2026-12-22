@@ -97,6 +97,20 @@ RSpec.describe Legion::LLM::API::ResponseDelivery do
     expect(recordings).to be_empty
   end
 
+  it 'accepts a single visible adjustment only when it is in the applied set' do
+    receipt[:applied][:visible_adjustment_ids] = ['unselected']
+    deliver_json
+    finish!
+    expect(recordings).to be_empty
+  end
+
+  it 'drops visible adjustment attribution if the response fails after rendering' do
+    receipt[:applied][:visible_adjustment_ids] = ['preference']
+    deliver_json
+    finish!(error: IOError.new('write failed'))
+    expect(recordings).to be_empty
+  end
+
   it 'does not infer a delivery from provider success or body closure alone' do
     rendered!
     body = wrap(body: json)

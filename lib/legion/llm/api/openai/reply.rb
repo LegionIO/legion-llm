@@ -30,20 +30,23 @@ module Legion
 
           def serialize(body:, response:, executor:, env:, **)
             json = Legion::JSON.dump(body)
-            Legion::LLM::API::ResponseDelivery.rendered!(env: env, executor: executor, response_id: body[:id]) if @eligible && visible?(body: body) && terminal?(response: response)
+            text = rendered_answer(body: body) if @eligible && terminal?(response: response)
+            Legion::LLM::API::ResponseDelivery.rendered!(env: env, executor: executor, response_id: body[:id]) { text } unless text.to_s.strip.empty?
             Legion::LLM::API::ResponseDelivery.wrap(env: env, body: json)
           end
 
           def stream_finished!(assembler:, emitter:, executor:, env:, **)
             return unless @eligible && assembler.reply_rendered? && emitter.completed_response_id
 
-            Legion::LLM::API::ResponseDelivery.rendered!(env: env, executor: executor, response_id: emitter.completed_response_id)
+            Legion::LLM::API::ResponseDelivery.rendered!(env: env, executor: executor, response_id: emitter.completed_response_id) do
+              assembler.safe_replay_snapshot[:emitted_text]
+            end
           end
 
-          def legacy_stream_finished!(evidence:, response:, executor:, response_id:, env:, **)
+          def legacy_stream_finished!(evidence:, response:, executor:, response_id:, env:, **, &)
             return unless @eligible && evidence.reply_rendered?(response: response)
 
-            Legion::LLM::API::ResponseDelivery.rendered!(env: env, executor: executor, response_id: response_id)
+            Legion::LLM::API::ResponseDelivery.rendered!(env: env, executor: executor, response_id: response_id, &)
           end
 
           private
@@ -52,20 +55,21 @@ module Legion
             %w[end_turn stop_sequence stop].include?(response.stop&.dig(:reason).to_s) && !extract_content_text(response.message).strip.empty?
           end
 
-          def visible?(body:)
+          def rendered_answer(body:)
             case body[:object]
             when 'chat.completion'
               choice = body[:choices].first
-              choice[:finish_reason] == 'stop' && !choice.dig(:message, :content).to_s.strip.empty?
+              choice.dig(:message, :content) if choice[:finish_reason] == 'stop'
             when 'response'
-              return false unless body[:status] == 'completed'
-              return false if body[:output].any? { |item| item[:type] == 'function_call' }
+              return unless body[:status] == 'completed'
+              return if body[:output].any? { |item| item[:type] == 'function_call' }
 
-              body[:output].any? do |item|
-                next unless item[:type] == 'message' && item[:role] == 'assistant' && item[:status] == 'completed'
-
-                item[:content].any? { |part| part[:type] == 'output_text' && !part[:text].to_s.strip.empty? }
+              message = body[:output].reverse_each.find do |item|
+                item[:type] == 'message' && item[:role] == 'assistant' && item[:status] == 'completed'
               end
+              return unless message
+
+              message[:content].reverse_each.find { |part| part[:type] == 'output_text' }&.dig(:text)
             end
           end
         end

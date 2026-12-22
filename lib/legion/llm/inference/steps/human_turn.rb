@@ -13,7 +13,7 @@ module Legion
         module HumanTurn
           include Legion::Logging::Helper
 
-          Origin = ::Data.define(:digest, :submission, :reply, :conversation, :screened)
+          Origin = ::Data.define(:digest, :submission, :reply, :conversation, :screened, :plain_text)
           private_constant :Origin
 
           NON_HUMAN_HEADERS = %w[HTTP_X_OPENAI_SUBAGENT HTTP_X_CLAUDE_CODE_AGENT_ID HTTP_X_CLAUDE_CODE_PARENT_AGENT_ID
@@ -50,10 +50,29 @@ module Legion
 
               { human_turn: Origin.new(digest: Digest::SHA256.hexdigest(text).freeze, submission: submission&.dup&.freeze,
                                        reply: reply&.dup&.freeze, conversation: conversation&.dup&.freeze,
-                                       screened: !defined?(Legion::Gaia.excluded_turn?).nil?) }
+                                       screened: !defined?(Legion::Gaia.excluded_turn?).nil?, plain_text: plain_text_reply?(body: body)) }
             end
 
             private
+
+            # Some dialects retain the output constraint only on the wire.
+            # Keep this as a veto even if translation omits the format.
+            def plain_text_reply?(body:)
+              return false if body[:schema] || body[:json_schema]
+
+              choice = body[:tool_choice]
+              choice = choice[:type] || choice[:mode] if choice.is_a?(Hash)
+              return false if choice && !%w[auto none].include?(choice.to_s)
+
+              formats = body.values_at(:response_format, :output_format)
+              %i[text output_config].each do |key|
+                next unless body[key]
+                return false unless body[key].is_a?(Hash)
+
+                formats << body[key][:format]
+              end
+              formats.compact.all? { |format| (format.is_a?(Hash) ? format[:type] : format).to_s == 'text' }
+            end
 
             # Codex repeats the thread ID as its client request ID. Its turn
             # ID can distinguish submissions within the same thread. It never
@@ -198,6 +217,7 @@ module Legion
             @human_identity = identity
             @human_message = message
             @human_project = project
+            @human_plain_text = origin.plain_text && @request.response_format.is_a?(Hash) && @request.response_format[:type].to_s == 'text'
           ensure
             outer&.each { |field, value| Thread.current[field] = value }
           end

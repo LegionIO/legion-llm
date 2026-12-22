@@ -18,10 +18,10 @@ module Legion
         class << self
           # Called only by the renderer of a completed visible assistant reply.
           # JSON is rendered before #each, while SSE is rendered during #each.
-          def rendered!(env:, executor:, response_id:, **)
+          def rendered!(env:, executor:, response_id:, **, &)
             return unless supported?(env: env)
 
-            receipt = executor.delivery_receipt
+            receipt = executor.delivery_receipt(&)
             return unless receipt
 
             delivery = env[ENV_KEY] ||= new(callbacks: env['rack.response_finished'])
@@ -92,6 +92,13 @@ module Legion
 
           ids = applied.slice(*APPLIED_IDS).transform_values { |values| values.uniq.map { |id| id.dup.freeze }.freeze }
           return if ids.values.all?(&:empty?)
+
+          if applied.key?(:visible_adjustment_ids)
+            visible = applied[:visible_adjustment_ids]
+            return unless visible.is_a?(Array) && visible.size == 1 && ids[:adjustment_ids].include?(visible.first)
+
+            ids[:visible_adjustment_ids] = [visible.first.dup.freeze].freeze
+          end
 
           details = scope.transform_values { |id| id.dup.freeze }.merge(ids, delivery_status: :sent).freeze
           candidate = { identity: receipt[:identity].dup.freeze, advisory_id: receipt[:advisory_id].dup.freeze, applied: details }.freeze

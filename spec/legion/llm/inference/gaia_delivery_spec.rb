@@ -113,6 +113,91 @@ RSpec.describe Legion::LLM::Inference::Executor, 'GAIA provider handoff', :ssot_
     )
   end
 
+  context 'when a selected notice would need to reach the reader' do
+    let(:request) { super().with(conversation_id: SecureRandom.uuid) }
+    let(:notice) { 'I can learn your working preferences. You can review or correct what I learn.' }
+    let(:answer) { "Review complete.\n#{notice}" }
+    let(:provider_response) { native_dispatch_result(content: answer) }
+
+    before do
+      stub_const('Legion::Gaia::VisibleGrowth::PROMPTS', { 'onboarding' => [notice] })
+      selected[:adjustment_ids] << 'notice'
+      selected[:adjustments] << { adjustment_id: 'notice', field: 'context', source: :mind, kind: 'onboarding', scope: 'project-a' }
+      advice[:partner_context_items] << { id: 'notice', text: notice, kind: 'onboarding' }
+    end
+
+    it 'preserves ordinary guidance when a notice is missing, partial, quoted or not the final line' do
+      response = executor.call
+      expect(response.message[:content]).to eq(answer)
+      expect(provider_messages.first.first.text.scan(notice).size).to eq(1)
+      expect(executor.delivery_receipt[:applied][:adjustment_ids]).to eq(%w[prompt preference context])
+      ['', notice.chop, "> #{notice}", "#{notice}\nAnother answer"].each do |rendered|
+        receipt = executor.delivery_receipt { rendered }
+        expect(receipt[:applied][:adjustment_ids]).to eq(%w[prompt preference context])
+        expect(receipt[:applied]).not_to have_key(:visible_adjustment_ids)
+      end
+      receipt = executor.delivery_receipt { answer }
+      expect(receipt[:applied]).to include(adjustment_ids: %w[prompt preference context notice], visible_adjustment_ids: ['notice'])
+      expect(receipt.inspect).not_to include(notice)
+    end
+
+    it 'does not promote the notice when a host cannot supply approved wording' do
+      hide_const('Legion::Gaia::VisibleGrowth::PROMPTS')
+      executor.call
+      expect(provider_messages.first.first.text).not_to include(notice)
+      expect(executor.delivery_receipt { answer }[:applied][:adjustment_ids]).not_to include('notice')
+    end
+
+    it 'cannot promote an unrelated answer even if the renderer supplies the exact notice' do
+      allow(self).to receive(:provider_response).and_return(native_dispatch_result(content: 'Review complete.'))
+      response = executor.call
+      expect(response.message[:content]).to eq('Review complete.')
+      expect(executor.delivery_receipt { answer }[:applied][:adjustment_ids]).not_to include('notice')
+    end
+
+    it 'requires an exact graduation notice and the matching kind' do
+      selection = selected[:adjustments].last
+      item = advice[:partner_context_items].last
+      milestone = 'I have more experience working with you now. You can still correct my assumptions.'
+      stub_const('Legion::Gaia::VisibleGrowth::PROMPTS', { 'graduation' => [milestone] })
+      selection[:kind] = 'graduation'
+      item.merge!(kind: 'graduation', text: milestone)
+      allow(self).to receive(:provider_response).and_return(native_dispatch_result(content: milestone))
+      executor.call
+      expect(executor.delivery_receipt { milestone }[:applied][:visible_adjustment_ids]).to eq(['notice'])
+      expect(executor.delivery_receipt { notice }[:applied]).not_to have_key(:visible_adjustment_ids)
+    end
+
+    it 'omits unapproved text, even for an otherwise valid selection' do
+      advice[:partner_context_items].last[:text] = 'A private claim.'
+      executor.call
+      expect(provider_messages.first.first.text).not_to include('A private claim.', notice)
+      expect(executor.delivery_receipt { answer }[:applied][:adjustment_ids]).not_to include('notice')
+    end
+
+    it 'does not accept a selection for another scope or source' do
+      selected[:adjustments].last.merge!(scope: 'another', source: :imported)
+      executor.call
+      expect(provider_messages.first.first.text).not_to include(notice)
+      expect(executor.delivery_receipt { answer }[:applied][:adjustment_ids]).not_to include('notice')
+    end
+
+    [{ response_format: { type: 'json_object' } }, { text: { format: { type: 'json_schema' } } },
+     { output_config: { format: { type: 'json_schema' } } }, { output_format: { type: 'json_schema' } }, { tool_choice: 'required' }].each do |format|
+      it "excludes optional prose when #{format.keys.first} constrains the reply" do
+        marker = Legion::LLM::Inference::Steps::HumanTurn.origin(
+          body: format.merge(request_id: 'submission-a', conversation_id: 'conversation-a'), env: {}, current: terminal
+        )
+        constrained = described_class.new(request.with(metadata: marker))
+        constrained.call
+        text = provider_messages.first.first.text
+        expect(text).to include('Lead with the highest risk.')
+        expect(text).not_to include(notice)
+        expect(constrained.delivery_receipt { answer }[:applied][:adjustment_ids]).not_to include('notice')
+      end
+    end
+  end
+
   it 'does not count streaming preflight and sends the enrichment once' do
     stream = described_class.new(request.with(stream: true))
     stream.stream_preflight!

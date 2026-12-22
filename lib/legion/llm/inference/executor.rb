@@ -43,10 +43,32 @@ module Legion
         # principal, scoped selection or its source IDs in an inference response.
         def delivery_receipt(**)
           return unless @delivery_receipt
-          return @delivery_receipt if gaia_guidance_current?
 
-          @delivery_receipt = nil
+          unless gaia_guidance_current?
+            @delivery_receipt = nil
+            return
+          end
+
+          prompt = @gaia_projection[:visible_prompt]
+          return @delivery_receipt unless prompt
+
+          # The provider's final answer and the client's renderer must agree.
+          # The response body owner checks the write separately. No answer
+          # text or renderer block is kept on the receipt.
+          applied = @delivery_receipt.fetch(:applied)
+          if block_given? && final_line?(text: @raw_response.text, line: prompt[:text]) && final_line?(text: yield, line: prompt[:text])
+            visible = [prompt.fetch(:id)].freeze
+            matched = applied.merge(adjustment_ids: (applied[:adjustment_ids] | visible).freeze, visible_adjustment_ids: visible)
+            return @delivery_receipt.merge(applied: matched.freeze).freeze
+          end
+
+          @delivery_receipt if applied.values_at(:adjustment_ids, :behavioral_synapse_ids, :trace_ids).any?(&:any?)
         end
+
+        def final_line?(text:, line:)
+          text.is_a?(String) && text.valid_encoding? && text.chomp.rpartition("\n").last == line
+        end
+        private :final_line?
 
         def context_accounting
           @context_accounting ||= ContextAccounting.empty
