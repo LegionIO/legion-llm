@@ -2,6 +2,7 @@
 
 require 'legion/logging/helper'
 require 'legion/llm/api/namespaces/helpers'
+require 'legion/llm/api/openai/embeddings'
 require 'legion/llm/api/translators/openai_response'
 
 module Legion
@@ -19,44 +20,16 @@ module Legion
                 require_llm!
                 body  = parse_request_body
                 input = body[:input]
-                model = body[:model] || Legion::Settings[:llm][:default_model]
 
                 if input.nil? || (input.respond_to?(:empty?) && input.empty?)
                   return openai_error('input is required', type: 'invalid_request_error',
                                                           param: 'input', code: nil, status_code: 400)
                 end
 
-                encoding_format = body[:encoding_format].to_s
-
-                # One entry per input item, input order preserved (N -> N). A
-                # single string goes through the same result-hash shape as a
-                # batch so the response shaping below is one code path.
-                if input.is_a?(Array)
-                  embed_results = Legion::LLM.embed_batch(input, model: model)
-                  log.info("[llm][api][namespaces][openai][embeddings] action=accepted model=#{model} input_count=#{input.size}")
-                else
-                  embed_results = [Legion::LLM.embed(input, model: model)]
-                  log.info("[llm][api][namespaces][openai][embeddings] action=accepted model=#{model} input_length=#{input.to_s.length}")
-                end
-
-                # Call::Embeddings owns the selected identity for every result,
-                # including cache hits and batches. The incoming name may be an
-                # auto-routing alias and must not replace that attribution.
-                first_result = embed_results.first
+                first_result, response_body = Legion::LLM::API::OpenAI::Embeddings.response(body: body, env: env)
                 selected_model = first_result.fetch(:model)
-                entries = embed_results.map { |result| { vector: result.fetch(:vector), tokens: result[:tokens] } }
-
-                response_body = Legion::LLM::API::Translators::OpenAIResponse.format_embeddings(
-                  entries, model: selected_model, input_texts: input, encoding_format: encoding_format
-                )
-
-                # The embed result hash carries the selected lane's attribution
-                # (provider/instance/model) at the top level — flat-hash path.
-                # Every batch entry shares the one selected lane, so entry 0
-                # attributes the whole response.
                 set_routing_response_headers(routing: first_result)
-
-                log.info("[llm][api][namespaces][openai][embeddings] action=complete model=#{selected_model} entries=#{entries.size} dims=#{entries.first[:vector].size}")
+                log.info("[llm][api][namespaces][openai][embeddings] action=complete model=#{selected_model} entries=#{response_body[:data].size}")
 
                 Legion::LLM::Audit.emit_prompt(
                   request_id:   SecureRandom.uuid,
@@ -69,6 +42,10 @@ module Legion
 
                 content_type :json
                 Legion::JSON.dump(response_body)
+              rescue Legion::LLM::Errors::InvalidHeader => e
+                translate_invalid_header(e, operation: 'llm.api.namespaces.openai.embeddings.invalid_header')
+              rescue Legion::LLM::Errors::InvalidRequest => e
+                translate_invalid_request(e, dialect: :openai, operation: 'llm.api.namespaces.openai.embeddings.invalid_request')
               rescue Legion::LLM::AuthError => e
                 handle_exception(e, level: :error, handled: true, operation: 'llm.api.namespaces.openai.embeddings.auth')
                 openai_error(e.message, type: 'authentication_error', status_code: 401)

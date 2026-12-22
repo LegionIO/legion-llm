@@ -142,11 +142,9 @@ RSpec.describe '[matrix] POST /v1/embeddings x SSOT v3 native Embedding callable
     encoded = entry[:embedding]
     expect(encoded).to be_a(String), "encoding_format=base64 must yield a String, got #{encoded.class}"
 
-    # Decode (raises on invalid base64) and compare BYTE-exact with the
-    # float form's vector packed as little-endian float32.
     raw = encoded.unpack1('m0')
     float_vector = float_body[:data].first[:embedding]
-    expect(raw).to eq(float_vector.pack('g*'))
+    expect(raw.unpack('e*')).to match(float_vector.map { |number| be_within(1e-7).of(number) })
 
     # Default form stays raw floats (unchanged behavior).
     expect(float_vector).to eq(fake_vector_for(input))

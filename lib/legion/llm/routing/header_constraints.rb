@@ -82,8 +82,9 @@ module Legion
           normalized = value.dup.force_encoding(Encoding::UTF_8)
           return normalized if normalized.valid_encoding?
 
+          # An invalid byte string cannot be included in the JSON error.
           raise Legion::LLM::Errors::InvalidHeader.new(
-            header: header, got: value, valid: [],
+            header: header, got: nil, valid: [],
             message: "#{header} value must be valid UTF-8"
           )
         end

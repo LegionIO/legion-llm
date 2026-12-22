@@ -1,5 +1,14 @@
 # Legion LLM Changelog
 
+## [0.16.76] - 2026-12-22
+
+### Fixed
+- Validate input encoding before dispatch, preserve complete Unicode characters in binary-tagged UTF-8 and use the same task prefixes for dispatch and result identity.
+- Validate vector width against the selected offering. Reject cached aggregates with different chunk counts and separate provider-selected widths from explicit dimensions.
+- Pass requested dimensions and complete ordered batches through both OpenAI-compatible embedding routes.
+- Honor all five routing headers for embeddings and keep omitted models independent from chat defaults.
+- Reject unsupported token ID arrays and invalid encoding formats before dispatch. Correct base64 embeddings to little-endian float32 while retaining the original numeric array format.
+
 ## [0.16.75] - 2026-12-22
 
 ### Fixed

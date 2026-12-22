@@ -12,7 +12,7 @@
 <p align="center">
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg">
   <img alt="Ruby" src="https://img.shields.io/badge/ruby-3.4%2B-CC342D.svg">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.16.75-informational.svg">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.16.76-informational.svg">
   <img alt="Tests" src="https://img.shields.io/badge/tests-3200%2B%20examples%20·%200%20failures-success.svg">
   <img alt="RuboCop" src="https://img.shields.io/badge/rubocop-0%20offenses-success.svg">
 </p>
@@ -848,6 +848,20 @@ reply = llm_chat(message: "Summarize the report", max_tokens: 256) do |chunk|
 end
 summary = reply.message.fetch(:content)
 ```
+
+Embedding requests validate input before contacting the provider. A valid
+binary-tagged UTF-8 string is read as UTF-8 without changing the caller's
+string. The selected offering's supported vector widths apply to both fresh
+results and cache hits. Both embedding routes accept an optional positive
+`dimensions` value and keep duplicate batch items in their original positions.
+Supply `input` as a nonempty string or an array of nonempty strings. This
+implementation is text-only. Token ID arrays and mixed or malformed batches
+return HTTP 400 before dispatch. The default `encoding_format` is `float`.
+For `base64`, decode little-endian float32 words. Versions before 0.16.76
+encoded those words in big-endian order.
+Omitting `model` selects an eligible embedding provider independently from
+the chat default. An explicit model is honored unless overridden by
+`X-Legion-Model`. The provider, instance, tier and attempt headers also apply.
 
 ### Routing and generation controls
 

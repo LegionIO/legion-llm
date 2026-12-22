@@ -174,13 +174,10 @@ module Legion
             }
           end
 
-          # OpenAI encoding_format: 'base64' — the vector as one base64 string of
-          # little-endian float32 words ('g' is little-endian). pack('g*')
-          # yields the binary words; base64-ENCODING that binary is
-          # [binary].pack('m0') (m0 = base64 without line breaks; unpack1('m0')
-          # would DECODE, and String has no #pack).
+          # OpenAI-compatible float32 words in little-endian byte order,
+          # encoded without line breaks.
           def base64_float32_vector(vector)
-            [vector.pack('g*')].pack('m0')
+            [vector.pack('e*')].pack('m0')
           end
 
           def format_model_object(id, created: nil, owned_by: 'legion', limits: nil)
