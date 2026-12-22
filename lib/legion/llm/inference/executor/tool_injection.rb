@@ -15,8 +15,9 @@ module Legion
           include Legion::LLM::Inference::RegistryTools
 
           def native_dispatch_options
-            withdrawn = @gaia_projection && !gaia_guidance_current?
+            withdrawn = @gaia_advisory_reference && !gaia_guidance_current?
             if withdrawn
+              @gaia_advisory_reference = nil
               @gaia_projection = nil
               @gaia_injected_system = nil
               @cached_injected_system = nil

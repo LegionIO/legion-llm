@@ -241,7 +241,7 @@ module Legion
               @rendered.hexdigest
             end
 
-            def on_start(model:, request_id:, input_tokens:, &submitted_model)
+            def on_start(model:, request_id:, input_tokens:, **, &submitted_model)
               @submitted_model = submitted_model
               @model = model
               _ = request_id

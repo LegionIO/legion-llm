@@ -14,6 +14,7 @@ module Legion
           include Steps::Logging
 
           def step_gaia_advisory
+            @gaia_advisory_reference = nil
             @gaia_projection = nil
             @gaia_injected_system = nil
             @gaia_rendered = false
@@ -37,14 +38,16 @@ module Legion
             end
 
             if @human_identity
+              @gaia_advisory_reference = human_advisory_reference(advisory: advisory)
+              unless gaia_guidance_current?
+                @gaia_advisory_reference = nil
+                return
+              end
+
               @gaia_projection = Legion::LLM::Inference::EnrichmentInjector.gaia_projection(
                 advisory: advisory, identity: @human_identity, conversation_id: @human_conversation_id,
                 context_key: @human_observation[:context_key], plain_text: @human_plain_text
               )
-              if @gaia_projection && !gaia_guidance_current?
-                @gaia_projection = nil
-                return
-              end
             end
 
             # The audit and response receive operational hints only. Human guidance
@@ -86,6 +89,7 @@ module Legion
               has_routing_hint:  advisory.key?(:routing_hint)
             )
           rescue IOError, SystemCallError, RuntimeError, EncodingError => e
+            @gaia_advisory_reference = nil
             @gaia_projection = nil
             @warnings << 'GAIA advisory unavailable'
             handle_exception(e, level: :warn, operation: 'llm.pipeline.steps.gaia_advisory')
@@ -148,16 +152,30 @@ module Legion
             )
           end
 
+          # A proposal may select a deferred tool without supplying any
+          # prompt text. Bind it to the same admitted conversation and owner.
+          def human_advisory_reference(advisory:, **)
+            id = advisory[:advisory_id]
+            return unless id.is_a?(String) && !id.strip.empty?
+
+            selected = advisory[:selected]
+            return unless selected.nil? || selected.is_a?(Hash)
+
+            context = @human_observation.fetch(:context_key)
+            return if selected&.key?(:context_key) && selected[:context_key] != context
+
+            { advisory_id: id.dup.freeze, context_key: context.dup.freeze }.freeze
+          end
+
           # A streaming preflight, a provider retry and the final response can
           # be separated by a pause, a scope change or a revoked proposal.
           def gaia_guidance_current?
-            return false unless @gaia_projection && Legion::Settings[:llm][:gaia][:advisory_enabled] == true
+            return false unless @gaia_advisory_reference && Legion::Settings[:llm][:gaia][:advisory_enabled] == true
             return false unless defined?(Legion::Gaia.started?) && defined?(Legion::Gaia.advisory_current?) && Legion::Gaia.started?
 
             Legion::Gaia.advisory_current?(
-              advisory_id: @gaia_projection.fetch(:advisory_id), identity: @human_identity,
-              conversation_id: @human_conversation_id, exchange_id: @human_exchange_id,
-              context_key: @gaia_projection.fetch(:context_key)
+              **@gaia_advisory_reference, identity: @human_identity,
+                                          conversation_id: @human_conversation_id, exchange_id: @human_exchange_id
             ) == true
           rescue IOError, SystemCallError, RuntimeError => e
             handle_exception(e, level: :warn, operation: 'llm.pipeline.steps.gaia_advisory.current')

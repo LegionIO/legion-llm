@@ -150,7 +150,7 @@ module Legion
           #   Array of floats.
           # @param encoding_format [String] 'float' (default) emits raw floats;
           #   'base64' emits a base64 string of little-endian float32 words.
-          def format_embeddings(entries, model:, input_texts: nil, encoding_format: 'float', input_tokens: nil)
+          def format_embeddings(entries, model:, input_texts: nil, encoding_format: 'float', input_tokens: nil, **)
             base64 = encoding_format.to_s == 'base64'
             data = Array(entries).each_with_index.map do |entry, index|
               vector = entry.is_a?(Hash) ? (entry[:vector] || entry['vector']) : entry

@@ -1,5 +1,12 @@
 # Legion LLM Changelog
 
+## [0.16.83] - 2026-12-22
+
+### Fixed
+- Preserve native daemon instance pins, tier hints, attempt limits, history mode and output schemas. Reject conflicting controls and unsupported streaming before sending a request.
+- Limit general knowledge on client requests to global entries. Never apply the daemon’s private Apollo identity to an HTTP conversation or load an archive from an untrusted thread tag.
+- Recheck tool-only advisory authorization before submission and remove withdrawn selections and suppression hints without issuing a prompt receipt.
+
 ## [0.16.82] - 2026-12-22
 
 ### Fixed

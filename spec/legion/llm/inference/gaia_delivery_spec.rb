@@ -51,6 +51,7 @@ RSpec.describe Legion::LLM::Inference::Executor, 'GAIA provider handoff', :ssot_
     }
   end
   let(:provider_messages) { [] }
+  let(:provider_options) { [] }
   let(:provider_response) { native_dispatch_result(content: 'A visible answer.') }
   let(:context_size) { 200_000 }
 
@@ -68,8 +69,9 @@ RSpec.describe Legion::LLM::Inference::Executor, 'GAIA provider handoff', :ssot_
     ).and_return(true)
     allow(Legion::Gaia).to receive(:observe_from_pipeline)
     expect(Legion::Gaia).not_to receive(:record_response_applied)
-    responder = lambda do |_operation, args, _options, stream|
+    responder = lambda do |_operation, args, options, stream|
       provider_messages << args.first
+      provider_options << options
       stream&.call(Legion::Extensions::Llm::Canonical::Chunk.text_delta(delta: provider_response.text, request_id: request.id))
       provider_response
     end
@@ -231,6 +233,58 @@ RSpec.describe Legion::LLM::Inference::Executor, 'GAIA provider handoff', :ssot_
     expect(text).to include('Baseline.', 'Caller system.', 'Keep the original instruction.')
     expect(text).not_to include('Partner system guidance.', 'Lead with the highest risk.', 'The current task is a review.')
     expect(stream.delivery_receipt).to be_nil
+  end
+
+  context 'with an issued tool hint and no textual guidance' do
+    let(:advice) do
+      { advisory_id: 'advice-a', selected: { context_key: 'project-a' }, tool_hint: ['sample_deferred'],
+        suppress: ['sample_always'], routing_hint: { provider: 'vllm' }, context_window: { limit: 3 } }
+    end
+    let(:stream) { described_class.new(request.with(stream: true, tool_choice: { mode: :auto })) }
+
+    before do
+      entry = { extension: 'probe', runner: 'jobs', function: 'inspect' }
+      Legion::Settings::Extensions.register_tool('sample_deferred', entry.merge(deferred: true))
+      Legion::Settings::Extensions.register_tool('sample_always', entry.merge(deferred: false))
+    end
+
+    after do
+      Legion::Settings::Extensions.unregister_tool('sample_deferred')
+      Legion::Settings::Extensions.unregister_tool('sample_always')
+    end
+
+    def offered_tools
+      stream.call_stream { |_chunk| nil }
+      expect(stream.delivery_receipt).to be_nil
+      expect(provider_options.size).to eq(1)
+      expect(provider_messages.first.first.text).to include('Caller system.')
+      provider_options.first.fetch(:tools).values.map(&:name)
+    end
+
+    it 'applies valid operational hints without publishing a prompt receipt' do
+      stream.stream_preflight!
+      names = offered_tools
+      expect(names).to include('sample_deferred')
+      expect(names).not_to include('sample_always')
+    end
+
+    it 'withdraws the preflight catalog before submission if the binding is no longer current' do
+      stream.stream_preflight!
+      expect(stream.send(:native_dispatch_tools).keys.map(&:to_s)).to include('sample_deferred')
+      allow(Legion::Gaia).to receive(:advisory_current?).and_return(false)
+      names = offered_tools
+      expect(names).not_to include('sample_deferred')
+      expect(names).to include('sample_always')
+      expect(stream.enrichments.keys & %w[gaia:advisory gaia:routing_hint]).to be_empty
+    end
+
+    it 'rejects stale hints before preflight without applying suppression' do
+      allow(Legion::Gaia).to receive(:advisory_current?).and_return(false)
+      stream.stream_preflight!
+      names = offered_tools
+      expect(names).not_to include('sample_deferred')
+      expect(names).to include('sample_always')
+    end
   end
 
   it 'does not offer a receipt after the owner withdraws an already dispatched proposal' do

@@ -122,22 +122,57 @@ module Legion
           body[:conversation_id] = conversation_id if conversation_id
           body[:request_id]      = request_id      if request_id
           body[:in_reply_to]     = in_reply_to     if in_reply_to
-          body.merge!(controls.slice(:system, :tokens, :max_tokens, :max_output_tokens, :max_completion_tokens, :num_predict,
-                                     :generation, :temperature, :top_p, :top_k, :seed, :frequency_penalty, :presence_penalty,
-                                     :stop, :stop_sequences, :response_format, :tool_choice).compact)
-
-          response = http_post('/api/llm/inference', body, timeout: timeout)
-          interpret_inference_response(response)
-        rescue StandardError => e
-          handle_exception(e, level: :warn, operation: 'llm.daemon_client.inference', conversation_id: conversation_id)
-          mark_unhealthy
-          { status: :unavailable, error: e.message }
+          fields, limit = inference_controls(controls: controls, streaming: block_given?)
+          body.merge!(fields)
+          options = { timeout: timeout }
+          options[:maximum_attempts] = limit if limit
+          begin
+            response = http_post('/api/llm/inference', body, **options)
+            interpret_inference_response(response)
+          rescue StandardError => e
+            handle_exception(e, level: :warn, operation: 'llm.daemon_client.inference', conversation_id: conversation_id)
+            mark_unhealthy
+            { status: :unavailable, error: e.message }
+          end
         end
+
+        # Translate the documented native options into wire fields only.
+        # The daemon validates routing policy against its own snapshot.
+        def inference_controls(controls:, streaming:, **)
+          disabled = %i[routing routing_headers trusted_constraints routing_seed provider_pin model_pin instance_pin tier_pin stream_observer]
+          headers = controls[:headers]
+          raise ArgumentError, 'daemon inference supports non-streaming requests only' if streaming || controls[:stream] || controls[:streaming]
+          if controls.slice(*disabled).compact.any? || (headers.is_a?(Hash) && headers.keys.any? { |key| key.to_s.match?(/\A(?:HTTP_)?X[-_]LEGION[-_]/i) })
+            raise ArgumentError, 'use named inference controls instead of raw routing fields'
+          end
+
+          body = controls.slice(:system, :tokens, :max_tokens, :max_output_tokens, :max_completion_tokens, :num_predict,
+                                :generation, :temperature, :top_p, :top_k, :seed, :frequency_penalty, :presence_penalty,
+                                :stop, :stop_sequences, :response_format, :tool_choice, :schema, :json_schema,
+                                :history_mode, :idempotency_key, :tier).compact
+          raise ArgumentError, 'history_mode must be replay or delta' if body.key?(:history_mode) && !%w[replay delta].include?(body[:history_mode].to_s)
+
+          names = controls.values_at(:instance, :instance_id, :provider_instance).compact
+          unless names.empty?
+            raise ArgumentError, 'instance must be a nonempty name' unless names.all? { |name| name.is_a?(String) || name.is_a?(Symbol) }
+
+            instances = names.map { |name| name.to_s.strip }.uniq
+            raise ArgumentError, 'supply one nonempty instance' unless instances.one? && !instances.first.empty?
+
+            body[:instance] = instances.first
+          end
+
+          limits = controls.values_at(:maximum_attempts, :max_attempts).compact.uniq
+          raise ArgumentError, 'maximum_attempts must be one positive integer' unless limits.empty? || (limits.one? && limits.first.is_a?(Integer) && limits.first.positive?)
+
+          [body, limits.first]
+        end
+        private_class_method :inference_controls
 
         # Builds and sends a POST request with a JSON body.
         # Returns Net::HTTPResponse.
         # The optional timeout: keyword overrides the default read timeout.
-        def http_post(path, body, timeout: Legion::Settings[:llm][:daemon][:read_timeout])
+        def http_post(path, body, timeout: Legion::Settings[:llm][:daemon][:read_timeout], maximum_attempts: nil, **)
           uri     = URI.parse("#{daemon_url}#{path}")
           http    = Net::HTTP.new(uri.host, uri.port)
           http.use_ssl = (uri.scheme == 'https')
@@ -145,6 +180,7 @@ module Legion
           http.read_timeout = timeout
           request = Net::HTTP::Post.new(uri.request_uri)
           request['Content-Type'] = 'application/json'
+          request['X-Legion-Max-Attempts'] = maximum_attempts.to_s if maximum_attempts
           request.body = Legion::JSON.dump(body)
           http.request(request)
         end

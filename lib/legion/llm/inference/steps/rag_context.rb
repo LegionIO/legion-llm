@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'legion/logging/helper'
+require 'legion/llm/inference/profile'
 require 'legion/llm/content_hash'
 require_relative 'logging'
 
@@ -194,13 +195,14 @@ module Legion
                                              strategy: strategy)
             log_step_debug(:rag_context, :apollo_query, strategy: strategy, limit: limit, min_confidence: confidence)
 
-            general = apollo_retrieve_general(query: query, limit: limit, confidence: confidence)
-            if Legion::LLM::Inference::Conversation.history_key(request: @request).is_a?(Legion::LLM::Inference::Conversation::HistoryKey)
+            public_only = public_knowledge_only?
+            general = apollo_retrieve_general(query: query, limit: limit, confidence: confidence, public_only: public_only)
+            if public_only
               # A public thread tag cannot establish ownership. Even general
               # search can return an older conversation archive by similarity.
               log_step_debug(:rag_context, :history_skipped, reason: :owner_scope_unavailable)
               public_result = normalize_apollo_result(general)
-              entries = public_result[:entries].reject { |entry| conversation_archive?(entry: entry) }
+              entries = public_result[:entries].select { |entry| public_knowledge_entry?(entry: entry) }
               return merge_apollo_results(public_result.merge(entries: entries), limit: limit)
             end
 
@@ -208,9 +210,29 @@ module Legion
             merge_apollo_results(general, history, limit: limit)
           end
 
+          # The host supplies an opaque login ID. It does not bind the caller
+          # to an Apollo database principal. A real HTTP request always carries
+          # its server-built path, even when identity falls back to the daemon.
+          def public_knowledge_only?
+            caller = @request.caller
+            return false if caller.nil?
+            return true if caller.is_a?(Hash) && (caller.key?(:path) || caller.key?('path'))
+
+            %i[human external].include?(Legion::LLM::Inference::Profile.derive(caller))
+          end
+
+          def public_knowledge_entry?(entry:)
+            # Apollo normally enforces visibility before ranking and omits the
+            # scope in formatted results. Respect any stricter label retained.
+            scope = entry[:access_scope] || entry['access_scope']
+            return false unless scope.nil? || scope.to_s == 'global'
+
+            !conversation_archive?(entry: entry)
+          end
+
           def conversation_archive?(entry:)
             fields = entry.transform_keys(&:to_sym)
-            fields[:source_channel] == 'llm_context_curator' || fields[:content_type].to_s == 'conversation_turn' ||
+            fields[:source_channel].to_s == 'llm_context_curator' || fields[:content_type].to_s == 'conversation_turn' ||
               fields[:knowledge_domain].to_s == 'conversation_history' || fields[:domain].to_s == 'conversation_history' ||
               fields[:tags].to_s.include?('llm_conversation_history')
           end
@@ -230,15 +252,18 @@ module Legion
             result.merge(entries: filtered, count: filtered.size)
           end
 
-          def apollo_retrieve_general(query:, limit:, confidence:)
+          def apollo_retrieve_general(query:, limit:, confidence:, public_only:, **)
+            # Zero is Apollo's explicit global-only principal. Omitting it
+            # would adopt the process's private identity.
+            visibility = public_only ? { requesting_principal_id: 0 } : {}
             if defined?(::Legion::Extensions::Apollo::Runners::Knowledge)
               ::Legion::Extensions::Apollo::Runners::Knowledge.retrieve_relevant(
-                query: query, limit: limit, min_confidence: confidence
+                query: query, limit: limit, min_confidence: confidence, **visibility
               )
             elsif defined?(::Legion::Apollo)
               begin
                 if ::Legion::Apollo.started?
-                  ::Legion::Apollo.retrieve(text: query, limit: limit, scope: :all)
+                  ::Legion::Apollo.retrieve(text: query, limit: limit, scope: public_only ? :global : :all, **visibility)
                 else
                   log_step_debug(:rag_context, :apollo_query_skipped, reason: :not_started)
                   []

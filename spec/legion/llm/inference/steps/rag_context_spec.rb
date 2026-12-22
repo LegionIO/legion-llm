@@ -34,6 +34,46 @@ RSpec.describe Legion::LLM::Inference::Steps::RagContext do
     }
   end
 
+  describe 'Apollo caller visibility' do
+    let(:query) { 'Summarize the approved release notes.' }
+    let(:public_fact) { { id: 'global', content_type: 'fact', content: 'public note' } }
+    let(:process_fact) { { id: 'process', content_type: 'fact', content: 'internal note', access_scope: 'private' } }
+
+    before { Legion::Settings[:llm][:rag][:conversation_history_enabled] = true }
+
+    def lookup(caller:, **)
+      request = Legion::LLM::Inference::Request.build(
+        messages: [{ role: :user, content: query }], caller: caller, conversation_id: 'same-thread', context_strategy: :rag
+      )
+      klass.new(request).send(:apollo_retrieve, query: query, strategy: :rag)
+    end
+
+    it 'never treats a numeric login ID or a client claim as an Apollo principal' do
+      runner = double('Knowledge')
+      stub_const('Legion::Extensions::Apollo::Runners::Knowledge', runner)
+      expect(runner).to receive(:retrieve_relevant).with(query: query, limit: 10, min_confidence: 0.5, requesting_principal_id: 0)
+                                                   .exactly(4).times.and_return([public_fact, process_fact])
+      [
+        { requested_by: { type: :human, principal_id: '81', identity: 'same-name', project: '81' } },
+        { 'requested_by' => { 'type' => 'user', 'id' => 81 } },
+        { requested_by: { type: :external }, context: { db_principal_id: 81 } },
+        { path: '/v1/responses', requested_by: { type: :system, identity: 'gaia:internal' } }
+      ].each do |caller|
+        expect(lookup(caller: caller)[:entries]).to eq([public_fact])
+      end
+    end
+
+    it 'preserves process-bound general and tagged lookups for internal work' do
+      runner = double('Knowledge')
+      stub_const('Legion::Extensions::Apollo::Runners::Knowledge', runner)
+      expect(runner).to receive(:retrieve_relevant).with(query: query, limit: 10, min_confidence: 0.5).and_return([process_fact])
+      expect(runner).to receive(:retrieve_relevant).with(query: query, limit: 10, min_confidence: 0.5,
+                                                         domain: 'conversation_history', tags: %w[llm_conversation_history conversation:same-thread]).and_return([public_fact])
+      result = lookup(caller: { requested_by: { type: :system, identity: 'gaia:internal' } })
+      expect(result[:entries]).to eq([process_fact, public_fact])
+    end
+  end
+
   describe '#select_context_strategy' do
     it 'returns :rag when utilization is low (plenty of room)' do
       request = Legion::LLM::Inference::Request.build(

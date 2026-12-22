@@ -12,7 +12,7 @@
 <p align="center">
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg">
   <img alt="Ruby" src="https://img.shields.io/badge/ruby-3.4%2B-CC342D.svg">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.16.82-informational.svg">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.16.83-informational.svg">
   <img alt="Tests" src="https://img.shields.io/badge/tests-3200%2B%20examples%20·%200%20failures-success.svg">
   <img alt="RuboCop" src="https://img.shields.io/badge/rubocop-0%20offenses-success.svg">
 </p>
@@ -906,6 +906,11 @@ that match.
 interrupted, filtered or failed provider reply, even if it contains valid
 JSON. The same rule applies to the corrective response after a parse error.
 
+Client requests use Apollo’s global knowledge scope. A login identifier or
+conversation tag does not authorize a private database lookup. Existing
+process-bound retrieval remains available to internal work. GAIA guidance
+and scoped conversation state remain separate from general retrieval.
+
 ### Routing and generation controls
 
 Native inference, Chat Completions, Responses and Messages apply
@@ -927,6 +932,15 @@ forwards `max_tokens:`, `max_output_tokens:`, `max_completion_tokens:`,
 `num_predict:`, `temperature:`, `top_p:`, `top_k:`, `seed:`,
 `frequency_penalty:` and `presence_penalty:` when supplied. These options
 leave the ordinary CLI request unchanged.
+
+Daemon inference is non-streaming. Use `instance:`, `instance_id:` or
+`provider_instance:` to select a specific instance. The `tier:` option is
+a native body hint. A positive `maximum_attempts:` or `max_attempts:` sets
+the standard attempt header, subject to the daemon’s limit. The client also
+forwards `history_mode:`, `schema:` and `json_schema:`. An `idempotency_key:`
+can identify a repeated human observation. Each request still runs through
+normal dispatch and accounting. Conflicting instance or attempt options,
+raw routing overrides and stream requests raise `ArgumentError`.
 
 ### Pending tool calls
 
