@@ -137,26 +137,6 @@ module Legion
             Legion::LLM::Inference::Request.build(**request_kwargs)
           end
 
-          # Anthropic tool_choice shapes:
-          #   {type: 'auto'}            → :auto
-          #   {type: 'any'}             → :any (force-some-tool)
-          #   {type: 'tool', name: 'X'} → {type: 'tool', name: 'X'}
-          #   {type: 'none'}            → :none
-          def extract_tool_choice(raw)
-            return nil if raw.nil?
-
-            case raw
-            when Hash
-              symbolized = raw.transform_keys(&:to_sym)
-              type = symbolized[:type].to_s
-              return symbolized if type == 'tool' && symbolized[:name]
-
-              %w[auto any none required].include?(type) ? type.to_sym : symbolized
-            when String, Symbol
-              raw.to_sym
-            end
-          end
-
           # Non-streaming response formatting — pipeline_response is an
           # Inference::Response (the executor's envelope; carries the
           # provider-boundary canonical shape inside).

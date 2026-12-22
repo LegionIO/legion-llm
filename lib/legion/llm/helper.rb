@@ -56,12 +56,12 @@ module Legion
                          quality_check: quality_check, **, &)
       end
 
-      def llm_embed(text, **)
-        Legion::LLM.embed(text, **)
+      def llm_embed(text, **, &)
+        Legion::LLM.embed(text, **, &)
       end
 
-      def llm_embed_batch(texts, **)
-        Legion::LLM.embed_batch(texts, **)
+      def llm_embed_batch(texts, **, &)
+        Legion::LLM.embed_batch(texts, **, &)
       end
 
       def llm_session(model: nil, provider: nil, intent: nil, tier: nil, caller: nil, use_default_intent: false)

@@ -4,6 +4,7 @@ require 'uri'
 require 'legion/extensions/llm/canonical'
 require 'legion/logging/helper'
 require 'legion/llm/errors'
+require 'legion/llm/inference/request'
 require 'legion/llm/routing/header_constraints'
 
 module Legion
@@ -38,10 +39,29 @@ module Legion
             headers['HTTP_X_LEGION_INSTANCE'] ||= instance if instance
             headers['HTTP_X_LEGION_MODEL'] ||= model if model
             controls = generation_controls(body: body).merge(routing_headers: headers, client_model: body[:model])
-            choice = body[:tool_choice]
-            choice = choice[:mode] || choice[:choice] || choice[:type] if choice.is_a?(Hash)
-            controls[:tool_choice] = :none if choice.to_s == 'none'
+            controls[:tool_choice] = extract_tool_choice(body[:tool_choice]) unless body[:tool_choice].nil?
             controls
+          end
+
+          # All HTTP entry points translate the same choice before routing.
+          # "any" requires some tool. A named tool called "any" stays named.
+          def extract_tool_choice(raw, **)
+            return if raw.nil?
+
+            choice = raw.is_a?(Hash) ? raw.transform_keys(&:to_sym) : nil
+            mode = choice ? choice[:choice] || choice[:mode] || choice[:type] : raw
+            if choice && %w[function tool named].include?(mode.to_s)
+              function = choice[:function]
+              name = choice[:name] || (function[:name] || function['name'] if function.is_a?(Hash))
+              raise Legion::LLM::Errors::InvalidRequest, 'tool_choice requires a nonempty name' unless name.is_a?(String) && !name.strip.empty?
+
+              return { type: :function, name: name }
+            end
+
+            raise Legion::LLM::Errors::InvalidRequest, 'tool_choice requires a nonempty mode' unless (mode.is_a?(String) || mode.is_a?(Symbol)) && !mode.to_s.strip.empty?
+
+            mode = mode.to_s == 'any' ? :required : mode.to_sym
+            choice&.key?(:calls) ? { mode: mode, calls: choice[:calls] } : mode
           end
 
           # Client-wire params spellings per canonical member (03 O03a).
@@ -155,7 +175,10 @@ module Legion
             def output_format(body)
               formats = body.values_at(:response_format, :output_format)
               %i[text output_config].each { |key| formats << control_object(body[key], key)[:format] }
-              formats << { type: 'json_schema', schema: body[:schema] } unless body[:schema].nil?
+              unless body[:schema].nil?
+                definition = Legion::LLM::Inference::Request.schema_definition(schema: body[:schema])
+                formats << { type: 'json_schema', json_schema: definition }
+              end
               unless body[:json_schema].nil?
                 wrapped = control_object(body[:json_schema], :json_schema)
                 wrapped = { schema: wrapped } unless wrapped.key?(:schema)
@@ -492,8 +515,8 @@ module Legion
 
           # Keep the established public translator methods and use the same
           # normalizers at ingress before an executor exists.
-          module_function :param_spelling, :normalize_canonical_params, :normalize_stop_sequences, :normalize_response_format
-          public :param_spelling, :normalize_canonical_params, :normalize_stop_sequences, :normalize_response_format
+          module_function :extract_tool_choice, :param_spelling, :normalize_canonical_params, :normalize_stop_sequences, :normalize_response_format
+          public :extract_tool_choice, :param_spelling, :normalize_canonical_params, :normalize_stop_sequences, :normalize_response_format
         end
       end
     end

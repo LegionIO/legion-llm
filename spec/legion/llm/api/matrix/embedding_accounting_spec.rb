@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative 'matrix_helper'
+require 'legion/llm/helper'
 require 'legion/llm/api/native/helpers'
 require 'legion/llm/api/openai/embeddings'
 
@@ -191,6 +192,17 @@ RSpec.describe 'Embedding request accounting' do
     expect(reports).to eq([7, 7])
     expect(meters.map { |event| event[:total_tokens] }).to eq([7, 7])
     expect(prompts).to be_empty
+  end
+
+  it 'forwards the measured total once from each embedding helper' do
+    helper = Object.new.extend(Legion::LLM::Helper)
+    reports = []
+    single = helper.llm_embed(sample, model: 'embed-test', dimensions: 2) { |count| reports << count }
+    many = helper.llm_embed_batch(batch, model: 'embed-test', dimensions: 2) { |count| reports << count }
+    expect(single).to include(tokens: 7, vector: [1.0, -0.5])
+    expect(many.map { |entry| entry[:index] }).to eq([0, 1, 2])
+    expect(reports).to eq([7, 7])
+    expect(meters.map { |event| event[:total_tokens] }).to eq(reports)
   end
 
   it 'records one system event for a retried Ruby batch with unknown usage' do

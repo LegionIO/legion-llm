@@ -106,7 +106,7 @@ module Legion
           caps << :thinking if request.thinking&.enabled? ||
                                requirements_messages_contain_type?(messages: request.messages, type: :thinking)
           caps << :vision if requirements_messages_contain_type?(messages: request.messages, type: :image)
-          format = request.response_format
+          format = request.dispatch_response_format
           if format.is_a?(Hash) && (%w[json_object json_schema].include?(format[:type].to_s) ||
                                    (format[:schema].is_a?(Hash) && !format[:schema].empty?))
             caps << :structured_output
@@ -117,8 +117,8 @@ module Legion
         def requirements_tools?(request:)
           return true if request.tools.is_a?(Array) && !request.tools.empty?
 
-          choice = request.tool_choice
-          return true if choice.is_a?(Hash) && choice[:mode] && !%w[auto none].include?(choice[:mode].to_s)
+          choice = request.tool_choice_mode
+          return true if choice && !%w[auto none].include?(choice.to_s)
           return true if request.messages.any? { |message| message.role == :tool || (message.tool_calls && !message.tool_calls.empty?) }
 
           requirements_messages_contain_type?(messages: request.messages, type: :tool_use) ||
@@ -140,7 +140,7 @@ module Legion
         def requirements_input_bound(request:, framing_overhead:)
           total = requirements_text_bytes(request.system)
           total += requirements_message_bytes(messages: request.messages)
-          [request.tools, request.tool_choice, request.thinking, request.response_format, request.extra].each do |value|
+          [request.tools, request.tool_choice, request.thinking, request.dispatch_response_format, request.extra].each do |value|
             total += requirements_serialized_bytes(value) unless requirements_empty?(value)
           end
           total + framing_overhead

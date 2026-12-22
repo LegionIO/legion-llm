@@ -51,6 +51,14 @@ RSpec.describe Legion::LLM::API::ClientTranslators::SharedExtractors do
     end
   end
 
+  it 'unwraps a named schema shorthand once and preserves explicit schema documents' do
+    definition = { name: 'answer', description: 'Selected count', strict: false, schema: schema }
+    expected = { type: 'json_schema', json_schema: definition }
+    expect(described_class.generation_controls(body: { schema: definition })).to eq(response_format: expected)
+    explicit = { type: 'json_schema', json_schema: { schema: definition } }
+    expect(described_class.generation_controls(body: { response_format: explicit })).to eq(response_format: explicit)
+  end
+
   it 'preserves JSON object mode without manufacturing a schema' do
     params = described_class.generation_params(body: { text: { format: { type: 'json_object' } } })
     expect(params).to be_a(Legion::Extensions::Llm::Canonical::Params)

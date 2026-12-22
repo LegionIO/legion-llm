@@ -1,5 +1,13 @@
 # Legion LLM Changelog
 
+## [0.16.81] - 2026-12-22
+
+### Fixed
+- Forward single and batch embedding usage blocks through the Ruby helper.
+- Retain a required tool choice across provider retries until the first completed server call. Let the provider answer after that receipt.
+- Respect required, named and disabled tool choices in both HTTP route registrations and Ruby calls. Reject unsolicited actions when tools are disabled, preserve literal examples as text and keep the final usage trailer after a truncated delta.
+- Reserve and submit the same JSON schema envelope for Ruby and HTTP requests while retaining the existing Ruby request member.
+
 ## [0.16.80] - 2026-12-22
 
 ### Fixed

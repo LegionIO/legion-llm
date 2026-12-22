@@ -2,6 +2,8 @@
 
 require_relative 'matrix_helper'
 require 'legion/llm/helper'
+require 'legion/extensions/llm/openai/translator'
+require 'legion/extensions/llm/vllm/translator'
 
 RSpec.describe 'Ruby chat through the canonical router' do
   let(:helper) { Object.new.extend(Legion::LLM::Helper) }
@@ -51,6 +53,56 @@ RSpec.describe 'Ruby chat through the canonical router' do
     expect(calls).to contain_exactly(include(operation: :stream_chat))
   end
 
+  context 'with a Ruby output schema' do
+    let(:schema) do
+      {
+        title:                'Book details',
+        type:                 'object',
+        properties:           { name: { type: 'string' }, strict: { type: 'boolean' } },
+        required:             %w[name strict],
+        additionalProperties: false
+      }.freeze
+    end
+    let(:definition) { { name: 'book', description: 'Selected book', strict: false, schema: schema }.freeze }
+
+    it 'keeps the original Ruby member while reserving the complete dispatch envelope' do
+      request = Legion::LLM::Inference::Request.from_chat_args(message: 'Choose.', schema: schema)
+      format = { type: 'json_schema', json_schema: { schema: schema } }
+      explicit = request.with(response_format: format)
+      router = Legion::LLM::Router.new(request: request, operation: :chat, body_model: nil)
+      other = Legion::LLM::Router.new(request: explicit, operation: :chat, body_model: nil)
+      expect(request.response_format).to eq(type: :json_schema, schema: schema)
+      expect(request.dispatch_response_format).to eq(format)
+      expect(router.required_capabilities).to include(:structured_output)
+      expect(router.input_bound).to eq(other.input_bound)
+    end
+
+    it 'does not treat a document title as the format name or add a strictness constraint' do
+      raw = Legion::JSON.dump({ name: 'Example', strict: false })
+      allow(FakeProvider::Fixtures).to receive(:chat_response).and_return(FakeProvider::Fixtures.text_response('fast-model').with(text: raw))
+      result = Legion::LLM.structured(messages: [{ role: 'user', content: 'Choose.' }], schema: schema)
+      expect(result).to include(valid: true, data: { name: 'Example', strict: false }, raw: raw)
+      expect(calls.fetch(0).fetch(:params).response_format).to eq(type: 'json_schema', json_schema: { schema: schema })
+    end
+
+    [false, true].each do |stream|
+      it "renders the same named schema exactly once for Ruby and HTTP forms with stream=#{stream}" do
+        expected = { type: 'json_schema', json_schema: definition }
+        helper.llm_chat(message: 'Choose.', stream: stream, schema: definition)
+        helper.llm_chat(message: 'Choose.', stream: stream, response_format: definition.merge(type: :json_schema))
+        helper.llm_chat(message: 'Choose.', stream: stream, response_format: expected)
+        expect(calls.size).to eq(3)
+        calls.each do |call|
+          request = canonical::Request.build(messages: call.fetch(:messages), params: call.fetch(:params), stream: stream,
+                                             metadata: { model: 'fast-model' })
+          expect(request.params.response_format).to eq(expected)
+          expect(Legion::Extensions::Llm::Openai::Translator.new.render_request(request)[:response_format]).to eq(expected)
+          expect(Legion::Extensions::Llm::Vllm::Translator.new.render_request(request)[:response_format]).to eq(expected)
+        end
+      end
+    end
+  end
+
   [{ tier: :cloud }, { instance: 'spare' }, { instance_id: 'spare' }, { provider_instance: 'spare' },
    { provider: 'other', model: 'auto' }, { provider: 'other', model: 'legionio' }].each do |constraints|
     [false, true].each do |stream|
@@ -67,7 +119,7 @@ RSpec.describe 'Ruby chat through the canonical router' do
         expect(calls.first[:messages].map(&:text)).to eq(['Choose one.', 'Choose.'])
         params = calls.first.fetch(:params)
         expect(params.to_h).to include(max_tokens: 137, temperature: 0, top_p: 0.8, seed: 0)
-        expect(params.response_format).to eq(type: :json_schema, schema: { type: 'object' })
+        expect(params.response_format).to eq(type: 'json_schema', json_schema: { schema: { type: 'object' } })
         expect(result.routing).to include(provider: :other, instance: :spare)
         expect(chunks.size).to eq(stream ? 3 : 0)
       end

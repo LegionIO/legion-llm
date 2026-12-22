@@ -112,10 +112,15 @@ module Legion
           )
         end
 
+        def tool_choice_mode(**)
+          return tool_choice unless tool_choice.is_a?(Hash)
+
+          choice = self.class.normalize_hash(tool_choice)
+          choice[:choice] || choice[:mode] || choice[:type]
+        end
+
         def tools_disabled?(**)
-          choice = tool_choice
-          choice = choice[:mode] || choice[:choice] || choice[:type] if choice.is_a?(Hash)
-          choice.to_s == 'none'
+          tool_choice_mode.to_s == 'none'
         end
 
         def self.from_chat_args(**kwargs)
@@ -184,6 +189,32 @@ module Legion
           }
           build_args[:id] = request_id if request_id
           build(**build_args)
+        end
+
+        # Ruby requests keep their public { type: :json_schema, schema: ... }
+        # member. Budget and send the same schema envelope as HTTP clients.
+        def dispatch_response_format(**)
+          return response_format unless response_format.is_a?(Hash)
+
+          format = self.class.normalize_hash(response_format)
+          return format unless format[:type].to_s == 'json_schema'
+
+          definition = format.fetch(:json_schema) { format.except(:type) }
+          return format unless definition.is_a?(Hash)
+
+          definition = self.class.normalize_hash(definition)
+          definition = self.class.schema_definition(schema: definition[:schema]) if !format.key?(:json_schema) && definition.keys == [:schema] && definition[:schema].is_a?(Hash)
+
+          { type: 'json_schema', json_schema: definition }
+        end
+
+        # A named definition supplied via schema: is already wrapped. A
+        # document title or a property named "name" stays in the document.
+        def self.schema_definition(schema:, **)
+          definition = normalize_hash(schema)
+          return definition if definition.key?(:name) && definition[:schema].is_a?(Hash) && (definition.keys - %i[name description strict schema]).empty?
+
+          { schema: schema }
         end
 
         # Resolve the omitted limit once at ingress. Routing and provider

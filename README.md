@@ -12,7 +12,7 @@
 <p align="center">
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg">
   <img alt="Ruby" src="https://img.shields.io/badge/ruby-3.4%2B-CC342D.svg">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.16.80-informational.svg">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.16.81-informational.svg">
   <img alt="Tests" src="https://img.shields.io/badge/tests-3200%2B%20examples%20·%200%20failures-success.svg">
   <img alt="RuboCop" src="https://img.shields.io/badge/rubocop-0%20offenses-success.svg">
 </p>
@@ -885,8 +885,15 @@ text when the provider confirms the same terminal and exact text prefix.
 HTTP embeddings report one aggregate token count, including for duplicate
 inputs or a batch split into chunks. If the provider omits usage, the response
 uses zero for compatibility and its accounting record marks usage incomplete.
-Each Ruby embedding call returns its usual hash or ordered array. An optional
-block receives the measured total, or `nil` when the count is unknown.
+Ruby `embed` and `embed_batch` return their usual hash or ordered array. Both
+methods and their `llm_embed` and `llm_embed_batch` helpers accept a block
+that receives the measured total, or `nil` when the count is unknown.
+
+For a tool-free request, use `tool_choice: { mode: :none }`. A provider
+that still requests an action cannot trigger a tool, a retry or a follow-up
+submission. An explicit named tool remains distinct from a requirement to
+use any tool. Ruby `schema:` requests keep their public shape and use the
+same provider payload and input budget as an HTTP JSON schema.
 
 ### Routing and generation controls
 

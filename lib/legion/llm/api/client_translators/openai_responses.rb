@@ -196,30 +196,7 @@ module Legion
             Legion::LLM::Inference::Request.build(**request_kwargs)
           end
 
-          # OpenAI Responses tool_choice shapes:
-          #   "auto" / "none" / "required"          → corresponding sym
-          #   {type: 'function', name: 'X'}         → {type: 'function', name: 'X'}
-          #   {type: 'function', function: {name:}} → flatten to {type: 'function', name: 'X'}
-          def build_tool_choice(raw)
-            return nil if raw.nil?
-
-            case raw
-            when Hash
-              symbolized = raw.transform_keys(&:to_sym)
-              type = symbolized[:type].to_s
-              if type == 'function'
-                fn = symbolized[:function].is_a?(Hash) ? symbolized[:function].transform_keys(&:to_sym) : nil
-                name = symbolized[:name] || fn&.[](:name)
-                return { type: :function, name: name.to_s } if name
-
-                symbolized
-              else
-                %w[auto none required any].include?(type) ? type.to_sym : symbolized
-              end
-            when String, Symbol
-              raw.to_sym
-            end
-          end
+          alias build_tool_choice extract_tool_choice
 
           def format_response(pipeline_response, model:, request_id:)
             routing = pipeline_response.respond_to?(:routing) ? pipeline_response.routing || {} : {}

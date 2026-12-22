@@ -69,7 +69,7 @@ module Legion
             params = @request.generation.slice(*GENERATION_PARAMS)
             params[:max_tokens] = @request.tokens[:max]
             params[:stop_sequences] = @request.stop[:sequences] unless @request.stop[:sequences].empty?
-            format = @request.response_format
+            format = @request.dispatch_response_format
             params[:response_format] = format unless format.nil? || format[:type].to_s == 'text'
             options[:params] = Legion::Extensions::Llm::Canonical::Params.build(**params.compact)
           end

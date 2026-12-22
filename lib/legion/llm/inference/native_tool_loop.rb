@@ -328,7 +328,8 @@ module Legion
           end
 
           prefs = {}
-          normalized_choice = normalize_native_tool_choice(choice) if choice
+          normalized_choice = choice ? normalize_native_tool_choice(choice) : nil
+          normalized_choice = :required if @request.tool_choice_mode.to_s == 'any'
           if normalized_choice.to_s == 'auto'
             explicit_choice = explicit_native_tool_choice
             if explicit_choice && @native_tool_loop_round.to_i.zero?
@@ -345,13 +346,14 @@ module Legion
         end
 
         def native_named_tool_choice_completed?(choice:)
-          return false if choice.nil? || %w[auto none required].include?(choice.to_s)
+          return false if choice.nil? || %w[auto none].include?(choice.to_s)
 
           name = choice.to_s
+          any_tool = %w[required any].include?(@request.tool_choice_mode.to_s)
           @pending_tool_history_mutex.synchronize do
             @pending_tool_history.any? do |entry|
               call = entry[:typed_call]
-              call && call.name == name && call.source && call.source != :client &&
+              call && (any_tool || call.name == name) && call.source && call.source != :client &&
                 !call.result.nil? && (call.success? || call.error?)
             end
           end
@@ -441,6 +443,8 @@ module Legion
         # Returns an array of synthesized tool call hashes. Does NOT mutate the
         # result — the caller rebuilds the canonical response if synthesis occurs.
         def maybe_synthesize_tool_call_from_content(result, round)
+          return [] if native_dispatch_tools.empty?
+
           text = result_text_for_synthesis(result)
           return [] if text.empty?
 
@@ -663,13 +667,30 @@ module Legion
           declarations = {}
           ambiguous = false
           interrupted = nil
+          closed = false
           consumer = lambda do |chunk|
-            next if ambiguous || interrupted
+            next if ambiguous || closed
             next block.call(chunk) unless chunk.is_a?(Legion::Extensions::Llm::Canonical::Chunk)
 
-            if chunk.error? || incomplete_tool_stop?(chunk.stop_reason)
+            if interrupted
+              # Some providers attach the stop to a delta before the final
+              # usage and done chunks. Only the original stop is authoritative.
+              if chunk.done?
+                closed = true
+                block.call(chunk.with(stop_reason: interrupted))
+              elsif chunk.usage?
+                block.call(chunk)
+              end
+            elsif chunk.error? || incomplete_tool_stop?(chunk.stop_reason)
               interrupted = chunk.error? ? :error : chunk.stop_reason
+              closed = chunk.done? || chunk.error?
               block.call(chunk) unless chunk.tool_call_delta?
+            elsif chunk.tool_call_delta? && @request.tools_disabled?
+              # Withhold unrequested fragments. A later truncation marker
+              # still owns the terminal reason and any measured usage.
+              @native_tool_progress[:unexpected_tool] = true
+            elsif @native_tool_progress[:unexpected_tool]
+              block.call(chunk) if chunk.usage?
             elsif conflicting_tool_fragment?(chunk, declarations)
               ambiguous = true
             else
@@ -680,6 +701,7 @@ module Legion
           return result.with(stop_reason: interrupted) if interrupted
           return result if incomplete_tool_stop?(result.stop_reason)
 
+          ensure_tools_enabled! if @native_tool_progress[:unexpected_tool]
           raise Legion::LLM::PipelineError.new('Ambiguous tool call ID in stream', step: :tool_calls) if ambiguous
 
           result
@@ -704,10 +726,17 @@ module Legion
           false
         end
 
+        def ensure_tools_enabled!(**)
+          return unless @request.tools_disabled?
+
+          raise Legion::LLM::PipelineError.new('Provider returned a tool call while tools were disabled', step: :tool_calls)
+        end
+
         # IDs belong to one provider round. Reuse in a later exchange is
         # legal, but a duplicate in this batch has no unambiguous owner.
         def extract_tool_calls(result)
           calls = result.tool_calls.to_a
+          ensure_tools_enabled! unless calls.empty?
           ids = {}
           calls.each do |call|
             raise Legion::LLM::PipelineError.new('Invalid or duplicate tool call ID', step: :tool_calls) unless call.id.is_a?(String) && !call.id.strip.empty? && !ids.key?(call.id)

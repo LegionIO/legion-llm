@@ -8,6 +8,8 @@ RSpec.describe 'Canonical server-tool continuation on provider retry', type: :re
 
   let(:app) { MatrixHelper.app_class }
   let(:rounds) { [] }
+  let(:choices) { [] }
+  let(:fail_before_tool) { false }
   let(:repeat_call) { false }
   let(:primary_context) { 200_000 }
   let(:saturate) { true }
@@ -39,6 +41,9 @@ RSpec.describe 'Canonical server-tool continuation on provider retry', type: :re
     adapter = SsotV3SnapshotFactory::FactoryCallable.new(responder: lambda do |operation, args, options, emit|
       messages = args.fetch(0)
       rounds << [instance, options.fetch(:params).max_tokens, messages]
+      choices << options.dig(:tool_prefs, :choice)
+      raise Legion::Extensions::Llm::OverloadedError.new(nil, 'busy before tool execution') if fail_before_tool && rounds.one?
+
       completed = messages.any? { |message| message.role == :tool }
       raise Legion::Extensions::Llm::OverloadedError.new(nil, 'busy after tool execution') if completed && fail_after_result
 
@@ -52,15 +57,34 @@ RSpec.describe 'Canonical server-tool continuation on provider retry', type: :re
     SsotV3SnapshotFactory.activate(provider_family: provider, instance_id: instance, drafts: [draft], callable: adapter)
   end
 
-  def request_rounds(stream:, headers: {}, **)
+  def request_rounds(stream:, headers: {}, choice: nil, **)
     payload = { model: MatrixHelper::FAKE_MODEL, max_tokens: 256, stream: stream,
                 messages: [{ role: 'user', content: 'Echo the sample.' }] }
+    payload[:tool_choice] = choice unless choice.nil?
     FakeProvider.with_scenario(:server_tool_legion) do
       post '/v1/chat/completions', Legion::JSON.dump(payload), { 'CONTENT_TYPE' => 'application/json' }.merge(headers)
     end
   end
 
   [false, true].each do |stream|
+    it "releases a required choice on the receipt and retains it across later lane changes, stream=#{stream}" do
+      request_rounds(stream: stream, choice: 'required')
+      expect(last_response.status).to eq(200)
+      expect(choices).to eq(%i[required auto auto])
+      expect(MatrixHelper::FakeLegionEcho).to have_received(:call).once
+    end
+
+    context "when the first submission fails before a required tool, stream=#{stream}" do
+      let(:fail_before_tool) { true }
+
+      it 'keeps the constraint on the replacement until the first server receipt' do
+        request_rounds(stream: stream, choice: 'required')
+        expect(last_response.status).to eq(200)
+        expect(choices).to eq(%i[required required auto])
+        expect(MatrixHelper::FakeLegionEcho).to have_received(:call).once
+      end
+    end
+
     it "compares prior assistant blocks with their own originating provider, stream=#{stream}" do
       history = [
         { role: 'user', content: 'Read this.' },

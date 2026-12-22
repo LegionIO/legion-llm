@@ -388,6 +388,7 @@ module Legion
           #   (3) daemon/programming errors (NoMethodError/ArgumentError) — internal_error?
           # Provider-agnostic: matches on exception family, never on provider name.
           def non_provider_failure?(err)
+            return true if @native_tool_progress&.[](:unexpected_tool)
             return true if err.equal?(@tool_output_error)
             return true if err.is_a?(Legion::LLM::PipelineError) && err.step == :tool_calls
 
