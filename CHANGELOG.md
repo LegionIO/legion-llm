@@ -1,5 +1,10 @@
 # Legion LLM Changelog
 
+## [0.16.62] - 2026-12-21
+
+### Fixed
+- Reject embedding inputs before dispatch when context headroom rounds the available byte budget down to zero. Account for the task prefix before accepting a one-byte input.
+
 ## [0.16.61] - 2026-12-21
 
 ### Fixed

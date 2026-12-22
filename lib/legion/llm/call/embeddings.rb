@@ -320,7 +320,7 @@ module Legion
             # in UTF-8 bytes using the selected lane's context and router headroom.
             if evidence.known?
               limit = (evidence.value * Legion::Settings[:llm][:router][:context_headroom_ppm]) / 1_000_000
-              max_bytes = [limit, 1].max - prefix.bytesize
+              max_bytes = limit - prefix.bytesize
               return unless max_bytes.positive?
             end
 

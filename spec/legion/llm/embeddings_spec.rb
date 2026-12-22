@@ -364,6 +364,25 @@ RSpec.describe Legion::LLM::Call::Embeddings, :ssot_v3 do
       expect(chunks.map { |chunk| chunk.delete_prefix(prefix) }.join).to eq(text)
     end
 
+    it 'rejects even an unprefixed byte when the selected context rounds down to zero' do
+      publish_embed(model: 'tiny-budget', context: 512)
+      Legion::Settings.with_overlay(llm: { router: { context_headroom_ppm: 1 } }) do
+        expect { described_class.generate(text: 'x', routing_seed: seed) }.to raise_error(Legion::LLM::Errors::RoutingRejected)
+        expect { described_class.generate_batch(texts: ['x'], routing_seed: seed) }.to raise_error(Legion::LLM::Errors::RoutingRejected)
+      end
+      expect(@dispatched).to be_empty
+    end
+
+    it 'dispatches an exact one-byte fit only when the prefix leaves room for the input' do
+      publish_embed(model: 'one-byte', context: 512)
+      Legion::Settings[:llm][:embedding][:prefix_registry]['one-byte'] = { query: 'q' }
+      Legion::Settings.with_overlay(llm: { router: { context_headroom_ppm: 1954 } }) do
+        expect { described_class.generate(text: 'x', task: :query, routing_seed: seed) }.to raise_error(Legion::LLM::Errors::RoutingRejected)
+        described_class.generate(text: 'x', task: :document, routing_seed: seed)
+      end
+      expect(@dispatched.map { |request| request.fetch(:text) }).to eq(['x'])
+    end
+
     it 'rejects an input when a single code point cannot fit alongside the prefix' do
       publish_embed(model: 'narrow-embed', context: 8)
       Legion::Settings[:llm][:embedding][:prefix_registry]['narrow-embed'] = { document: 'prefix:' }
