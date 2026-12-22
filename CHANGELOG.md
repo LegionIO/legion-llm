@@ -1,5 +1,13 @@
 # Legion LLM Changelog
 
+## [0.16.61] - 2026-12-21
+
+### Fixed
+- Send the message, system instructions, tools, caller and generation options through one canonical chat request in `llm_chat`. Accept positional and keyword messages, return the response directly and propagate the original failure.
+- Let errors from the service status check reach the caller of `llm_connected?`. A stopped service still returns false.
+- Bound each embedding input by the selected model's context, including task prefixes and UTF-8 text. Preserve all input across chunk boundaries and keep one result per item in mixed batches.
+- Report zero generated output tokens in embedding routing requirements.
+
 ## [0.16.41] - 2026-12-08
 
 ### Fixed

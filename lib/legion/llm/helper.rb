@@ -34,33 +34,26 @@ module Legion
 
       # --- Core Operations ---
 
-      def llm_chat(message, model: nil, provider: nil, intent: nil, tier: nil, tools: [],
-                   instructions: nil, compress: 0, escalate: nil, max_escalations: nil,
-                   quality_check: nil, caller: nil, use_default_intent: false)
-        # SSOT v3: forward explicit provider/model or none. An omitted model/provider
-        # is an empty constraint the router resolves, never a configured default.
-        effective_model = model
-        effective_provider = provider
-        effective_intent = intent || (use_default_intent ? llm_default_intent : nil)
+      # A chat returns a response. Supply the message and options together so
+      # the canonical pipeline can evaluate the complete request before dispatch.
+      def llm_chat(prompt = nil, message: nil, model: nil, provider: nil, intent: nil, tier: nil, tools: [],
+                   instructions: nil, system: instructions, compress: 0, escalate: false, max_escalations: nil,
+                   quality_check: nil, caller: nil, use_default_intent: false, **)
+        raise ArgumentError, 'provide the message only once' unless prompt.nil? || message.nil?
+
+        message = prompt if message.nil?
+        raise ArgumentError, 'a chat message is required' if message.nil?
 
         if compress.positive?
           message = Legion::LLM::Context::Compressor.compress(message, level: compress)
-          instructions = Legion::LLM::Context::Compressor.compress(instructions, level: compress) if instructions
+          system = Legion::LLM::Context::Compressor.compress(system, level: compress) if system
         end
 
-        if escalate
-          return Legion::LLM.chat(model: effective_model, provider: effective_provider,
-                                  intent: effective_intent, tier: tier,
-                                  escalate: true, max_escalations: max_escalations,
-                                  quality_check: quality_check, message: message, caller: caller)
-        end
-
-        chat = Legion::LLM.chat(model: effective_model, provider: effective_provider,
-                                intent: effective_intent, tier: tier,
-                                escalate: false, caller: caller)
-        chat.with_instructions(instructions) if instructions
-        chat.with_tools(*tools) unless tools.empty?
-        chat.ask(message)
+        intent ||= llm_default_intent if use_default_intent
+        Legion::LLM.chat(message: message, system: system, tools: tools, caller: caller,
+                         model: model, provider: provider, intent: intent, tier: tier,
+                         escalate: escalate, max_escalations: max_escalations,
+                         quality_check: quality_check, **)
       end
 
       def llm_embed(text, **)
@@ -93,10 +86,10 @@ module Legion
       # --- Status ---
 
       def llm_connected?
-        defined?(Legion::LLM) && Legion::LLM.started?
-      rescue StandardError => e
-        handle_exception(e, level: :warn, operation: 'llm.helper.connected')
-        false
+        # The host can load this helper before the service entrypoint.
+        require 'legion/llm'
+
+        Legion::LLM.started?
       end
 
       def llm_can_embed?

@@ -16,14 +16,10 @@ RSpec.describe Legion::LLM::Helper do
   let(:test_class) { Class.new { include Legion::LLM::Helper } }
   let(:instance) { test_class.new }
 
-  let(:mock_chat) { instance_double('NativeChat') }
-  let(:mock_response) { double('response', content: 'ok') }
+  let(:mock_response) { Legion::LLM::Inference::Response.build(request_id: 'request', conversation_id: 'conversation', message: { content: 'ok' }) }
 
   before do
-    allow(Legion::LLM).to receive(:chat).and_return(mock_chat)
-    allow(mock_chat).to receive(:with_instructions).and_return(mock_chat)
-    allow(mock_chat).to receive(:with_tools).and_return(mock_chat)
-    allow(mock_chat).to receive(:ask).and_return(mock_response)
+    allow(Legion::LLM).to receive(:chat).and_return(mock_response)
   end
 
   describe '#llm_default_model' do
@@ -89,22 +85,22 @@ RSpec.describe Legion::LLM::Helper do
   describe '#llm_chat' do
     it 'compresses instructions when compress level is provided' do
       instance.llm_chat('hello', instructions: 'The very important system prompt', compress: 2)
-      expect(mock_chat).to have_received(:with_instructions).with('important system prompt')
+      expect(Legion::LLM).to have_received(:chat).with(hash_including(message: 'hello', system: 'important system prompt')).once
     end
 
     it 'compresses message when compress level is provided' do
       instance.llm_chat('The very important question', compress: 1)
-      expect(mock_chat).to have_received(:ask).with('important question')
+      expect(Legion::LLM).to have_received(:chat).with(hash_including(message: 'important question')).once
     end
 
     it 'does not compress when compress is 0' do
       instance.llm_chat('The very important question', compress: 0)
-      expect(mock_chat).to have_received(:ask).with('The very important question')
+      expect(Legion::LLM).to have_received(:chat).with(hash_including(message: 'The very important question')).once
     end
 
     it 'does not compress by default' do
       instance.llm_chat('The very important question')
-      expect(mock_chat).to have_received(:ask).with('The very important question')
+      expect(Legion::LLM).to have_received(:chat).with(hash_including(message: 'The very important question')).once
     end
 
     it 'forwards nil model/provider when none is provided (SSOT resolves, no injected default)' do
@@ -170,16 +166,29 @@ RSpec.describe Legion::LLM::Helper do
       expect(result).to eq(response)
     end
 
-    it 'does not pass message: when escalate is not set' do
-      mock_chat2 = double('NativeChat')
-      expect(Legion::LLM).to receive(:chat).with(
-        hash_including(escalate: false)
-      ).and_return(mock_chat2)
-      expect(mock_chat2).not_to receive(:with_instructions)
-      expect(mock_chat2).not_to receive(:with_tools)
-      allow(mock_chat2).to receive(:ask).with('test').and_return(double('Response'))
+    it 'passes the full request once and returns the canonical response' do
+      options = { message: 'test', system: 'instructions', caller: { extension: 'example' },
+                  tokens: { max: 1024 }, tools: [], tool_choice: { mode: :none }, debate: false }
+      expect(instance.llm_chat(**options)).to equal(mock_response)
+      expect(Legion::LLM).to have_received(:chat).once.with(hash_including(**options, escalate: false, model: nil, provider: nil))
+    end
 
-      instance.llm_chat('test')
+    it 'keeps tools and system instructions on an escalated positional call' do
+      tools = [{ name: 'example' }]
+      instance.llm_chat('question', instructions: 'policy', tools: tools, escalate: true)
+      expect(Legion::LLM).to have_received(:chat).once.with(hash_including(message: 'question', system: 'policy', tools: tools, escalate: true))
+    end
+
+    it 'propagates the original exception to the runner' do
+      failure = Legion::LLM::LLMError.new('unavailable')
+      allow(Legion::LLM).to receive(:chat).and_raise(failure)
+      expect { instance.llm_chat(message: 'question') }.to(raise_error { |error| expect(error).to equal(failure) })
+    end
+
+    it 'rejects missing or duplicate messages before dispatch' do
+      expect { instance.llm_chat }.to raise_error(ArgumentError)
+      expect { instance.llm_chat('one', message: 'two') }.to raise_error(ArgumentError)
+      expect(Legion::LLM).not_to have_received(:chat)
     end
   end
 
@@ -263,6 +272,12 @@ RSpec.describe Legion::LLM::Helper do
     it 'returns false when LLM is not started' do
       allow(Legion::LLM).to receive(:started?).and_return(false)
       expect(instance.llm_connected?).to be false
+    end
+
+    it 'propagates a broken status check instead of treating it as offline' do
+      failure = NoMethodError.new('broken status check')
+      allow(Legion::LLM).to receive(:started?).and_raise(failure)
+      expect { instance.llm_connected? }.to(raise_error { |error| expect(error).to equal(failure) })
     end
   end
 

@@ -6,6 +6,7 @@ require 'legion/logging/helper'
 require 'legion/llm/errors'
 require 'legion/llm/cache'
 require 'legion/llm/router'
+require 'legion/llm/token_estimation'
 require 'legion/llm/inference/request'
 require 'legion/llm/call/selection_dispatch'
 
@@ -20,7 +21,6 @@ module Legion
       module Embeddings
         extend Legion::Logging::Helper
 
-        CHARS_PER_TOKEN = 4
         CACHE_NORMALIZATION = 'none'
 
         class << self
@@ -82,7 +82,12 @@ module Legion
             router.maximum_attempts.times do
               attempt = router.next_attempt!
               chunks = prepare_chunks(text: text, attempt_context: attempt, task: task)
-              key = cache_key(attempt_context: attempt, dimensions: dimensions, task: task, digest_source: text)
+              unless chunks
+                reject_unfit_input(router: router, attempt: attempt)
+                next
+              end
+
+              key = cache_key(attempt_context: attempt, dimensions: dimensions, task: task, digest_source: text, chunks: chunks)
               cached = cache_get(key: key, attempt: attempt, dimensions: dimensions, task: task, chunks: chunks.size)
               return cached.merge(cache_hit: true) if cached
 
@@ -120,6 +125,11 @@ module Legion
             router.maximum_attempts.times do
               attempt = router.next_attempt!
               per_item_chunks = texts.map { |text| prepare_chunks(text: text, attempt_context: attempt, task: task) }
+              if per_item_chunks.any?(&:nil?)
+                reject_unfit_input(router: router, attempt: attempt)
+                next
+              end
+
               flat = per_item_chunks.flatten(1)
               result = Legion::LLM::Call::SelectionDispatch.call(
                 attempt_context: attempt, arguments: embed_arguments(chunks: flat, dimensions: dimensions)
@@ -224,13 +234,14 @@ module Legion
                            instance: attempt.selection.instance_id.to_s, task: task.to_s)
           end
 
-          def cache_key(attempt_context:, dimensions:, task:, digest_source:, **)
+          def cache_key(attempt_context:, dimensions:, task:, digest_source:, chunks:, **)
             selection = attempt_context.selection
             evidence = attempt_context.lane.embedding_dimensions_evidence
             dims = dimensions || (Array(evidence.value).first if evidence&.known?) || 0
             identity = embedding_identity(attempt: attempt_context, dimensions: dims)
             identity[:task] = task.to_s
             identity[:input_digest] = Digest::SHA256.hexdigest(digest_source.to_s)
+            identity[:chunk_bytes] = chunks.map(&:bytesize) if chunks.size > 1
             "#{cache_prefix}:#{selection.provider_family}:#{selection.model}:#{dims}:" \
               "#{Digest::SHA256.hexdigest(Legion::JSON.dump(identity))}"
           end
@@ -302,17 +313,28 @@ module Legion
 
           def prepare_chunks(text:, attempt_context:, task:, **)
             prefix = prefix_for(model: attempt_context.selection.model, task: task).to_s
-            budget = chunk_char_budget(attempt_context: attempt_context)
-            room = budget.nil? ? nil : [budget - prefix.length, 1].max
-            chunk_text(text: text, max_chars: room).map { |chunk| prefix.empty? ? chunk : "#{prefix}#{chunk}" }
+            target = Legion::Settings[:llm][:embedding][:chunk_target_tokens] * Legion::LLM::TokenEstimation::CHARS_PER_TOKEN
+            max_chars = [target - prefix.length, 1].max
+            evidence = attempt_context.lane.context_evidence
+            # The character estimate is a preferred size. Bound the complete input
+            # in UTF-8 bytes using the selected lane's context and router headroom.
+            if evidence.known?
+              limit = (evidence.value * Legion::Settings[:llm][:router][:context_headroom_ppm]) / 1_000_000
+              max_bytes = [limit, 1].max - prefix.bytesize
+              return unless max_bytes.positive?
+            end
+
+            chunks = chunk_text(text: text, max_chars: max_chars, max_bytes: max_bytes)
+            return chunks if prefix.empty? || chunks.nil?
+
+            chunks.map { |chunk| "#{prefix}#{chunk}" }
           end
 
-          def chunk_char_budget(attempt_context:, **)
-            target_tokens = Legion::Settings[:llm][:embedding][:chunk_target_tokens]
-            evidence = attempt_context.lane.context_evidence
-            context_tokens = evidence&.known? ? evidence.value.to_i : target_tokens
-            tokens = [context_tokens, target_tokens].min
-            tokens.positive? ? tokens * CHARS_PER_TOKEN : nil
+          def reject_unfit_input(router:, attempt:, **)
+            outcome = Legion::Extensions::Llm::Routing::ProviderOutcome.new(kind: :context_rejected, reason: 'embedding prefix and one character exceed the context')
+            failure = Legion::LLM::Call::SelectionDispatch::Result.failure(outcome: outcome)
+            terminal = classify_failure(router: router, result: failure, attempt: attempt)
+            raise terminal if terminal
           end
 
           def prefix_for(model:, task:, **)
@@ -322,27 +344,27 @@ module Legion
             model_prefixes[task] || model_prefixes[task.to_s]
           end
 
-          def chunk_text(text:, max_chars:, **)
-            return [text] unless max_chars.to_i.positive?
-            return [text] if text.length <= max_chars
+          def chunk_text(text:, max_chars:, max_bytes:, **)
+            return [text] if text.length <= max_chars && (max_bytes.nil? || text.bytesize <= max_bytes)
+            raise ArgumentError, 'invalid embedding input encoding' unless text.valid_encoding?
 
             chunks = []
-            remaining = text.dup
+            remaining = text
             until remaining.empty?
-              chunk, remaining = next_text_chunk(text: remaining, max_chars: max_chars)
-              chunks << chunk unless chunk.empty?
+              piece = remaining[0, max_chars]
+              # A byte cut can end within a character. Advance only past the
+              # complete characters so the next piece starts with the full one.
+              piece = piece.byteslice(0, max_bytes).scrub('') if max_bytes && piece.bytesize > max_bytes
+              return if piece.empty?
+
+              if piece.bytesize < remaining.bytesize
+                boundary = chunk_boundary(slice: piece, max_chars: piece.length)
+                piece = piece[0, boundary]
+              end
+              chunks << piece
+              remaining = remaining.byteslice(piece.bytesize..)
             end
             chunks
-          end
-
-          def next_text_chunk(text:, max_chars:, **)
-            return [text, ''] if text.length <= max_chars
-
-            slice = text[0, max_chars]
-            boundary = chunk_boundary(slice: slice, max_chars: max_chars)
-            chunk = text[0, boundary].strip
-            remaining = text[boundary..].to_s.strip
-            [chunk.empty? ? text[0, max_chars] : chunk, remaining]
           end
 
           def chunk_boundary(slice:, max_chars:, **)

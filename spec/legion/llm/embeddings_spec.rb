@@ -321,6 +321,72 @@ RSpec.describe Legion::LLM::Call::Embeddings, :ssot_v3 do
   end
 
   describe '.generate chunking (offering context contract, §21.1)' do
+    it 'does not budget generated tokens for embeddings when the shared request has a chat limit' do
+      request = Legion::LLM::Inference::Request.build_for_test(routing_seed: seed, messages: [], tokens: { max: 64_000 })
+      embed = Legion::LLM::Router.new(request: request, operation: :embed, body_model: nil)
+      chat = Legion::LLM::Router.new(request: request, operation: :chat, body_model: nil)
+      expect(embed.required_output_tokens).to eq(0)
+      expect(embed.context_budget).to eq(0)
+      expect(chat.required_output_tokens).to eq(64_000)
+    end
+
+    it 'fits dense text inside the selected context and reassembles one vector per original input' do
+      observed = []
+      publish_embed(model: 'small-embed', tier: :direct, context: 512, dims: [2]) do |_op, _args, kwargs, _block|
+        inputs = Array(kwargs.fetch(:text))
+        observed << inputs
+        raise Legion::Extensions::Llm::ContextLengthExceededError, 'the input length exceeds the context length' if inputs.any? { |input| input.split.size > 512 }
+
+        { embedding: inputs.map { |input| { 'first' => [1.0, 0.0], 'last' => [0.0, 1.0] }.fetch(input, [0.5, 0.5]) } }
+      end
+      dense = ('a ' * 600).strip
+      results = described_class.generate_batch(texts: ['first', dense, 'last'], dimensions: 2, routing_seed: seed)
+      expect(observed.size).to eq(1)
+      expect(observed.first[1...-1].join).to eq(dense)
+      expect(results.map { |result| result[:index] }).to eq([0, 1, 2])
+      expect(results.map { |result| result[:vector] }).to eq([[1.0, 0.0], [0.5, 0.5], [0.0, 1.0]])
+      expect(results[1][:chunks]).to be > 1
+      expect(results.map { |result| result.dig(:embedding_provenance, :space_id) }.uniq.size).to eq(1)
+    end
+
+    it 'includes the full prefix in the byte budget and preserves UTF-8 and whitespace across boundaries' do
+      publish_embed(model: 'unicode-embed', context: 512)
+      prefix = '検索: '
+      Legion::Settings[:llm][:embedding][:prefix_registry]['unicode-embed'] = { query: prefix }
+      Legion::Settings[:llm][:router][:context_headroom_ppm] = 875_000
+      text = "  #{'東京🌐' * 110}\n\n#{'x ' * 151}  "
+      result = described_class.generate(text: text, task: :query, routing_seed: seed)
+      chunks = Array(@dispatched.fetch(0).fetch(:text))
+      expect(chunks.size).to eq(result[:chunks])
+      expect(chunks).to all(start_with(prefix))
+      expect(chunks.map(&:bytesize)).to all(be <= 448)
+      expect(chunks).to all(be_valid_encoding)
+      expect(chunks.map { |chunk| chunk.delete_prefix(prefix) }.join).to eq(text)
+    end
+
+    it 'rejects an input when a single code point cannot fit alongside the prefix' do
+      publish_embed(model: 'narrow-embed', context: 8)
+      Legion::Settings[:llm][:embedding][:prefix_registry]['narrow-embed'] = { document: 'prefix:' }
+      expect { described_class.generate_batch(texts: ['🌐'], dimensions: 1024, routing_seed: seed) }
+        .to raise_error(Legion::LLM::Errors::RoutingRejected)
+      expect(@dispatched).to be_empty
+    end
+
+    it 'keeps cached aggregates separate when the same input gets different boundaries' do
+      publish_embed(model: 'small-embed', context: 512)
+      cache = {}
+      allow(Legion::LLM::Cache).to receive(:set) { |key, value, **| cache[key] = value }
+      allow(Legion::LLM::Cache).to receive(:get) { |key| cache[key] }
+      request = { text: 'x' * 800, routing_seed: seed }
+      first = described_class.generate(**request)
+      Legion::Settings[:llm][:router][:context_headroom_ppm] = 500_000
+      second = described_class.generate(**request)
+      expect(first[:chunks]).to be < second[:chunks]
+      expect(second[:cache_hit]).to be(false)
+      expect(described_class.generate(**request)[:cache_hit]).to be(true)
+      expect(@dispatched.size).to eq(2)
+    end
+
     it 'chunks oversized input, dispatches all chunks to the one lane, and aggregates' do
       captured = nil
       publish_embed(model: 'text-embedding-3-small', context: 200_000) do |_op, _a, kwargs, _b|

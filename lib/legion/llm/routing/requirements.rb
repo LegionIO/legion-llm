@@ -41,7 +41,7 @@ module Legion
           trusted = request.trusted_constraints
           hint = requirements_body_model_hint_decision(body_model: body_model, trusted_model: trusted.model, settings: settings)
           input_bound = requirements_input_bound(request: request, framing_overhead: settings.input_framing_overhead_tokens)
-          output_limit = request.tokens[:max] if request.tokens.is_a?(Hash)
+          output_limit = request.tokens[:max] if operation != :embed && request.tokens.is_a?(Hash)
           output_tokens = output_limit.nil? ? 0 : Integer(output_limit)
           dimensions = request.extra[:embedding_dimensions] if operation == :embed
 
