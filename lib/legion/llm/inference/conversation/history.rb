@@ -55,13 +55,14 @@ module Legion
         class Snapshot
           include Legion::Logging::Helper
 
-          attr_reader :generation, :raw_messages, :messages, :owned_regular_ids
+          attr_reader :generation, :raw_messages, :messages, :owned_regular_ids, :protected_context
 
           def initialize(lease:, raw_messages:, messages:, owned_regular_ids: nil, revision: lease.revision,
-                         generation: lease.record[:generation], **)
+                         generation: lease.record[:generation], protected_context: lease.record[:protected_context], **)
             @lease = lease
             @revision = revision
             @generation = generation
+            @protected_context = protected_context == true
             @raw_messages = raw_messages.freeze
             @messages = messages.freeze
             @owned_regular_ids = (owned_regular_ids || messages.map { |row| row[:id] }).freeze

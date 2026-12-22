@@ -144,7 +144,7 @@ module Legion
             body.merge(reasoning: normalized.merge(summary: 'auto'))
           end
 
-          def build_inference_request(canonical_request, request_id:, server_caller:, modality: nil)
+          def build_inference_request(canonical_request, request_id:, server_caller:, modality: nil, origin: {}, **)
             tool_defs = build_tool_definitions(canonical_request.tools)
 
             extra = {}
@@ -176,7 +176,7 @@ module Legion
               thinking:        canonical_request.thinking,
               cache:           { strategy: :default, cacheable: true },
               extra:           extra,
-              metadata:        canonical_request.metadata
+              metadata:        canonical_request.metadata.merge(origin)
             }
 
             apply_canonical_params_to_inference(request_kwargs, canonical_request.params,
@@ -328,6 +328,8 @@ module Legion
             include TerminalRendering
             include ServerToolTranscript
             include MCPItems
+
+            attr_reader :completed_response_id
 
             def initialize(out:, request_id:, model:, conv_id: nil)
               @out = out
@@ -579,6 +581,7 @@ module Legion
                        output: @output_items, usage: format_usage(usage)
                      }
                    })
+              @completed_response_id = @request_id if %i[end_turn stop_sequence].include?(stop_reason)
             end
 
             def on_error(message:, type:, status_code:)

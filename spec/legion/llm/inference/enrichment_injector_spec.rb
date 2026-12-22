@@ -3,6 +3,34 @@
 require 'spec_helper'
 
 RSpec.describe Legion::LLM::Inference::EnrichmentInjector do
+  describe '.gaia_projection' do
+    it 'retains only nonblank selected items in the matching conversation and omits sources of a missing prompt' do
+      selected = {
+        adjustment_ids: %w[context other blank blocked system],
+        adjustments: [{ adjustment_id: 'context', field: 'context' },
+                      { adjustment_id: 'other', field: 'context', conversation_id: 'elsewhere' },
+                      { adjustment_id: 'blank', field: 'context' },
+                      { adjustment_id: 'blocked', field: 'context', identity: 'other' },
+                      { adjustment_id: 'system', field: :system_prompt }],
+        sources: [{ field: :system_prompt, type: :trace, source_id: 'source' }], trace_ids: ['source']
+      }
+      advisory = { advisory_id: 'a', selected: selected, system_prompt: ' ',
+                   partner_context_items: [{ id: 'context', text: 'The task is a review.' },
+                                           { id: 'blocked', text: 'Wrong person.' },
+                                           { id: 'other', text: 'Wrong conversation.' },
+                                           { id: 'blank', text: ' ' }, nil] }
+      result = described_class.gaia_projection(advisory: advisory, identity: 'person-a', conversation_id: 'chat-1')
+      expect(result).to include(adjustment_ids: ['context'], trace_ids: [], behavioral_synapse_ids: [])
+      expect(result[:content]).to include('The task is a review.')
+      expect(result[:content]).not_to include('Wrong')
+    end
+
+    it 'ignores malformed or unselected fields without treating their text as an instruction' do
+      advice = { advisory_id: 'a', selected: { adjustments: [nil, 'bad'], adjustment_ids: [] }, system_prompt: 'private' }
+      expect(described_class.gaia_projection(advisory: advice, identity: 'person-a', conversation_id: 'chat-1')).to be_nil
+    end
+  end
+
   describe '.inject' do
     before do
       Legion::Settings[:llm][:system_baseline] = nil

@@ -12,7 +12,7 @@
 <p align="center">
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg">
   <img alt="Ruby" src="https://img.shields.io/badge/ruby-3.4%2B-CC342D.svg">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.16.41-informational.svg">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.16.63-informational.svg">
   <img alt="Tests" src="https://img.shields.io/badge/tests-3200%2B%20examples%20·%200%20failures-success.svg">
   <img alt="RuboCop" src="https://img.shields.io/badge/rubocop-0%20offenses-success.svg">
 </p>
@@ -126,11 +126,11 @@ Apollo is two stores. The local per-node store ([legion-apollo](https://github.c
 
 Lifecycle status in the local store moves through `pending` → `confirmed` / `disputed` → `deprecated` / `archived`. The shared store is backed by PostgreSQL+pgvector (`lib/legion/extensions/apollo.rb`).
 
-The loop closes back up in the Inference pipeline, across three steps:
+The inference pipeline uses these stores in three ways.
 
-- `knowledge_capture` (`lib/legion/llm/inference/steps/knowledge_capture.rb`) evaluates the response after each turn and writes new knowledge back to Apollo.
+- When enabled, `knowledge_capture` evaluates eligible responses for Apollo writeback.
 - `rag_context` (`lib/legion/llm/inference/steps/rag_context.rb`) queries Apollo — via the shared-store runner when available, falling back to `Legion::Apollo.retrieve(scope: :all)`, which merges local and shared results — and injects relevant knowledge into the request before it goes out.
-- `gaia_advisory` (`lib/legion/llm/inference/steps/gaia_advisory.rb`) queries `Legion::Apollo::Local` — the local store only — for advisory context: tone, partner history, routing hints. GAIA advises; it doesn't inject prompts. The pipeline is what pulls context in.
+- `gaia_advisory` asks GAIA for guidance. The executor includes selected guidance in both the input budget and the provider's system instructions.
 
 RAG merges general and conversation-history results in retrieval order, removes excluded sources and duplicate facts, then applies one combined `llm.rag.full_limit` or `compact_limit`. A smaller GAIA context limit takes precedence. Duplicate identity uses a content hash when available, then a source-scoped entry ID, then content type and text. Failed retrievals contribute no entries; an explicit successful empty response remains distinct from an unavailable or skipped retrieval.
 
@@ -635,19 +635,19 @@ Legion::LLM (lib/legion/llm.rb)          # Thin facade — delegates to Inferenc
 │   ├── Pricing      # Model cost estimation with fuzzy matching
 │   ├── Recorder     # Per-request in-memory cost accumulator
 │   └── Tokens       # Thread-safe per-session token budget accumulator
-├── Inference                            # 18-step request/response pipeline
+├── Inference                            # Request and response pipeline
 │   ├── Request      # Data.define struct for unified request representation
 │   ├── Response     # Data.define struct for unified response representation
-│   ├── Profile      # Caller-derived profiles (external/gaia/system) for step skipping
+│   ├── Profile      # Selects pipeline steps for each caller type
 │   ├── Tracing      # Distributed trace_id, span_id, exchange_id generation
 │   ├── Timeline     # Ordered event recording with participant tracking
-│   ├── Executor     # 18-step skeleton with profile-aware execution and call_stream
+│   ├── Executor     # Profile-aware execution and call_stream
 │   ├── Conversation # In-memory LRU (256 slots) + optional Sequel DB persistence
 │   ├── Prompt       # Clean dispatch API: dispatch, request, summarize, extract, decide
 │   ├── ToolDispatcher # Routes tool calls: MCP client / LEX runner / native tool execution
 │   ├── AuditPublisher # Publishes audit events to llm.audit exchange
 │   ├── EnrichmentInjector # Converts RAG/GAIA enrichments into system prompt
-│   └── Steps/       # All 18+ pipeline step modules
+│   └── Steps/       # Pipeline steps, including human_turn and gaia_advisory
 ├── Router                               # Dynamic weighted routing engine
 │   ├── Resolution   # Value object: tier, provider, model, rule name, metadata, compress_level
 │   ├── Rule         # Routing rule: intent matching, schedule windows, constraints
@@ -749,7 +749,7 @@ embedding = llm_embed("some text to embed")
 
 ### Inference Pipeline
 
-`Legion::LLM.chat` calls that include `message:` or `messages:` flow through `Legion::LLM::Inference`, an 18-step request/response pipeline. The pipeline handles RBAC, classification, RAG context retrieval, MCP tool discovery, metering, billing, audit, and GAIA advisory in a consistent sequence. Steps are skipped based on the caller profile (`:external`, `:gaia`, `:system`).
+`Legion::LLM.chat` calls that include `message:` or `messages:` flow through `Legion::LLM::Inference`. The caller profile selects the steps for access control, classification, context retrieval, tool discovery, metering, billing, audit and GAIA guidance.
 
 ```ruby
 # Request-shaped calls enter the pipeline
@@ -769,6 +769,38 @@ Legion::LLM.chat(
 ```
 
 System callers (type: `:system`) derive the `:system` profile, which skips governance steps to prevent recursion.
+
+### How the proxy uses GAIA
+
+Native inference, OpenAI Chat Completions and Responses, and Anthropic Messages
+use the same check after translation. The server must resolve a human principal,
+and the current text must match the final canonical user message. Client metadata
+cannot establish identity. History, tool results and internal helper calls do not
+count as new human input. The server keeps conversation history separate for
+different principals even when clients reuse the same conversation ID.
+
+For reliable retries, send the same idempotency key for the same submission and
+a fresh key for the next one. Without a submission ID or a verified reply
+reference, a replayed transcript needs one new user message after the last
+assistant reply in that principal's in-memory history. The proxy skips learning
+from ambiguous replays, including transcripts it cannot match after a restart.
+
+With a compatible GAIA running, the proxy can use selected guidance on eligible
+turns. It checks the guidance again before dispatch and before reporting
+delivery. Ordinary inference still works without GAIA or a resolved human
+principal.
+
+The proxy keeps guidance out of response metadata. It skips Apollo writeback
+for guided responses and subsequent turns that inherit their history.
+Principal-specific history still supports in-memory curation, compaction
+and eviction. The proxy keeps this history out of public archives and excludes
+conversation archives from general retrieval for these callers.
+
+For JSON and streaming responses, the proxy reports applied guidance only after
+the Rack server confirms a successful write of a completed assistant reply.
+Interrupted streams, tool-only replies and servers without a
+`rack.response_finished` callback produce no delivery receipt. Native replies
+include a `response_id` in the JSON payload or final stream event.
 
 ### Prompt audit capture
 
@@ -795,10 +827,11 @@ message IDs. The separate embedding/RAG content hash is unchanged.
 The post-response timeline records `published`, `spooled`, `disabled`, or `dropped`.
 `spooled` means transport retained the event for later delivery; it does not
 claim broker acceptance or successful delivery.
-GAIA observes the constructed local audit event even if delivery is disabled
-or dropped; additional transport-only compaction can make that local projection
-differ from the transmitted one. Consumers should use the transmitted `capture`
-metadata rather than assuming every event contains the full request.
+The proxy publishes prompt audits for human requests without using model output
+as evidence of a person's preferences. For other profiles, GAIA can observe the
+local event even when transport is disabled or drops the event. Transport can
+compact the payload further. Check the transmitted `capture` metadata for the
+fields that reached the consumer.
 
 ### Routing
 

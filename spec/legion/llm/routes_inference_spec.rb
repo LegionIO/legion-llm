@@ -200,6 +200,7 @@ if defined?(Sinatra::Base) && defined?(Legion::LLM::Routes)
     def make_pipeline_response(content: 'ok', tools: [], timeline: [], stop_reason: :end_turn, thinking: nil)
       double(
         'pipeline_response',
+        id:              'resp_native_legacy',
         message:         { role: :assistant, content: content },
         routing:         { provider: 'anthropic', model: 'claude-test', instance: 'default', tier: :cloud },
         tokens:          Legion::LLM::Usage.new(input_tokens: 7, output_tokens: 3),
@@ -392,6 +393,35 @@ if defined?(Sinatra::Base) && defined?(Legion::LLM::Routes)
       )
     end
 
+    it 'admits only the final user message and the server principal through the same pipeline as native namespaces' do
+      owner = { identity: 'reader', type: :human, principal_id: 'owner' }
+      stub_const('Legion::Identity::Request', Class.new)
+      allow(Legion::Identity::Request).to receive(:from_env).and_return(double(to_caller_hash: { requested_by: owner }))
+      stub_const('Legion::Gaia', Module.new)
+      allow(Legion::Gaia).to receive(:started?).and_return(true)
+      expect(Legion::Gaia).not_to receive(:ingest)
+
+      captured = []
+      executor = instance_double(Legion::LLM::Inference::Executor, call: make_pipeline_response)
+      allow(Legion::LLM::Inference::Executor).to receive(:new) do |request|
+        captured << request
+        executor
+      end
+      body = { messages: [{ role: 'user', content: 'Check the release' }], request_id: 'turn-1', conversation_id: 'thread',
+               caller: { requested_by: { principal_id: 'forged' } } }
+      terminal = body[:messages] + [{ role: 'assistant', content: 'done' }]
+      generated = body.merge(caller: { source: 'internal', client: 'legion-chat' })
+      [body, body.merge(messages: terminal), generated].each do |input|
+        expect(post_json('/api/llm/inference', input).status).to eq(200)
+      end
+
+      expect(captured.size).to eq(3)
+      expect(captured.first.caller[:requested_by]).to eq(owner)
+      expect(captured.first.conversation_id).to eq('thread')
+      expect(captured.first.id).to eq('turn-1')
+      expect(captured.map { |request| request.metadata.key?(:human_turn) }).to eq([true, false, false])
+    end
+
     it 'passes requested deferred tools through request metadata' do
       captured = nil
       response = make_pipeline_response
@@ -409,7 +439,7 @@ if defined?(Sinatra::Base) && defined?(Legion::LLM::Routes)
                            })
 
       expect(response.status).to eq(200)
-      expect(captured[:metadata]).to eq(requested_tools: ['legion.test.extra'])
+      expect(captured[:metadata].except(:human_turn)).to eq(requested_tools: ['legion.test.extra'])
     end
 
     it 'passes explicit API client tool passthrough metadata' do
@@ -493,6 +523,7 @@ if defined?(Sinatra::Base) && defined?(Legion::LLM::Routes)
           arguments: '{"query":"status"}'
         }
       }
+      expect(Legion::LLM::API::ResponseDelivery).not_to receive(:rendered!)
       response = make_pipeline_response(content: 'tool response', tools: [tool_call], stop_reason: :tool_use)
       executor = instance_double('Legion::LLM::Inference::Executor', call: response)
       logger = instance_double('Logger', debug: nil, error: nil, info: nil, warn: nil)
@@ -505,6 +536,7 @@ if defined?(Sinatra::Base) && defined?(Legion::LLM::Routes)
 
       expect(response.status).to eq(200)
       body = Legion::JSON.load(response.body)
+      expect(body[:data][:response_id]).to eq('resp_native_legacy')
       expect(body[:data][:tool_calls]).to eq([openai_tool_call])
       expect(body[:data][:stop_reason]).to eq('tool_use')
       expect(body[:data][:requires_tool_result]).to be true
@@ -525,6 +557,9 @@ if defined?(Sinatra::Base) && defined?(Legion::LLM::Routes)
         { type: 'tool_use', id: 'tc_1', name: 'legion_tools', input: { query: 'status' } },
         { 'type' => 'text', 'text' => 'reply' }
       ]
+      expect(Legion::LLM::API::ResponseDelivery).to receive(:rendered!).once.with(
+        env: kind_of(Hash), executor: anything, response_id: 'resp_native_legacy'
+      )
       response = make_pipeline_response(content: content_blocks)
       executor = instance_double('Legion::LLM::Inference::Executor', call: response)
 
@@ -559,6 +594,26 @@ if defined?(Sinatra::Base) && defined?(Legion::LLM::Routes)
       thinking_body = Legion::JSON.load(thinking_response.body)
       expect(thinking_body[:data][:content]).to eq('Hello! How can I help you today?')
       expect(thinking_body[:data][:thinking]).to eq(content: 'The user said "hello".', enabled: true)
+    end
+
+    it 'confirms the rendered ID only after a completed visible canonical stream' do
+      executor = instance_double(Legion::LLM::Inference::Executor, tool_event_handler: nil)
+      allow(executor).to receive(:tool_event_handler=)
+      allow(Legion::LLM::Inference::Executor).to receive(:new).and_return(executor)
+      allow(executor).to receive(:call_stream) do |&block|
+        block.call(Legion::Extensions::Llm::Canonical::Chunk.thinking_delta(delta: 'hidden', request_id: 'stream-1'))
+        block.call(Legion::Extensions::Llm::Canonical::Chunk.text_delta(delta: 'visible', request_id: 'stream-1'))
+        block.call(Legion::Extensions::Llm::Canonical::Chunk.done(request_id: 'stream-1', stop_reason: :end_turn))
+        make_pipeline_response(content: 'visible')
+      end
+      expect(Legion::LLM::API::ResponseDelivery).to receive(:rendered!).once.with(
+        env: kind_of(Hash), executor: executor, response_id: 'resp_native_legacy'
+      )
+      response = post_json('/api/llm/inference', { messages: [{ role: 'user', content: 'example' }], stream: true },
+                           'HTTP_ACCEPT' => 'text/event-stream')
+      expect(response.status).to eq(200)
+      expect(response.body).to include('"content":"visible"', '"response_id":"resp_native_legacy"')
+      expect(response.body).not_to include('hidden', 'Canonical::Chunk')
     end
 
     it 'streams text and tool events for daemon consumers' do
@@ -600,6 +655,7 @@ if defined?(Sinatra::Base) && defined?(Legion::LLM::Routes)
       expect(response.body).to include('event: tool-progress')
       expect(response.body).to include('event: tool-result')
       expect(response.body).to include('event: done')
+      expect(response.body).to include('"response_id":"resp_native_legacy"')
     end
 
     it 'returns client tool calls in done without live tool events when the server does not execute them' do

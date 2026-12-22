@@ -195,8 +195,24 @@ module Legion
             log_step_debug(:rag_context, :apollo_query, strategy: strategy, limit: limit, min_confidence: confidence)
 
             general = apollo_retrieve_general(query: query, limit: limit, confidence: confidence)
+            if Legion::LLM::Inference::Conversation.history_key(request: @request).is_a?(Legion::LLM::Inference::Conversation::HistoryKey)
+              # A public thread tag cannot establish ownership. Even general
+              # search can return an older conversation archive by similarity.
+              log_step_debug(:rag_context, :history_skipped, reason: :owner_scope_unavailable)
+              public_result = normalize_apollo_result(general)
+              entries = public_result[:entries].reject { |entry| conversation_archive?(entry: entry) }
+              return merge_apollo_results(public_result.merge(entries: entries), limit: limit)
+            end
+
             history = apollo_retrieve_conversation_history(query: query, limit: limit, confidence: confidence)
             merge_apollo_results(general, history, limit: limit)
+          end
+
+          def conversation_archive?(entry:)
+            fields = entry.transform_keys(&:to_sym)
+            fields[:source_channel] == 'llm_context_curator' || fields[:content_type].to_s == 'conversation_turn' ||
+              fields[:knowledge_domain].to_s == 'conversation_history' || fields[:domain].to_s == 'conversation_history' ||
+              fields[:tags].to_s.include?('llm_conversation_history')
           end
 
           def filter_excluded_source_agents(result)

@@ -1,8 +1,10 @@
 # frozen_string_literal: true
 
+require 'digest/sha2'
 require 'monitor'
 require 'securerandom'
 
+require 'legion/json'
 require 'legion/logging/helper'
 require 'legion/extensions/llm/canonical'
 require 'legion/llm/inference/conversation/history'
@@ -16,6 +18,12 @@ module Legion
 
         METADATA_ROLE = :__metadata__
         CURATED_ROLE  = :__curated__
+
+        # A wire ID can be any client-supplied string. Keep owned records in
+        # a distinct key type, even if a caller replays a printed key.
+        HistoryKey = ::Data.define(:public_id, :scope) do
+          def to_s = public_id.to_s
+        end
 
         class << self
           def append(conversation_id, role:, content:, parent_id: nil, sidechain: false,
@@ -83,7 +91,7 @@ module Legion
             detached(result.sort_by { |message| message[:seq] })
           end
 
-          def ingest_turn(conversation_id:, messages:, generated_messages:, assistant_message:, task_id: nil, history_mode: :replay, **)
+          def ingest_turn(conversation_id:, messages:, generated_messages:, assistant_message:, task_id: nil, history_mode: :replay, protected_context: false, **)
             raise ArgumentError, 'history_mode must be :delta or :replay' unless %i[delta replay].include?(history_mode)
 
             canonical_class = Legion::Extensions::Llm::Canonical::Message
@@ -138,6 +146,7 @@ module Legion
                     generation:          record[:generation]
                   }.freeze
                   ::Thread.handle_interrupt(::Exception => :never) do
+                    record[:protected_context] = true if protected_context
                     record[:messages] = next_messages
                     record[:replay_state] = next_state
                   end
@@ -167,6 +176,32 @@ module Legion
               end
             end
             result
+          end
+
+          # The host binds principal_id to its verified issuer and tenant.
+          # Tool continuations carry the same caller without a human-turn marker.
+          def history_key(request: nil, conversation_id: nil, requested_by: nil, **)
+            if request
+              conversation_id = request.conversation_id
+              requested_by = request.caller[:requested_by] if request.is_a?(Legion::LLM::Inference::Request) && request.caller.is_a?(Hash)
+            end
+            return conversation_id unless conversation_id && requested_by.is_a?(Hash) && requested_by[:type].to_s == 'human'
+
+            principal = requested_by[:principal_id]
+            return conversation_id unless principal.is_a?(String) && !principal.strip.empty?
+
+            # Only requested_by can carry a host-authorized project. Request
+            # metadata and nested caller context are client-controlled.
+            scope = Digest::SHA256.hexdigest(Legion::JSON.dump(requested_by.values_at(:issuer, :tenant_id, :principal_id, :project)))
+            HistoryKey.new(public_id: detached(conversation_id, immutable: true), scope: scope.freeze)
+          end
+
+          # ReplayState freezes its entries and indexes. Reading an existing
+          # journal never creates an empty conversation or clones its history.
+          def replay_state(conversation_id:, **)
+            with_record(conversation_id, create: false) do |record|
+              record[:write_monitor].synchronize { record[:replay_state] }
+            end
           end
 
           def conversation_exists?(conversation_id)
@@ -390,7 +425,7 @@ module Legion
               record[:write_monitor].synchronize do
                 raw = detached(record[:messages], immutable: true)
                 public_rows = raw.reject { |message| internal_role?(message[:role]) }
-                Snapshot.new(lease: nil, generation: record[:generation], revision: record[:revision],
+                Snapshot.new(lease: nil, generation: record[:generation], revision: record[:revision], protected_context: record[:protected_context],
                              raw_messages: raw, messages: chain_or_seq(public_rows), owned_regular_ids: [])
               end
             end
@@ -679,6 +714,7 @@ module Legion
           end
 
           def canonical_storage_row(message:, conversation_id:, task_id:)
+            conversation_id = conversation_id.public_id if conversation_id.is_a?(HistoryKey)
             row = { role: message.role, content: message.text, conversation_id:, task_id: }
             row[:tool_calls] = detached(message.tool_calls) if message.tool_calls
             row[:tool_call_id] = message.tool_call_id if message.tool_call_id

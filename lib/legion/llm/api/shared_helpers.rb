@@ -553,17 +553,6 @@ module Legion
             client:       caller_client_string(env)
           }
 
-          # Carry parent request reference for ledger enrichment (avoids DB queries at emit time)
-          if (turn_metadata = env['HTTP_X_CODEX_TURN_METADATA'])
-            begin
-              parsed = Legion::JSON.load(turn_metadata)
-              caller_hash[:parent_request_ref] = parsed['turn_id'] if parsed['turn_id']
-              caller_hash[:codex_turn_metadata] = parsed
-            rescue StandardError => e
-              handle_exception(e, level: :debug, handled: true, operation: 'llm.api.build_server_caller.turn_metadata')
-            end
-          end
-
           caller_hash.merge(safe_caller_fields)
         end
 

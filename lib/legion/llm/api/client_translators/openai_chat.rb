@@ -83,7 +83,7 @@ module Legion
             )
           end
 
-          def build_inference_request(canonical_request, request_id:, server_caller:, modality: nil)
+          def build_inference_request(canonical_request, request_id:, server_caller:, modality: nil, origin: {}, **)
             tool_defs = build_tool_definitions(canonical_request.tools)
 
             extra = {}
@@ -114,7 +114,7 @@ module Legion
               thinking:        canonical_request.thinking,
               caller:          server_caller,
               conversation_id: canonical_request.conversation_id,
-              metadata:        metadata.compact,
+              metadata:        metadata.compact.merge(origin),
               stream:          canonical_request.stream == true,
               modality:        modality,
               cache:           { strategy: :default, cacheable: true },
@@ -246,6 +246,8 @@ module Legion
           class Events
             include Legion::Logging::Helper
             include ServerToolTranscript
+
+            attr_reader :completed_response_id
 
             def initialize(out:, request_id:, model:, conv_id: nil, include_reasoning: true)
               @out = out
@@ -381,6 +383,7 @@ module Legion
               emit_chunk(done_chunk)
               @out << "data: [DONE]\n\n"
               @done_emitted = true
+              @completed_response_id = done_chunk[:id] if finish_reason == 'stop'
             end
 
             def on_error(message:, type:, status_code:)

@@ -22,7 +22,8 @@ module Legion
               return
             end
 
-            state   = Inference::Conversation.read_sticky_state(@request.conversation_id)
+            conv_id = Legion::LLM::Inference::Conversation.history_key(request: @request)
+            state   = Legion::LLM::Inference::Conversation.read_sticky_state(conv_id)
             history = state[:tool_call_history] || []
             if history.empty?
               log_step_debug(:tool_history, :skipped, reason: :empty_history)

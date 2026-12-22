@@ -60,7 +60,7 @@ module Legion
           # ContextAccounting walks canonical structs / content blocks; the
           # injected system carries baseline + history + RAG + skills.
           def estimate_input_tokens
-            injected_system = EnrichmentInjector.inject(
+            injected_system = @gaia_injected_system || Legion::LLM::Inference::EnrichmentInjector.inject(
               system:      @request.system,
               enrichments: @enrichments || {}
             )

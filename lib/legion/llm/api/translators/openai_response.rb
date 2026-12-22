@@ -13,6 +13,8 @@ module Legion
 
           FINISH_REASON_MAP = {
             'stop'           => 'stop',
+            'end_turn'       => 'stop',
+            'stop_sequence'  => 'stop',
             'length'         => 'length',
             'tool_calls'     => 'tool_calls',
             'content_filter' => 'content_filter'

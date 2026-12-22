@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
 require 'legion/logging/helper'
+require 'legion/llm/api/openai/reply'
+require 'legion/llm/inference/steps/human_turn'
 require 'legion/llm/api/namespaces/helpers'
 require 'legion/llm/api/client_translators/openai_chat'
 require 'legion/llm/api/stream_assembler'
@@ -38,15 +40,15 @@ module Legion
                   streaming = canonical_request.stream
                   include_reasoning = canonical_request.metadata[:include_reasoning] != false
 
-                  Completions.gaia_ingest(body[:messages], request_id, identity_canonical_name(env))
-
+                  canonical_format = Legion::LLM::API::DebugFormats.canonical_format?(env)
+                  echo_request = Legion::LLM::API::DebugFormats.echo_request?(env)
+                  current = body[:messages].last unless canonical_format || echo_request
+                  origin = Legion::LLM::Inference::Steps::HumanTurn.origin(body: body, env: env, current: current, conversation: canonical_request.conversation_id)
+                  server_caller = build_server_caller(source: 'openai_compat', path: request.path, env: env, caller_context: canonical_request.metadata[:caller_context])
+                  reply = Legion::LLM::API::OpenAI::Reply.new(request_id: request_id, caller: server_caller, origin: origin,
+                                                              client_id: body[:request_id] || env['HTTP_X_CLIENT_REQUEST_ID'])
                   inference_request = translator.build_inference_request(
-                    canonical_request,
-                    request_id:    request_id,
-                    server_caller: build_server_caller(
-                      source: 'openai_compat', path: request.path, env: env,
-                      caller_context: canonical_request.metadata[:caller_context]
-                    )
+                    canonical_request, request_id: request_id, origin: origin, server_caller: server_caller
                   )
 
                   log.info('[llm][api][namespaces][openai][chat] action=accepted ' \
@@ -54,9 +56,6 @@ module Legion
                            "messages=#{canonical_request.messages.size} tools=#{canonical_request.tools.size}")
 
                   executor = Legion::LLM::Inference::Executor.new(inference_request)
-
-                  canonical_format = Legion::LLM::API::DebugFormats.canonical_format?(env)
-                  echo_request = Legion::LLM::API::DebugFormats.echo_request?(env)
 
                   if streaming
                     # SSOT v3 §19: select + acquire the exact lane BEFORE opening SSE
@@ -66,12 +65,12 @@ module Legion
 
                     content_type 'text/event-stream'
                     headers 'Cache-Control' => 'no-cache', 'Connection' => 'keep-alive', 'X-Accel-Buffering' => 'no'
-                    stream do |out|
+                    rendered = stream do |out|
                       emitter = if canonical_format
                                   Legion::LLM::API::DebugFormats.canonical_event_emitter(out)
                                 else
                                   translator.events_emitter(
-                                    out, request_id: request_id, model: model,
+                                    out, request_id: reply.wire_id, model: model,
                                          include_reasoning: include_reasoning
                                   )
                                 end
@@ -79,7 +78,7 @@ module Legion
 
                       assembler = Legion::LLM::API::StreamAssembler.new(
                         emitter:      emitter,
-                        request_id:   request_id,
+                        request_id:   reply.wire_id,
                         model:        model,
                         initial_lane: preflight_lane || { id: 'unknown:pending' }
                       )
@@ -92,6 +91,7 @@ module Legion
                         stream:            true,
                         started_at:        request_started_at
                       )
+                      reply.stream_finished!(assembler: assembler, emitter: emitter, executor: executor, env: env) unless canonical_format
                     rescue Legion::LLM::API::StreamAssembler::StreamClosed
                       # Client disconnected — caller treats as cancellation per G10.
                     rescue IOError, Errno::EPIPE
@@ -102,6 +102,7 @@ module Legion
                       out << "data: #{Legion::JSON.dump({ error: { message: e.message, type: 'server_error' } })}\n\n"
                       out << "data: [DONE]\n\n"
                     end
+                    Legion::LLM::API::ResponseDelivery.wrap(env: env, body: rendered)
                   else
                     pipeline_response = executor.call
                     log_api_completion_summary(
@@ -122,12 +123,12 @@ module Legion
                       body_string
                     else
                       response_body = translator.format_response(
-                        pipeline_response, model: model, request_id: request_id, include_reasoning: include_reasoning
+                        pipeline_response, model: model, request_id: reply.wire_id, include_reasoning: include_reasoning
                       )
                       response_body = Legion::LLM::API::DebugFormats.attach_echo_request(response_body, canonical_request) if echo_request
                       content_type :json
                       status 200
-                      Legion::JSON.dump(response_body)
+                      reply.serialize(body: response_body, response: pipeline_response, executor: executor, env: env)
                     end
                   end
                 rescue Legion::LLM::Errors::InvalidRequest => e
@@ -178,30 +179,6 @@ module Legion
                 log.debug('[llm][api][namespaces][openai][chat] routes registered')
               rescue StandardError => e
                 handle_exception(e, level: :error, handled: false, operation: 'llm.api.namespaces.openai.chat.register')
-              end
-
-              # Optional GAIA ingestion for the last user message — preserved
-              # from the legacy route. The translator handles parsing; this is
-              # a sidecar enrichment that continues to live on the route since
-              # it depends on the GAIA singleton + identity helpers.
-              def self.gaia_ingest(messages, request_id, caller_identity)
-                return unless defined?(Legion::Gaia) && Legion::Gaia.respond_to?(:started?) && Legion::Gaia.started?
-
-                last_user = Array(messages).select { |m| (m[:role] || m['role']).to_s == 'user' }.last
-                prompt = (last_user || {})[:content] || (last_user || {})['content'] || ''
-                return if prompt.to_s.empty?
-
-                frame = Legion::Gaia::InputFrame.new(
-                  content:      prompt.to_s,
-                  channel_id:   :api,
-                  content_type: :text,
-                  auth_context: { identity: caller_identity },
-                  metadata:     { source_type: :human_direct, salience: 0.9 }
-                )
-                Legion::Gaia.ingest(frame)
-                log.debug("[llm][api][namespaces][openai][chat] action=gaia_ingest request_id=#{request_id}")
-              rescue StandardError => e
-                log.warn("[llm][api][namespaces][openai][chat] gaia_ingest failed: #{e.message}")
               end
             end
           end

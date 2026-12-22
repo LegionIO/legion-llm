@@ -15,16 +15,27 @@ module Legion
           include Legion::LLM::Inference::RegistryTools
 
           def native_dispatch_options
-            injected_system = if @native_tool_loop_round.to_i.positive?
+            withdrawn = @gaia_projection && !gaia_guidance_current?
+            if withdrawn
+              @gaia_projection = nil
+              @gaia_injected_system = nil
+              @gaia_rendered = false
+              @enrichments.delete('gaia:advisory')
+              @enrichments.delete('gaia:routing_hint')
+              @gaia_suppressed_tool_names = nil
+              @native_dispatch_tools = nil
+              @native_tool_definitions = nil
+            end
+            injected_system = if @native_tool_loop_round.to_i.positive? && !withdrawn
                                 @cached_injected_system
                               else
-                                @cached_injected_system = EnrichmentInjector.inject(
+                                @cached_injected_system = @gaia_injected_system || Legion::LLM::Inference::EnrichmentInjector.inject(
                                   system:      @request.system,
                                   enrichments: @enrichments
                                 )
                               end
 
-            record_system_accounting(injected_system) if @native_tool_loop_round.to_i.zero?
+            record_system_accounting(injected_system) if withdrawn || @native_tool_loop_round.to_i.zero?
 
             options = {
               system:            injected_system,

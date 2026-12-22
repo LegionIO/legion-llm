@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
 require 'legion/logging/helper'
+require 'timeout'
+require 'legion/llm/inference/enrichment_injector'
 require 'legion/llm/inference/registry_tools'
 require_relative 'logging'
 module Legion
@@ -13,40 +15,52 @@ module Legion
           include Steps::Logging
 
           def step_gaia_advisory
+            @gaia_projection = nil
+            @gaia_injected_system = nil
+            @gaia_rendered = false
+            @delivery_receipt = nil
             if Legion::Settings[:llm][:gaia][:advisory_enabled] == false
               log_step_debug(:gaia_advisory, :skipped, reason: :disabled_by_settings)
               return
             end
-            unless defined?(::Legion::Gaia) && ::Legion::Gaia.started?
+            # GAIA is an optional host integration. Some clients load its
+            # namespace without installing the advisory service.
+            unless defined?(Legion::Gaia.started?) && defined?(Legion::Gaia.advise) && Legion::Gaia.started?
               log_step_debug(:gaia_advisory, :skipped, reason: :gaia_unavailable)
               @warnings << 'GAIA unavailable for pre-request shaping'
               return
             end
 
-            log_step_debug(:gaia_advisory, :request_advisory, message_count: @request.messages.size)
-            advisory = ::Legion::Gaia.advise(
-              conversation_id: @request.conversation_id,
-              messages:        @request.messages,
-              caller:          @request.caller
-            )
-
-            if advisory.nil? || advisory.empty?
+            advisory = request_gaia_advice
+            unless advisory.is_a?(Hash) && !advisory.empty?
               log_step_debug(:gaia_advisory, :skipped, reason: :empty_advisory)
               return
             end
 
-            enrich_advisory_with_partner_context(advisory)
+            if @human_identity
+              @gaia_projection = Legion::LLM::Inference::EnrichmentInjector.gaia_projection(
+                advisory: advisory, identity: @human_identity, conversation_id: @human_conversation_id, context_key: @human_observation[:context_key]
+              )
+              if @gaia_projection && !gaia_guidance_current?
+                @gaia_projection = nil
+                return
+              end
+            end
 
-            calibration_weights = fetch_calibration_weights
-            advisory[:calibration_weights] = calibration_weights if calibration_weights
+            # The audit and response receive operational hints only. Human guidance
+            # comes from the scoped GAIA projection, never a second Apollo lookup.
+            advisory = public_advisory(advisory: advisory)
+            unless @human_identity
+              enrich_advisory_with_partner_context(advisory)
+              calibration_weights = fetch_calibration_weights
+              advisory[:calibration_weights] = calibration_weights if calibration_weights
+            end
 
             @enrichments['gaia:advisory'] = {
               content:   advisory_summary(advisory),
               data:      advisory,
               timestamp: Time.now
             }
-
-            # system_prompt is injected via gaia:system_prompt enrichment key below
 
             if advisory[:routing_hint]
               hint = advisory[:routing_hint]
@@ -64,21 +78,16 @@ module Legion
               from: 'gaia', to: 'pipeline'
             )
 
-            advisory_id = advisory[:advisory_id] || advisory['advisory_id']
-            if advisory_id
-              @applied_signals[:advisory_id]    = advisory_id
-              @applied_signals[:advisory_types] = classify_advisory_types(advisory)
-            end
-
             log_step_info(
               :gaia_advisory,
               :complete,
               advisory_types:    classify_advisory_types(advisory).join(','),
-              has_system_prompt: advisory.key?(:system_prompt),
+              has_system_prompt: !@gaia_projection.nil?,
               has_routing_hint:  advisory.key?(:routing_hint)
             )
-          rescue StandardError => e
-            @warnings << "GAIA advisory error: #{e.message}"
+          rescue IOError, SystemCallError, Timeout::Error, RuntimeError, EncodingError => e
+            @gaia_projection = nil
+            @warnings << 'GAIA advisory unavailable'
             handle_exception(e, level: :warn, operation: 'llm.pipeline.steps.gaia_advisory')
           end
 
@@ -111,15 +120,83 @@ module Legion
 
           private
 
+          def request_gaia_advice
+            caller = @request.caller
+            return unless caller.nil? || caller.is_a?(Hash)
+
+            principal = caller&.dig(:requested_by)
+            return unless principal.nil? || principal.is_a?(Hash)
+
+            unless @human_identity
+              # Legacy in-process jobs can still receive tool hints. A rejected
+              # human or API turn must never be revived from caller metadata.
+              return if principal&.dig(:type).to_s == 'human' || caller&.key?(:path)
+              return if %w[api openai_responses openai_compat anthropic_compat].include?(caller&.dig(:source).to_s)
+
+              return Legion::Gaia.advise(conversation_id: @request.conversation_id, messages: [], caller: caller)
+            end
+            return unless principal&.dig(:type).to_s == 'human' && principal[:principal_id] == @human_identity
+            return unless @human_message&.role == :user && @human_exchange_id && @human_conversation_id
+
+            observation = @human_observation
+            return unless defined?(Legion::Gaia.advisory_current?) && observation[:context_key].is_a?(String) && !observation[:context_key].strip.empty?
+
+            Legion::Gaia.advise(
+              caller: { requested_by: { type: :human, principal_id: @human_identity } },
+              conversation_id: @human_conversation_id, exchange_id: @human_exchange_id,
+              messages: [@human_message], context_key: observation[:context_key]
+            )
+          end
+
+          # A streaming preflight, a provider retry and the final response can
+          # be separated by a pause, a scope change or a revoked proposal.
+          def gaia_guidance_current?
+            return false unless @gaia_projection && Legion::Settings[:llm][:gaia][:advisory_enabled] == true
+            return false unless defined?(Legion::Gaia.started?) && defined?(Legion::Gaia.advisory_current?) && Legion::Gaia.started?
+
+            Legion::Gaia.advisory_current?(
+              advisory_id: @gaia_projection.fetch(:advisory_id), identity: @human_identity,
+              conversation_id: @human_conversation_id, exchange_id: @human_exchange_id,
+              context_key: @gaia_projection.fetch(:context_key)
+            ) == true
+          rescue IOError, SystemCallError, Timeout::Error, RuntimeError => e
+            handle_exception(e, level: :warn, operation: 'llm.pipeline.steps.gaia_advisory.current')
+            false
+          end
+
+          def public_advisory(advisory:)
+            summary = advisory.slice(:high_stakes, :debate_recommended).select { |_field, value| [true, false].include?(value) }
+            %i[tool_hint suppress].each do |field|
+              next unless advisory[field].is_a?(Array)
+
+              summary[field] = advisory[field].select { |value| value.is_a?(String) || value.is_a?(Symbol) }
+            end
+            summary[:valence] = advisory[:valence].grep(Numeric) if advisory[:valence].is_a?(Array)
+            summary[:valence] = advisory[:valence] if advisory[:valence].is_a?(Numeric)
+            hint = advisory[:routing_hint]
+            summary[:routing_hint] = hint.slice(:tier, :recommended_tier, :model, :provider).select { |_key, value| value.is_a?(String) || value.is_a?(Symbol) } if hint.is_a?(Hash)
+            window = advisory[:context_window]
+            case window
+            when Array then summary[:context_window] = window.size
+            when Numeric then summary[:context_window] = window
+            when Hash
+              summary[:context_window] = window.slice(:limit, :max_entries, :context_limit, :rag, :rag_compact).select { |_key, value| value.is_a?(Numeric) }
+            end
+            summary
+          end
+
           def advisory_summary(advisory)
             parts = []
-            parts << "valence:#{advisory[:valence]&.first}" if advisory[:valence]
+            parts << 'valence' if advisory[:valence]
             parts << "tools:#{advisory[:tool_hint]&.length}" if advisory[:tool_hint]
-            parts << "suppress:#{advisory[:suppress]&.join(',')}" if advisory[:suppress]
+            parts << "suppress:#{advisory[:suppress].size}" if advisory[:suppress]
+            parts << 'guidance' if @gaia_projection
             parts.empty? ? 'no enrichment' : parts.join(', ')
           end
 
           def enrich_advisory_with_partner_context(advisory)
+            return unless @request.caller&.dig(:requested_by, :type).to_s == 'agent'
+
             unless defined?(::Legion::Gaia::BondRegistry)
               log_step_debug(:gaia_advisory, :partner_context_skipped, reason: :bond_registry_unavailable)
               return
@@ -223,7 +300,7 @@ module Legion
               return nil
             end
 
-            raw = Legion::JSON.parse(result[:results].first[:content])
+            raw = Legion::JSON.load(result[:results].first[:content])
             log_step_debug(:gaia_advisory, :calibration_loaded)
             raw[:weights]
           rescue StandardError => e

@@ -2,6 +2,10 @@
 
 require 'securerandom'
 require 'legion/logging/helper'
+require 'legion/llm/api/debug_formats'
+require 'legion/llm/api/openai/reply'
+require 'legion/llm/api/stream_assembler'
+require 'legion/llm/inference/steps/human_turn'
 require 'legion/llm/types'
 
 module Legion
@@ -48,20 +52,19 @@ module Legion
 
               tool_declarations = Legion::LLM::API::OpenAI::ChatCompletions.build_openai_tool_classes(normalized[:tools])
 
-              # ── Gaia ingest (mirrors native endpoint pre-pipeline awareness) ────
-              Legion::LLM::API::OpenAI::ChatCompletions.gaia_ingest(
-                body[:messages], request_id, identity_canonical_name(env)
-              )
-
               effective_caller = build_server_caller(
                 source: 'openai_compat', path: request.path, env: env,
                 caller_context: ext[:caller_context]
               )
 
+              current = body[:messages].last unless Legion::LLM::API::DebugFormats.canonical_format?(env) || Legion::LLM::API::DebugFormats.echo_request?(env)
+              origin = Legion::LLM::Inference::Steps::HumanTurn.origin(body: body, env: env, current: current, conversation: ext[:conversation_id])
+              reply = Legion::LLM::API::OpenAI::Reply.new(request_id: request_id, caller: effective_caller, origin: origin, client_id: body[:request_id])
               inference_request = Legion::LLM::API::OpenAI::ChatCompletions.build_inference_request(
                 request_id: request_id, normalized: normalized, model: model,
                 tool_declarations: tool_declarations, caller: effective_caller,
                 streaming: streaming, ext: ext,
+                origin: origin,
                 history_mode: body.fetch(:history_mode, :replay)
               )
 
@@ -73,28 +76,21 @@ module Legion
                         'Connection'        => 'keep-alive',
                         'X-Accel-Buffering' => 'no'
 
-                stream do |out|
+                rendered = stream do |out|
                   full_text = +''
+                  evidence = Legion::LLM::API::StreamAssembler::DeliveryEvidence.new
                   text_delta_lines = [] # buffer until we know if tool calls exist
 
                   pipeline_response = executor.call_stream do |chunk|
                     Legion::LLM::API::OpenAI::ChatCompletions.emit_reasoning_delta(
-                      out, chunk, model, request_id, include_reasoning
+                      out, chunk, model, reply.wire_id, include_reasoning
                     )
-                    # ANNOTATE (G3/L4-family, legacy tree): the provider
-                    # boundary yields Canonical::Chunk — for a canonical
-                    # chunk the .to_s fallback leaks the chunk's Ruby
-                    # inspect string to the client as text (and
-                    # emit_reasoning_delta's .thinking read never fires for
-                    # canonical thinking_delta chunks). The flat legacy API
-                    # tree (register_legacy) is a coordinated-wave deletion
-                    # surface; fixed with the tree, not inline.
-                    text = chunk.respond_to?(:content) ? chunk.content.to_s : chunk.to_s
+                    text = evidence.text_delta(chunk: chunk)
                     next if text.empty?
 
                     full_text << text
                     chunk_obj = Legion::LLM::API::Translators::OpenAIResponse.format_stream_chunk(
-                      text, model: model, request_id: request_id
+                      text, model: model, request_id: reply.wire_id
                     )
                     text_delta_lines << "data: #{Legion::JSON.dump(chunk_obj)}\n\n"
                   end
@@ -115,14 +111,14 @@ module Legion
                   final_model = (routing[:model] || routing['model'] || model).to_s
                   tool_calls.each_with_index do |tool_call, index|
                     tc_chunk = Legion::LLM::API::Translators::OpenAIResponse.format_stream_tool_call_chunk(
-                      tool_call, model: final_model, request_id: request_id, index: index
+                      tool_call, model: final_model, request_id: reply.wire_id, index: index
                     )
                     out << "data: #{Legion::JSON.dump(tc_chunk)}\n\n"
                   end
                   done_chunk = Legion::LLM::API::Translators::OpenAIResponse.format_stream_chunk(
                     nil,
                     model:         final_model,
-                    request_id:    request_id,
+                    request_id:    reply.wire_id,
                     finish_reason: tool_calls.empty? ? 'stop' : 'tool_calls',
                     usage:         {
                       prompt_tokens:     Legion::LLM::API::Translators::OpenAIResponse.extract_token_count(pipeline_response.tokens, :input),
@@ -138,6 +134,7 @@ module Legion
                   out << "data: [DONE]\n\n"
                   log.info('[llm][api][openai][chat_completions] action=stream_complete ' \
                            "request_id=#{request_id} model=#{final_model}")
+                  reply.legacy_stream_finished!(evidence: evidence, response: pipeline_response, executor: executor, response_id: done_chunk[:id], env: env) if tool_calls.empty?
                 rescue StandardError => e
                   handle_exception(e, level: :error, handled: false,
                                    operation: 'llm.api.openai.chat_completions.stream',
@@ -145,17 +142,18 @@ module Legion
                   out << "data: #{Legion::JSON.dump({ error: { message: e.message, type: 'server_error' } })}\n\n"
                   out << "data: [DONE]\n\n"
                 end
+                Legion::LLM::API::ResponseDelivery.wrap(env: env, body: rendered)
               else
                 pipeline_response = executor.call
                 response_body = Legion::LLM::API::Translators::OpenAIResponse.format_chat_completion(
-                  pipeline_response, model: model, request_id: request_id,
+                  pipeline_response, model: model, request_id: reply.wire_id,
                   include_reasoning: include_reasoning
                 )
 
                 log.info("[llm][api][openai][chat_completions] action=complete request_id=#{request_id} model=#{response_body[:model]}")
                 content_type :json
                 status 200
-                Legion::JSON.dump(response_body)
+                reply.serialize(body: response_body, response: pipeline_response, executor: executor, env: env)
               end
             rescue Legion::LLM::AuthError => e
               handle_exception(e, level: :error, handled: true, operation: 'llm.api.openai.chat_completions.auth')
@@ -199,12 +197,12 @@ module Legion
 
           # Build the Inference::Request with full pipeline field set.
           def self.build_inference_request(request_id:, normalized:, model:, tool_declarations:, caller:, streaming:, ext:,
-                                           history_mode: :replay)
+                                           history_mode: :replay, origin: {}, **)
             extra = {}
             extra[:tier] = ext[:tier].to_sym if ext[:tier]
             extra[:cwd] = ext[:cwd] if ext[:cwd]
 
-            metadata = { requested_tools: ext[:requested_tools] }
+            metadata = origin.merge(requested_tools: ext[:requested_tools])
             metadata[:client_tool_passthrough] = ext[:client_tool_passthrough] unless ext[:client_tool_passthrough].nil?
             metadata[:client_tool_request_count] = normalized[:tools]&.size if normalized[:tools]&.any?
 
@@ -267,9 +265,17 @@ module Legion
 
           # Emit a reasoning_content delta chunk if the streaming chunk contains thinking.
           def self.emit_reasoning_delta(out, chunk, model, request_id, include_reasoning)
-            return unless include_reasoning && chunk.respond_to?(:thinking)
+            return unless include_reasoning
 
-            thinking_text = extract_chunk_text(chunk.thinking)
+            thinking_text = if chunk.is_a?(Legion::Extensions::Llm::Canonical::Chunk)
+                              return unless chunk.thinking_delta?
+
+                              Legion::LLM::API::StreamAssembler::ChunkAdapter.delta_text(chunk.delta)
+                            elsif chunk.respond_to?(:thinking)
+                              extract_chunk_text(chunk.thinking)
+                            else
+                              return
+                            end
             return if thinking_text.empty?
 
             reasoning_chunk = Legion::LLM::API::Translators::OpenAIResponse.format_stream_delta_chunk(
@@ -292,28 +298,6 @@ module Legion
               completion_tokens: output_count,
               total_tokens:      input_count + output_count
             }
-          end
-
-          # Pre-pipeline Gaia ingest — mirrors the native endpoint's awareness update.
-          # Feeds the latest user prompt into Gaia so advisory/context is fresh.
-          def self.gaia_ingest(messages, request_id, caller_identity)
-            return unless defined?(Legion::Gaia) && Legion::Gaia.respond_to?(:started?) && Legion::Gaia.started?
-
-            last_user = Array(messages).select { |m| (m[:role] || m['role']).to_s == 'user' }.last
-            prompt = (last_user || {})[:content] || (last_user || {})['content'] || ''
-            return if prompt.to_s.empty?
-
-            frame = Legion::Gaia::InputFrame.new(
-              content:      prompt.to_s,
-              channel_id:   :api,
-              content_type: :text,
-              auth_context: { identity: caller_identity },
-              metadata:     { source_type: :human_direct, salience: 0.9 }
-            )
-            Legion::Gaia.ingest(frame)
-            log.debug("[llm][api][openai][chat_completions] action=gaia_ingest request_id=#{request_id}")
-          rescue StandardError => e
-            log.warn("[llm][api][openai][chat_completions] gaia_ingest failed: #{e.message}")
           end
         end
       end

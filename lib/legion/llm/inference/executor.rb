@@ -7,6 +7,7 @@ require_relative '../publisher_identity'
 require_relative '../tools/special'
 require_relative '../tools/mcp_execution'
 require 'legion/llm/inference/background'
+require 'legion/llm/inference/steps/human_turn'
 require_relative 'native_tool_loop'
 require_relative 'route_attempts'
 require_relative 'executor/routing'
@@ -29,6 +30,7 @@ module Legion
         include Steps::Rbac
         include Steps::Classification
         include Steps::Billing
+        include Legion::LLM::Inference::Steps::HumanTurn
         include Steps::GaiaAdvisory
         include Steps::PostResponse
         include Steps::RagContext
@@ -36,6 +38,15 @@ module Legion
         attr_reader :request, :profile, :timeline, :tracing, :enrichments,
                     :audit, :warnings, :discovered_tools, :confidence_score
         attr_accessor :tool_event_handler
+
+        # Internal handoff to the Rack response owner. Never serialize the
+        # principal, scoped selection or its source IDs in an inference response.
+        def delivery_receipt(**)
+          return unless @delivery_receipt
+          return @delivery_receipt if gaia_guidance_current?
+
+          @delivery_receipt = nil
+        end
 
         def context_accounting
           @context_accounting ||= ContextAccounting.empty
@@ -58,7 +69,7 @@ module Legion
 
         PRE_PROVIDER_STEPS = %i[
           tracing_init idempotency conversation_uuid context_load
-          rbac classification billing gaia_advisory tier_assignment rag_context
+          rbac classification billing human_turn gaia_advisory tier_assignment rag_context
           trigger_match sticky_runners skill_injector tool_history_inject tool_discovery
           routing request_normalization token_budget
         ].freeze
@@ -104,7 +115,7 @@ module Legion
         ToolResultEvent = Struct.new(:result, :tool_call_id, :tool_name, :started_at, :status, keyword_init: true)
 
         def initialize(request)
-          @request = request
+          @request = extract_turn_origin(request: request)
           @profile = Profile.derive(request.caller)
           @timeline = Timeline.new
           @tracing = nil
@@ -320,7 +331,7 @@ module Legion
         end
 
         def step_context_load
-          conv_id = @request.conversation_id
+          conv_id = Legion::LLM::Inference::Conversation.history_key(request: @request)
           @context_accounting[:component_status][:context_load] = :observed
           return unless conv_id
 
@@ -385,6 +396,7 @@ module Legion
         end
 
         def context_history_projection(snapshot:, curator:, conversation_id:, maintenance: true)
+          @protected_conversation_context = snapshot.protected_context
           intent = maintenance ? Legion::LLM::Inference::Conversation.pending_archive(snapshot: snapshot) : nil
           return if snapshot.messages.empty? && intent.nil?
 
@@ -1094,9 +1106,10 @@ module Legion
         end
 
         def step_context_store
-          conv_id = @request.conversation_id
+          conv_id = Legion::LLM::Inference::Conversation.history_key(request: @request)
           return unless conv_id
 
+          @protected_conversation_context ||= gaia_guidance_dispatched? if conv_id.is_a?(Legion::LLM::Inference::Conversation::HistoryKey)
           assistant = nil
           response_text = canonical_response_text(@raw_response)
           if response_text && !response_text.empty?
@@ -1111,6 +1124,7 @@ module Legion
           end
           receipt = Legion::LLM::Inference::Conversation.ingest_turn(
             conversation_id: conv_id, messages: @request.messages, history_mode: @request.history_mode,
+            protected_context: @protected_conversation_context,
             generated_messages: context_store_generated_messages, assistant_message: assistant,
             task_id: @request.respond_to?(:task_id) ? @request.task_id : nil
           )
@@ -1160,8 +1174,16 @@ module Legion
 
         def step_response_return
           populate_response_stats
-          fire_pipeline_observation
-          record_applied_to_gaia
+          @delivery_receipt = nil
+          return unless completed_human_response?
+
+          fire_pipeline_observation if @human_observation[:observed] == true
+          return unless gaia_guidance_dispatched?
+
+          applied = @gaia_projection.slice(:adjustment_ids, :behavioral_synapse_ids, :trace_ids, :context_key)
+          applied[:conversation_id] = @human_conversation_id
+          applied[:exchange_id] = @human_exchange_id
+          @delivery_receipt = { advisory_id: @gaia_projection.fetch(:advisory_id), identity: @human_identity, applied: applied.freeze }.freeze
         end
 
         def populate_response_stats
@@ -1181,34 +1203,32 @@ module Legion
         end
 
         def fire_pipeline_observation
-          return unless defined?(::Legion::Gaia) && ::Legion::Gaia.respond_to?(:observe_from_pipeline)
+          return unless defined?(Legion::Gaia.observe_from_pipeline) && defined?(Legion::Gaia.started?) && Legion::Gaia.started?
 
-          identity = @request.caller&.dig(:requested_by, :identity)
-          caller_type = @request.caller&.dig(:requested_by, :type)
-          return unless identity && caller_type&.to_sym == :human
-
-          exchange_id = @exchange_id || @request.id
-          ::Legion::Gaia.observe_from_pipeline(
-            identity:    identity,
-            caller:      @request.caller,
-            exchange_id: exchange_id
+          Legion::Gaia.observe_from_pipeline(
+            caller:          { requested_by: { type: :human, principal_id: @human_identity } },
+            conversation_id: @human_conversation_id,
+            exchange_id:     @human_exchange_id
           )
-        rescue StandardError => e
+        rescue IOError, SystemCallError, Timeout::Error, RuntimeError => e
           handle_exception(e, level: :warn, operation: 'llm.pipeline.response_return.observe_pipeline')
         end
 
-        def record_applied_to_gaia
-          return unless defined?(::Legion::Gaia) && ::Legion::Gaia.respond_to?(:record_response_applied)
-          return if @applied_signals[:advisory_id].nil? && @applied_signals[:behavioral_synapse_ids].empty?
+        def completed_human_response?
+          return false unless @human_identity && @human_exchange_id && @route_attempts.last&.fetch(:status) == :success
+          return false unless @raw_response.is_a?(Legion::Extensions::Llm::Canonical::Response)
+          return false unless %i[end_turn stop_sequence].include?(@raw_response.stop_reason)
+          return false if @raw_response.text.to_s.strip.empty? || @raw_response.tool_call? || @enrichments.key?('debate:result')
 
-          identity = @request.caller&.dig(:requested_by, :identity)
-          ::Legion::Gaia.record_response_applied(
-            advisory_id: @applied_signals[:advisory_id],
-            identity:    identity,
-            applied:     @applied_signals.dup
-          )
-        rescue StandardError => e
-          handle_exception(e, level: :warn, operation: 'llm.pipeline.response_return.record_applied')
+          # Provider prompt-token reuse is still a fresh answer. Replayed
+          # responses and incomplete or synthetic results are not deliveries.
+          @raw_response.metadata.none? do |key, value|
+            value && %w[cache_hit cached_response fallback cancelled partial error refusal].include?(key.to_s)
+          end
+        end
+
+        def gaia_guidance_dispatched?
+          @gaia_rendered && @gaia_projection && @gaia_injected_system && @cached_injected_system.equal?(@gaia_injected_system)
         end
 
         def finalize_context_accounting

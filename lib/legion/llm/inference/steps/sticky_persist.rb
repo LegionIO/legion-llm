@@ -22,7 +22,7 @@ module Legion
           def step_sticky_persist
             return unless sticky_persist_ready?
 
-            conv_id        = @request.conversation_id
+            conv_id        = Legion::LLM::Inference::Conversation.history_key(request: @request)
             state          = Inference::Conversation.read_sticky_state(conv_id).dup
             runners        = (state[:sticky_runners] || {}).dup
             deferred_count = state[:deferred_tool_calls] || 0

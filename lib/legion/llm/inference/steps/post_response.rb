@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'legion/logging/helper'
+require 'legion/llm/inference/profile'
 require_relative 'logging'
 
 module Legion
@@ -24,7 +25,11 @@ module Legion
               from: 'pipeline', to: 'llm.audit', data: { status: status }
             )
 
-            if defined?(Legion::Gaia::AuditObserver) && audit_event
+            # A model's route and tool choices are operational facts. They
+            # cannot establish personal preferences before or after delivery.
+            if Legion::LLM::Inference::Profile.derive(@request.caller) == :human
+              log_step_debug(:post_response, :gaia_audit_observer_skipped, reason: :human_turn)
+            elsif defined?(Legion::Gaia::AuditObserver) && audit_event
               log_step_debug(:post_response, :notify_gaia_audit_observer)
               Legion::Gaia::AuditObserver.instance.process_event(audit_event)
             else

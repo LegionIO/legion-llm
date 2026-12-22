@@ -37,6 +37,49 @@ module Legion
 
         class StreamClosed < StandardError; end
 
+        # Record only whether the final provider round contained answer text.
+        # The replay buffer also includes earlier narration and cannot prove it.
+        class DeliveryEvidence
+          include Legion::Logging::Helper
+
+          def start_round!(**)
+            @visible = false
+          end
+
+          def fail!(**)
+            @failed = true
+          end
+
+          def record!(chunk:, text:, **)
+            @visible = true if text.is_a?(String) && text.match?(/\S/)
+            return unless chunk.is_a?(Legion::Extensions::Llm::Canonical::Chunk)
+
+            reason = chunk.stop_reason
+            fail! if chunk.error? || ((chunk.done? || reason) && !%i[end_turn stop_sequence tool_use pause_turn].include?(reason))
+            start_round! if chunk.tool_call_delta? || %i[tool_use pause_turn].include?(reason)
+          end
+
+          # Only the flat HTTP routes also accept pre-canonical string deltas.
+          def text_delta(chunk:, **)
+            text = case chunk
+                   when Legion::Extensions::Llm::Canonical::Chunk
+                     chunk.text_delta? ? Legion::LLM::API::StreamAssembler::ChunkAdapter.delta_text(chunk.delta) : ''
+                   when String then chunk
+                   else chunk.respond_to?(:content) ? chunk.content.to_s : ''
+                   end
+            record!(chunk: chunk, text: text)
+            text
+          end
+
+          def reply_rendered?(response:, **)
+            completed?(reason: response.stop&.dig(:reason))
+          end
+
+          def completed?(reason:, **)
+            @visible == true && !@failed && %w[end_turn stop_sequence stop].include?(reason.to_s)
+          end
+        end
+
         # Emitter contract — every client format implements:
         #   on_start(model:, request_id:, input_tokens:)
         #   on_text_open(block_index:)                   — content_block_start text
@@ -97,6 +140,7 @@ module Legion
 
           @phase = :before_first_byte
           @closed = false
+          @delivery_evidence = DeliveryEvidence.new
           @started = false
           @next_block_index = 0
           @text_block_index = nil
@@ -117,6 +161,11 @@ module Legion
           @closed
         end
 
+        # This confirms rendering only. The Rack response owner verifies writes.
+        def reply_rendered?(**)
+          !closed? && @phase == :finished && @delivery_evidence.completed?(reason: @rendered_stop_reason)
+        end
+
         # Begin the SSE response. Idempotent; safe to call from finalize too.
         def start!
           return if @started || @closed
@@ -134,6 +183,8 @@ module Legion
 
           adapted = ChunkAdapter.normalize(chunk)
           return if adapted.nil?
+
+          @delivery_evidence.record!(chunk: chunk, text: adapted.text)
 
           # Tool call deltas may arrive interleaved with text/thinking — the
           # state machine flushes text/thinking blocks first then opens the
@@ -163,6 +214,7 @@ module Legion
         # Provider indices restart for each completion, not for the logical request.
         # Completed calls remain available to deduplicate final response emission.
         def provider_round_started(**)
+          @delivery_evidence.start_round!
           @tool_call_ids_by_index.clear
           @latest_tool_call_id = nil
         end
@@ -219,6 +271,7 @@ module Legion
           guard { @emitter.on_message_delta(stop_reason: stop_reason, output_tokens: usage[:output_tokens]) }
           guard { @emitter.on_done(stop_reason: stop_reason, usage: usage, model: resolved_model(final_response)) }
           emit_failover_trailers!
+          @rendered_stop_reason = stop_reason
           @phase = :finished
         rescue StandardError => e
           raise unless client_write_error?(e)
@@ -233,6 +286,7 @@ module Legion
           return if @closed
 
           start! unless @started
+          @delivery_evidence.fail!
           guard { @emitter.on_error(message: error.message, type: type, status_code: status) }
           @phase = :finished
         rescue StandardError => e
@@ -246,6 +300,7 @@ module Legion
         def provider_failed(error:, resolution:)
           return if @closed
 
+          @delivery_evidence.fail!
           @failover_events ||= []
           @failover_events << {
             provider: resolution.provider,
@@ -569,6 +624,7 @@ module Legion
           @text_block_index = @next_block_index
           @next_block_index += 1
           @text_block_open = true
+          @delivery_evidence.record!(chunk: nil, text: fallback)
           @full_text << fallback
           guard { @emitter.on_text_open(block_index: @text_block_index) }
           guard { @emitter.on_text_delta(block_index: @text_block_index, text: fallback) }

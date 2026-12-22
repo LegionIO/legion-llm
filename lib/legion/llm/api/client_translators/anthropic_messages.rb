@@ -72,7 +72,7 @@ module Legion
               params:          params,
               thinking:        thinking,
               stream:          body[:stream] == true,
-              conversation_id: resolve_conversation_id(body, env),
+              conversation_id: self.class.conversation_id(body: body, env: env) || "conv_#{SecureRandom.hex(8)}",
               caller:          nil,
               routing:         legion_routing_from_env(env),
               metadata:        {
@@ -86,10 +86,14 @@ module Legion
             )
           end
 
+          def self.conversation_id(body:, env:, **)
+            env['HTTP_X_LEGION_CONVERSATION_ID'] || body[:conversation_id] || env['HTTP_THREAD_ID'] || env['HTTP_X_CLAUDE_CODE_SESSION_ID']
+          end
+
           # Build an Inference::Request from a parsed Canonical::Request +
           # the raw env (the executor still consumes Inference::Request as of
           # P4a; this is the Phase-5 bridge).
-          def build_inference_request(canonical_request, request_id:, server_caller:, modality: nil)
+          def build_inference_request(canonical_request, request_id:, server_caller:, modality: nil, origin: {}, **)
             tool_defs = build_tool_definitions(canonical_request.tools)
 
             extra = {}
@@ -123,7 +127,7 @@ module Legion
               thinking:        canonical_request.thinking,
               cache:           { strategy: :default, cacheable: true },
               extra:           extra,
-              metadata:        canonical_request.metadata
+              metadata:        canonical_request.metadata.except(:human_turn).merge(origin)
             }
 
             apply_canonical_params_to_inference(request_kwargs, canonical_request.params,
@@ -190,7 +194,7 @@ module Legion
           class Events
             include Legion::Logging::Helper
 
-            attr_reader :request_id
+            attr_reader :request_id, :completed_response_id
 
             def initialize(out:, request_id:, model:, conv_id: nil)
               @out = out
@@ -203,7 +207,7 @@ module Legion
               emit('message_start', {
                      type:    'message_start',
                      message: {
-                       id:            request_id,
+                       id:            @request_id || request_id,
                        type:          'message',
                        role:          'assistant',
                        content:       [],
@@ -331,14 +335,15 @@ module Legion
             end
 
             def on_done(stop_reason:, usage:, model:)
-              _ = stop_reason
               _ = usage
               _ = model
               emit('message_stop', { type: 'message_stop' })
+              @completed_response_id = @request_id if !@failed && %i[end_turn stop_sequence].include?(stop_reason)
             end
 
             def on_error(message:, type:, status_code:)
               _ = status_code
+              @failed = true
               emit('error', { type: 'error', error: { type: type, message: message } })
             end
 
@@ -433,14 +438,6 @@ module Legion
             return body.transform_keys(&:to_sym) if body.respond_to?(:transform_keys)
 
             body
-          end
-
-          def resolve_conversation_id(body, env)
-            env['HTTP_X_LEGION_CONVERSATION_ID'] ||
-              body[:conversation_id] ||
-              env['HTTP_THREAD_ID'] ||
-              env['HTTP_X_CLAUDE_CODE_SESSION_ID'] ||
-              "conv_#{SecureRandom.hex(8)}"
           end
 
           def extract_external_refs(body, env)

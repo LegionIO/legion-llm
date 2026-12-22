@@ -30,6 +30,7 @@ RSpec.describe 'Legion::LLM::API::Namespaces::Native::Inference' do
   let(:mock_pipeline_response) do
     double(
       'Inference::Response',
+      id:              'resp_native',
       message:         { content: 'Hello, world!' },
       routing:         { model: 'llama3.2', provider: 'ollama', instance: 'local', tier: 'local' },
       tokens:          { input: 15, output: 25 },
@@ -61,13 +62,97 @@ RSpec.describe 'Legion::LLM::API::Namespaces::Native::Inference' do
 
     it 'returns 200 with response payload' do
       post '/api/llm/inference',
-           Legion::JSON.dump(valid_body),
+           Legion::JSON.dump(valid_body.merge(request_id: 'turn-1')),
            'CONTENT_TYPE' => 'application/json'
       expect(last_response.status).to eq(200)
       result = Legion::JSON.load(last_response.body)
+      expect(result[:data]).to include(request_id: 'turn-1', response_id: 'resp_native')
       expect(result[:data][:content]).to eq('Hello, world!')
       expect(result[:data][:model]).to eq('llama3.2')
     end
+
+    context 'when the host has GAIA enabled' do
+      let(:captured) { [] }
+      let(:owner) { { identity: 'reader', type: :human, principal_id: 'verified' } }
+
+      before do
+        stub_const('Legion::Gaia', Module.new)
+        allow(Legion::Gaia).to receive(:started?).and_return(true)
+        expect(Legion::Gaia).not_to receive(:ingest)
+        stub_const('Legion::Identity::Request', Class.new)
+        allow(Legion::Identity::Request).to receive(:from_env).and_return(double(to_caller_hash: { requested_by: owner }))
+        allow(Legion::LLM::Inference::Executor).to receive(:new) do |request|
+          captured << request
+          mock_executor
+        end
+      end
+
+      it 'passes only the server identity and current human turn to the executor' do
+        body = valid_body.merge(request_id: 'turn', conversation_id: 'thread', in_reply_to: 'response',
+                                caller: { requested_by: { principal_id: 'forged' } })
+        post '/api/llm/inference', Legion::JSON.dump(body), 'CONTENT_TYPE' => 'application/json'
+
+        expect(last_response.status).to eq(200)
+        expect(captured.length).to eq(1)
+        expect(captured.first.caller[:requested_by]).to eq(owner)
+        expect(captured.first.id).to eq('turn')
+        expect(captured.first.conversation_id).to eq('thread')
+        expect(captured.first.metadata).to have_key(:human_turn)
+        expect(captured.first.extra).not_to have_key(:human_turn)
+      end
+
+      it 'does not accept a human principal supplied only in the JSON body' do
+        allow(Legion::Identity::Request).to receive(:from_env).and_return(nil)
+        body = valid_body.merge(caller: { requested_by: { type: 'human', principal_id: 'forged' } })
+        post '/api/llm/inference', Legion::JSON.dump(body), 'CONTENT_TYPE' => 'application/json'
+
+        expect(last_response.status).to eq(200)
+        expect(captured.first.caller.dig(:requested_by, :principal_id)).not_to eq('forged')
+      end
+
+      it 'does not let generated CLI work forge a human turn through caller or body metadata' do
+        body = valid_body.merge(caller:   { source: 'internal', client: 'legion-chat' },
+                                metadata: { human_turn: { source_type: 'human_direct' } })
+        post '/api/llm/inference', Legion::JSON.dump(body), 'CONTENT_TYPE' => 'application/json'
+
+        expect(last_response.status).to eq(200)
+        expect(captured.first.metadata).not_to have_key(:human_turn)
+      end
+
+      it 'does not replay the last user message when the CLI returns tool results' do
+        messages = [
+          { role: 'user', content: 'Check the status' },
+          { role: 'assistant', content: '', tool_calls: [{ id: 'tool-1', name: 'status', arguments: {} }] },
+          { role: 'tool', tool_call_id: 'tool-1', content: 'ready' }
+        ]
+        post '/api/llm/inference', Legion::JSON.dump({ messages: messages }), 'CONTENT_TYPE' => 'application/json'
+
+        expect(last_response.status).to eq(200)
+        expect(captured.first.metadata).not_to have_key(:human_turn)
+      end
+    end
+
+    it 'offers the serialized response ID to the delivery observer exactly once' do
+      expect(Legion::LLM::API::ResponseDelivery).to receive(:rendered!).once.with(
+        env: kind_of(Hash), executor: mock_executor, response_id: 'resp_native'
+      )
+      post '/api/llm/inference', Legion::JSON.dump(valid_body), 'CONTENT_TYPE' => 'application/json'
+      expect(Legion::JSON.load(last_response.body).dig(:data, :response_id)).to eq('resp_native')
+    end
+
+    it 'does not claim delivery for incomplete, empty or tool-only replies' do
+      expect(Legion::LLM::API::ResponseDelivery).not_to receive(:rendered!)
+      [nil, :error, :content_filter, :max_tokens, :tool_use].each do |reason|
+        allow(mock_pipeline_response).to receive(:stop).and_return({ reason: reason })
+        post '/api/llm/inference', Legion::JSON.dump(valid_body), 'CONTENT_TYPE' => 'application/json'
+        expect(last_response.status).to eq(200)
+      end
+      allow(mock_pipeline_response).to receive(:stop).and_return({ reason: :end_turn })
+      allow(mock_pipeline_response).to receive(:message).and_return({ content: '    ' })
+      post '/api/llm/inference', Legion::JSON.dump(valid_body), 'CONTENT_TYPE' => 'application/json'
+      expect(last_response.status).to eq(200)
+    end
+
     it 'defaults native delivery to replay and preserves every supplied message' do
       captured_request = nil
       allow(Legion::LLM::Inference::Request).to receive(:build).and_wrap_original do |original, **kwargs|
@@ -198,8 +283,25 @@ RSpec.describe 'Legion::LLM::API::Namespaces::Native::Inference' do
       expect(last_response.status).to eq(502)
     end
 
+    it 'withholds delivery for a stream ending without a canonical terminal chunk' do
+      allow(mock_executor).to receive(:tool_event_handler=)
+      allow(mock_executor).to receive(:call_stream) do |&block|
+        block.call(Legion::Extensions::Llm::Canonical::Chunk.text_delta(delta: 'partial', request_id: 'incomplete'))
+        mock_pipeline_response
+      end
+      expect(Legion::LLM::API::ResponseDelivery).not_to receive(:rendered!)
+      post '/api/llm/inference',
+           Legion::JSON.dump(valid_body.merge(stream: true)),
+           'CONTENT_TYPE' => 'application/json', 'HTTP_ACCEPT' => 'text/event-stream'
+      expect(last_response.status).to eq(200)
+      expect(last_response.body).to include('partial')
+    end
+
     [false, true].each do |include_thinking|
       it "renders canonical text without leaking thinking, include_thinking=#{include_thinking}" do
+        expect(Legion::LLM::API::ResponseDelivery).to receive(:rendered!).once.with(
+          env: kind_of(Hash), executor: mock_executor, response_id: 'resp_native'
+        )
         canonical = Legion::Extensions::Llm::Canonical
         allow(mock_executor).to receive(:tool_event_handler=)
         allow(mock_executor).to receive(:call_stream) do |&block|
@@ -225,7 +327,7 @@ RSpec.describe 'Legion::LLM::API::Namespaces::Native::Inference' do
         thoughts = events.filter_map { |name, payload| payload[:delta] if name == 'thinking-delta' }.join
         expect(text).to eq('Hello, world!')
         expect(thoughts).to eq(include_thinking ? 'Private reasoning.' : '')
-        expect(events.find { |name, _payload| name == 'done' }.last[:content]).to eq(text)
+        expect(events.find { |name, _payload| name == 'done' }.last).to include(content: text, response_id: 'resp_native')
         expect(events.map(&:first)).not_to include('error')
         expect(last_response.body).not_to include('Canonical::Chunk')
         expect(last_response.body).not_to include('Private reasoning.') unless include_thinking

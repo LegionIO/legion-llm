@@ -317,6 +317,15 @@ module Legion
           # reaches either dispatch branch (direct callable or fleet wire).
           canonical_messages = Legion::LLM::Inference::Request.canonicalize_messages(messages)
           folded = fold_system_into_messages(messages: canonical_messages, system: system_text)
+          # Only the final canonical system message can establish that the
+          # selected text reached this attempt, never a budget preview.
+          if @gaia_projection
+            @gaia_rendered = folded.first&.role == :system && system_text.include?(@gaia_projection[:content]) &&
+                             folded.first.text.include?(@gaia_projection[:content])
+            # A later tool round can lose permission to use the guidance, but
+            # its input still contains results from this protected round.
+            @protected_conversation_context = true if @gaia_rendered
+          end
           projected = options.slice(*CONTRACT_OPTION_KEYS)
           params = projected[:params]
           params_class = Legion::Extensions::Llm::Canonical::Params

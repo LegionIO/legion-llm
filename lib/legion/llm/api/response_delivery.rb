@@ -1,0 +1,176 @@
+# frozen_string_literal: true
+
+require 'English'
+require 'legion/logging/helper'
+
+module Legion
+  module LLM
+    module API
+      # One request owns one Rack body and at most one delivery receipt. Returning
+      # from inference, serializing JSON and writing the last SSE event all precede
+      # the server's final write and flush.
+      class ResponseDelivery
+        include Legion::Logging::Helper
+
+        ENV_KEY = 'legion.llm.response_delivery'
+        APPLIED_IDS = %i[adjustment_ids behavioral_synapse_ids trace_ids].freeze
+
+        class << self
+          # Called only by the renderer of a completed visible assistant reply.
+          # JSON is rendered before #each, while SSE is rendered during #each.
+          def rendered!(env:, executor:, response_id:, **)
+            return unless supported?(env: env)
+
+            receipt = executor.delivery_receipt
+            return unless receipt
+
+            delivery = env[ENV_KEY] ||= new(callbacks: env['rack.response_finished'])
+            delivery.capture!(receipt: receipt, response_id: response_id)
+          end
+
+          def wrap(env:, body:, **)
+            return body unless supported?(env: env)
+            return body if body.is_a?(String) && !env.key?(ENV_KEY)
+
+            delivery = env[ENV_KEY] ||= new(callbacks: env['rack.response_finished'])
+            delivery.attach!(body: body)
+          end
+
+          private
+
+          def supported?(env:)
+            callbacks = env['rack.response_finished']
+            callbacks.is_a?(Array) && !callbacks.frozen? && !env['async.callback']
+          end
+        end
+
+        def initialize(callbacks:, **)
+          @lock = Mutex.new
+          @state = :pending
+          callbacks << lambda do |env, status, headers, error|
+            # Puma 8.2 runs this in ensure and can supply a nil error even when
+            # the terminal chunk or socket flush failed after all yields returned.
+            finish!(env: env, status: status, headers: headers, error: error || $ERROR_INFO)
+          end
+        end
+
+        def inspect(**)
+          "#<#{self.class.name}>"
+        end
+
+        def attach!(body:, **)
+          @lock.synchronize do
+            return self if body.equal?(self)
+            return body unless @state == :pending
+
+            @body = body.is_a?(String) ? [body] : body
+            @state = :ready
+          end
+          self
+        end
+
+        def capture!(receipt:, response_id:, **)
+          return unless receipt.is_a?(Hash)
+
+          applied = receipt[:applied]
+          return unless applied.is_a?(Hash)
+          return if [receipt, applied].any? do |row|
+            row.key?(:delivery_status) || row.key?(:outcome) || row[:error] || row.values_at(:success, :delivered).include?(false)
+          end
+          return if applied.key?(:identity) && applied[:identity] != receipt[:identity]
+          return if applied.key?(:advisory_id) && applied[:advisory_id] != receipt[:advisory_id]
+          return if applied.key?(:response_id) && applied[:response_id] != response_id
+
+          scope = { conversation_id: applied[:conversation_id], exchange_id: applied[:exchange_id], response_id: response_id }
+          scope.merge!(applied.slice(:context_key, :agent_id).compact)
+          return unless [receipt[:identity], receipt[:advisory_id], *scope.values].all? { |id| identifier?(id: id) }
+
+          return unless APPLIED_IDS.all? do |field|
+            values = applied[field]
+            values.is_a?(Array) && values.all? { |id| identifier?(id: id) }
+          end
+
+          ids = applied.slice(*APPLIED_IDS).transform_values { |values| values.uniq.map { |id| id.dup.freeze }.freeze }
+          return if ids.values.all?(&:empty?)
+
+          details = scope.transform_values { |id| id.dup.freeze }.merge(ids, delivery_status: :sent).freeze
+          candidate = { identity: receipt[:identity].dup.freeze, advisory_id: receipt[:advisory_id].dup.freeze, applied: details }.freeze
+          @lock.synchronize do
+            return unless %i[pending reading].include?(@state)
+
+            @state = :failed if @receipt && @receipt != candidate
+            @receipt ||= candidate
+          end
+          nil
+        end
+
+        # Deliberately expose only Rack's each/close protocol. Delegating to_ary
+        # lets a server extract an array before writing, bypassing this observer.
+        def each
+          return enum_for(:each) unless block_given?
+
+          body = @lock.synchronize do
+            return unless @state == :ready
+
+            @state = :reading
+            @body
+          end
+          consumed = false
+          body.each do |chunk|
+            written = false
+            begin
+              yield chunk
+              written = true
+              consumed = true unless chunk.empty?
+            ensure
+              # A streaming renderer may catch a client disconnect itself.
+              @lock.synchronize { @state = :failed } unless written
+            end
+          end
+          @lock.synchronize { @state = :consumed if consumed && @state == :reading }
+        end
+
+        def close
+          body = @lock.synchronize do
+            return unless @body
+
+            current = @body
+            @body = nil
+            @state = :failed unless @state == :consumed && $ERROR_INFO.nil?
+            current
+          end
+          # Rack permits bodies with or without a close method.
+          body.close if body.respond_to?(:close)
+          @lock.synchronize { @state = :closed if @state == :consumed }
+        end
+
+        private
+
+        def identifier?(id:)
+          id.is_a?(String) && id.valid_encoding? && !id.strip.empty?
+        end
+
+        def finish!(env:, status:, headers:, error:)
+          receipt = @lock.synchronize do
+            pending = @receipt if @state == :closed
+            @receipt = nil
+            @state = :finished
+            pending
+          end
+          return unless receipt && status == 200 && headers && error.nil?
+          return if env['sinatra.error'] || env['puma.connection_closed?']&.call
+          # Standalone hosts may omit GAIA or load a version without receipts.
+          return unless defined?(Legion::Gaia) && Legion::Gaia.respond_to?(:record_response_applied)
+
+          Legion::Gaia.record_response_applied(
+            advisory_id: receipt[:advisory_id],
+            identity:    receipt[:identity],
+            applied:     receipt[:applied]
+          )
+        rescue IOError, SystemCallError => e
+          handle_exception(e, level: :warn, operation: :record_response_delivery)
+        end
+      end
+    end
+  end
+end

@@ -1,5 +1,12 @@
 # Legion LLM Changelog
 
+## [0.16.63] - 2026-12-22
+
+### Fixed
+- Use the server-resolved human principal and the current user message for GAIA observations across native inference, Chat Completions, Responses and Anthropic Messages. Keep separate principals' conversation histories apart when their client IDs match.
+- Include selected GAIA guidance in the input budget and provider request. Recheck it before dispatch and delivery. Keep it out of response metadata and prevent guided replies from entering shared knowledge.
+- Report which guidance reached a completed assistant reply only after the server finishes writing it. Return the response ID in native JSON and streaming replies for follow-up correlation.
+
 ## [0.16.62] - 2026-12-21
 
 ### Fixed

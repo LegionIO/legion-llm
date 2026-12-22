@@ -2,6 +2,8 @@
 
 require 'securerandom'
 require 'legion/logging/helper'
+require 'legion/llm/api/response_delivery'
+require 'legion/llm/inference/steps/human_turn'
 require 'legion/llm/inference/request'
 require 'legion/llm/inference/executor'
 
@@ -52,30 +54,9 @@ module Legion
                 "has_tools=#{body.key?(:tools)} raw_tools_class=#{raw_tools&.class} raw_tools_count=#{raw_tool_count}"
               )
 
-              caller_identity = identity_canonical_name(env)
-              last_user = messages.select { |m| (m[:role] || m['role']).to_s == 'user' }.last
-              prompt    = (last_user || {})[:content] || (last_user || {})['content'] || ''
-
+              effective_caller = build_server_caller(source: 'api', path: request.path, env: env,
+                                                     caller_context: caller_context)
               route_t0 = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC)
-
-              if defined?(Legion::Gaia) && Legion::Gaia.respond_to?(:started?) && Legion::Gaia.started? && prompt.to_s.length.positive?
-                begin
-                  gaia_t0 = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC)
-                  frame = Legion::Gaia::InputFrame.new(
-                    content:      prompt,
-                    channel_id:   :api,
-                    content_type: :text,
-                    auth_context: { identity: caller_identity },
-                    metadata:     { source_type: :human_direct, salience: 0.9 }
-                  )
-                  Legion::Gaia.ingest(frame)
-                  gaia_ms = ((::Process.clock_gettime(::Process::CLOCK_MONOTONIC) - gaia_t0) * 1000).round
-                  log.debug("[llm][api][inference] action=gaia_ingest duration_ms=#{gaia_ms} request_id=#{request_id}")
-                rescue StandardError => e
-                  handle_exception(e, level: :warn, handled: true, operation: 'llm.api.inference.gaia_ingest', request_id: request_id)
-                end
-              end
-
               tool_declarations = tools.filter_map do |tool|
                 ts = tool.respond_to?(:transform_keys) ? tool.transform_keys(&:to_sym) : tool
                 build_client_tool_class(ts[:name].to_s, ts[:description].to_s, ts[:parameters] || ts[:input_schema])
@@ -91,8 +72,6 @@ module Legion
               )
 
               streaming = body[:stream] == true && request.preferred_type.to_s.include?('text/event-stream')
-              effective_caller = build_server_caller(source: 'api', path: request.path, env: env,
-                                                     caller_context: caller_context)
               caller_summary = [effective_caller[:source], effective_caller[:path]].compact.join(':')
               log.info(
                 "[llm][api][inference] action=accepted request_id=#{request_id} " \
@@ -105,6 +84,8 @@ module Legion
               extra = {}
               extra[:tier] = tier.to_sym if tier
               metadata = { requested_tools: requested_tools }
+              latest = body[:messages].last
+              metadata.merge!(Legion::LLM::Inference::Steps::HumanTurn.origin(body: body, env: env, current: latest)) if latest.is_a?(Hash) && latest[:role].to_s == 'user'
               metadata[:client_tool_passthrough] = client_tool_passthrough unless client_tool_passthrough.nil?
               metadata[:client_tool_request_count] = tools.size if tools.any?
 
@@ -134,8 +115,10 @@ module Legion
                         'Connection'        => 'keep-alive',
                         'X-Accel-Buffering' => 'no'
 
-                stream do |out|
+                rendered = stream do |out|
                   full_text = +''
+                  terminal = nil
+                  stream_failed = false
 
                   executor.tool_event_handler = lambda { |event|
                     log.info("[llm][api][inference] action=tool_event type=#{event[:type]} tool=#{event[:tool_name]} id=#{event[:tool_call_id]}")
@@ -168,10 +151,24 @@ module Legion
                   }
 
                   pipeline_response = executor.call_stream do |chunk|
-                    thinking = extract_text_content(chunk.thinking) if chunk.respond_to?(:thinking)
-                    emit_sse_event(out, 'thinking-delta', { delta: thinking }) if include_thinking && !thinking.to_s.empty?
+                    if chunk.is_a?(Legion::Extensions::Llm::Canonical::Chunk)
+                      case chunk.type
+                      when :done
+                        terminal = chunk.stop_reason.to_s
+                      when :error
+                        stream_failed = true
+                      when :thinking_delta
+                        emit_sse_event(out, 'thinking-delta', { delta: chunk.delta }) if include_thinking && !chunk.delta.to_s.empty?
+                      end
+                      next unless chunk.type == :text_delta
 
-                    text = extract_text_content(chunk.respond_to?(:content) ? chunk.content : chunk)
+                      text = chunk.delta.to_s
+                    else
+                      thinking = extract_text_content(chunk.thinking) if chunk.respond_to?(:thinking)
+                      emit_sse_event(out, 'thinking-delta', { delta: thinking }) if include_thinking && !thinking.to_s.empty?
+
+                      text = extract_text_content(chunk.respond_to?(:content) ? chunk.content : chunk)
+                    end
                     next if text.empty?
 
                     full_text << text
@@ -190,6 +187,7 @@ module Legion
                   stop_reason = pipeline_response.stop&.dig(:reason)&.to_s
                   done_payload = {
                     request_id:           request_id,
+                    response_id:          pipeline_response.id,
                     content:              full_text,
                     model:                (routing[:model] || routing['model']).to_s,
                     provider:             (routing[:provider] || routing['provider'])&.to_s,
@@ -225,10 +223,15 @@ module Legion
                     "tool_executions=#{Array(pipeline_response.timeline).count { |event| event[:key].to_s.start_with?('tool:execute:') }} " \
                     "stop_reason=#{pipeline_response.stop&.dig(:reason) || 'unknown'} stream=true"
                   )
+                  if !stream_failed && terminal == stop_reason && %w[end_turn stop_sequence stop].include?(stop_reason) &&
+                     tool_calls.empty? && !full_text.strip.empty?
+                    Legion::LLM::API::ResponseDelivery.rendered!(env: env, executor: executor, response_id: done_payload[:response_id])
+                  end
                 rescue StandardError => e
                   handle_exception(e, level: :error, handled: false, operation: 'llm.api.inference.stream', request_id: request_id)
                   emit_sse_event(out, 'error', { code: 'stream_error', message: e.message })
                 end
+                Legion::LLM::API::ResponseDelivery.wrap(env: env, body: rendered)
               else
                 exec_t0 = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC)
                 pipeline_response = executor.call
@@ -254,6 +257,7 @@ module Legion
 
                 payload = {
                   request_id:           request_id,
+                  response_id:          pipeline_response.id,
                   content:              content,
                   tool_calls:           tool_calls,
                   stop_reason:          stop_reason,
@@ -276,7 +280,11 @@ module Legion
                   kind:            'json_response',
                   payload:         { data: payload }
                 )
-                json_response(payload, status_code: 200)
+                json = json_response(payload, status_code: 200)
+                if %w[end_turn stop_sequence stop].include?(stop_reason) && tool_calls.empty? && !content.strip.empty?
+                  Legion::LLM::API::ResponseDelivery.rendered!(env: env, executor: executor, response_id: payload[:response_id])
+                end
+                Legion::LLM::API::ResponseDelivery.wrap(env: env, body: json)
               end
             rescue Legion::LLM::AuthError => e
               handle_exception(e, level: :error, handled: true, operation: 'llm.api.inference.auth', request_id: request_id)

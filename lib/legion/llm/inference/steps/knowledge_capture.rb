@@ -12,6 +12,11 @@ module Legion
           include Steps::Logging
 
           def step_knowledge_capture(async: true, **)
+            if @protected_conversation_context
+              log_step_debug(:knowledge_capture, :skipped, reason: :protected_conversation)
+              return
+            end
+
             unless Legion::Settings[:llm][:knowledge_capture][:enabled] == true
               log_step_debug(:knowledge_capture, :skipped, reason: :disabled)
               return
@@ -73,6 +78,8 @@ module Legion
           private
 
           def knowledge_capture_requested?
+            return false if @protected_conversation_context
+
             Legion::Settings[:llm][:knowledge_capture][:enabled] == true &&
               ((Legion::Settings[:llm][:knowledge_capture][:writeback_enabled] == true && defined?(Legion::Extensions::Apollo::Helpers::Writeback)) || local_capture_enabled?)
           end

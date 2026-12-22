@@ -101,6 +101,13 @@ module Legion
           backend = archive_backend
           return nil unless backend
 
+          # These backends accept public knowledge or database principal IDs.
+          # A verified issuer-scoped string cannot authorize a private archive.
+          if conversation_id.is_a?(Legion::LLM::Inference::Conversation::HistoryKey)
+            log.warn '[llm][context_curator] action=archive_deferred reason=owner_scope_unavailable policy=retain_history'
+            return nil
+          end
+
           retained = messages.last(preserve_recent)
           dropped = messages[0...-preserve_recent]
           payload = archived_history_payload(dropped, conversation_id: conversation_id)

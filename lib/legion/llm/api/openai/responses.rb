@@ -2,6 +2,10 @@
 
 require 'securerandom'
 require 'legion/logging/helper'
+require 'legion/llm/api/debug_formats'
+require 'legion/llm/api/openai/reply'
+require 'legion/llm/api/stream_assembler'
+require 'legion/llm/inference/steps/human_turn'
 require 'legion/llm/types'
 require 'legion/llm/api/client_translators/openai_responses'
 
@@ -11,6 +15,7 @@ module Legion
       module OpenAI
         module Responses
           extend Legion::Logging::Helper
+          extend Legion::LLM::API::ClientTranslators::SharedExtractors
 
           def self.registered(app)
             log.debug('[llm][api][openai][responses] registering POST /v1/responses + /api/llm/inference/v1/responses')
@@ -69,20 +74,26 @@ module Legion
               )
 
               effective_caller = build_server_caller(source: 'openai_responses', path: request.path, env: env)
+              conversation = env['HTTP_X_LEGION_CONVERSATION_ID'] || env['HTTP_THREAD_ID'] || body[:conversation]
+              current = (input.is_a?(Array) ? input.last : input) unless Legion::LLM::API::DebugFormats.canonical_format?(env) || Legion::LLM::API::DebugFormats.echo_request?(env)
+              origin = Legion::LLM::Inference::Steps::HumanTurn.origin(body: body, env: env, current: current, conversation: conversation)
+              reply = Legion::LLM::API::OpenAI::Reply.new(request_id: request_id, caller: effective_caller, origin: origin, client_id: nil)
 
               require 'legion/llm/inference/request' unless defined?(Legion::LLM::Inference::Request)
               require 'legion/llm/inference/executor' unless defined?(Legion::LLM::Inference::Executor)
 
               inference_request = Legion::LLM::Inference::Request.build(
-                history_mode: history_mode,
-                id:           request_id,
-                messages:     messages,
-                routing:      routing,
-                tools:        tool_declarations,
-                caller:       effective_caller,
-                stream:       streaming,
-                cache:        { strategy: :default, cacheable: true },
-                extra:        extra.empty? ? {} : extra
+                history_mode:    history_mode,
+                id:              request_id,
+                messages:        messages,
+                routing:         routing,
+                tools:           tool_declarations,
+                caller:          effective_caller,
+                conversation_id: conversation,
+                metadata:        origin,
+                stream:          streaming,
+                cache:           { strategy: :default, cacheable: true },
+                extra:           extra.empty? ? {} : extra
               )
 
               executor = Legion::LLM::Inference::Executor.new(inference_request)
@@ -93,22 +104,25 @@ module Legion
                         'Connection'        => 'keep-alive',
                         'X-Accel-Buffering' => 'no'
 
-                stream do |out|
-                  Responses.stream_response(out, executor, request_id: request_id, model: model, upstream_body: body)
+                rendered = stream do |out|
+                  Legion::LLM::API::OpenAI::Responses.stream_response(
+                    out, executor, request_id: reply.wire_id, model: model, upstream_body: body, env: env, reply: reply
+                  )
                 rescue StandardError => e
                   handle_exception(e, level: :error, handled: false, operation: 'llm.api.openai.responses.stream', request_id: request_id)
                   out << Legion::LLM::API::ClientTranslators::OpenAIResponses.format_sse_event(
                     event: 'error', payload: { type: 'server_error', message: e.message }
                   )
                 end
+                Legion::LLM::API::ResponseDelivery.wrap(env: env, body: rendered)
               else
                 pipeline_response = executor.call_responses(body: body, stream: false)
-                response_body = Responses.format_response(pipeline_response, request_id: request_id, model: model)
+                response_body = Legion::LLM::API::OpenAI::Responses.format_response(pipeline_response, request_id: reply.wire_id, model: model)
 
                 log.info("[llm][api][openai][responses] action=complete request_id=#{request_id} model=#{response_body[:model]}")
                 content_type :json
                 status 200
-                Legion::JSON.dump(response_body)
+                reply.serialize(body: response_body, response: pipeline_response, executor: executor, env: env)
               end
             rescue Legion::LLM::AuthError => e
               handle_exception(e, level: :error, handled: true, operation: 'llm.api.openai.responses.auth')
@@ -152,7 +166,7 @@ module Legion
 
                 role = 'system' if role == 'developer'
 
-                content = item[:content]
+                content = canonicalize_content_parts(item[:content])
                 content = content.to_s if content && !content.is_a?(Array)
                 messages << { role: role, content: content }.compact
               end
@@ -226,7 +240,7 @@ module Legion
             }
           end
 
-          def self.stream_response(out, executor, request_id:, model:, upstream_body: nil)
+          def self.stream_response(out, executor, request_id:, model:, upstream_body: nil, env: nil, reply: nil, **)
             created_at = Time.now.to_i
             seq = 0
             in_progress_response = { id: request_id, object: 'response', created_at: created_at,
@@ -264,15 +278,10 @@ module Legion
                              })
 
             full_text = +''
+            evidence = Legion::LLM::API::StreamAssembler::DeliveryEvidence.new
 
             pipeline_response = call_streaming_executor(executor, upstream_body: upstream_body) do |chunk|
-              # ANNOTATE (G3/L4-family, legacy tree): the provider boundary
-              # yields Canonical::Chunk — for a canonical chunk the .to_s
-              # fallback leaks the chunk's Ruby inspect string to the client
-              # as text. The flat legacy API tree (register_legacy) is a
-              # coordinated-wave deletion surface; fixed with the tree, not
-              # inline.
-              text = chunk.respond_to?(:content) ? chunk.content.to_s : chunk.to_s
+              text = evidence.text_delta(chunk: chunk)
               next if text.empty?
 
               full_text << text
@@ -369,6 +378,9 @@ module Legion
                              })
 
             log.info("[llm][api][openai][responses] action=stream_complete request_id=#{request_id} model=#{resolved_model}")
+            return unless reply && function_calls.empty?
+
+            reply.legacy_stream_finished!(evidence: evidence, response: pipeline_response, executor: executor, response_id: request_id, env: env)
           end
 
           def self.call_streaming_executor(executor, upstream_body: nil, &)
