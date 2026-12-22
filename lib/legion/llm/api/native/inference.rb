@@ -61,6 +61,7 @@ module Legion
 
               effective_caller = build_server_caller(source: 'api', path: request.path, env: env,
                                                      caller_context: caller_context)
+              require_current_history!(conversation_id: conversation_id, requested_by: effective_caller[:requested_by], input: body[:messages], dialect: :native)
               route_t0 = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC)
               tool_declarations = tools.filter_map do |tool|
                 ts = tool.respond_to?(:transform_keys) ? tool.transform_keys(&:to_sym) : tool

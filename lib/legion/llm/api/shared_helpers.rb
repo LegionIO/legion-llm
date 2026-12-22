@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'legion/logging/helper'
+require 'legion/llm/api/response_history'
 require 'legion/llm/types'
 require_relative '../publisher_identity'
 require 'legion/llm/api/translators/openai_response'
@@ -19,6 +20,7 @@ module Legion
     module API
       module SharedHelpers
         include Legion::Logging::Helper
+        include Legion::LLM::API::ResponseHistory
 
         # ---------------------------------------------------------------------------
         # Request parsing

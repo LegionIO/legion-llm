@@ -35,6 +35,8 @@ module Legion
                   content = body[:content]
 
                   msg = Legion::LLM::Inference::Conversation.append(history_key, role: role, content: content)
+                  halt 404, openai_error('Conversation not found.', type: 'invalid_request_error', code: 'conversation_not_found', status_code: 404) unless msg
+
                   log.debug("[llm][api][openai][items] action=create conv_id=#{conv_id} item_id=#{msg[:id]} role=#{role}")
 
                   content_type :json
@@ -66,16 +68,7 @@ module Legion
                                                       type: 'invalid_request_error', code: 'conversation_not_found' } })
                   end
 
-                  # Check conversation tombstone
-                  conv_meta = Legion::LLM::Inference::Conversation.read_metadata(history_key) || {}
-                  if conv_meta[:title] == '__deleted__'
-                    halt 404, { 'Content-Type' => 'application/json' },
-                         Legion::JSON.dump({ error: { message: "Conversation '#{conv_id}' not found.",
-                                                      type: 'invalid_request_error', code: 'conversation_not_found' } })
-                  end
-
-                  msgs = Legion::LLM::Inference::Conversation.messages(history_key)
-                  msgs = msgs.reject { |m| m[:__deleted__] }
+                  msgs = Legion::LLM::Inference::Conversation.messages(history_key, visible_only: true)
 
                   if after
                     idx = msgs.index { |m| m[:id] == after }
@@ -112,7 +105,7 @@ module Legion
                                                       type: 'invalid_request_error', code: 'conversation_not_found' } })
                   end
 
-                  msgs = Legion::LLM::Inference::Conversation.raw_messages(history_key)
+                  msgs = Legion::LLM::Inference::Conversation.messages(history_key, visible_only: true)
                   msg  = msgs.find { |m| m[:id] == item_id }
 
                   unless msg

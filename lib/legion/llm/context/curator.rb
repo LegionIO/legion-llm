@@ -32,7 +32,7 @@ module Legion
           log.debug "[llm][curator] action=curate_turn conversation_id=#{@conversation_id} turn_messages=#{current_turn_count}"
 
           accepted = Legion::LLM::Inference::Background.post(workload: :curation, key: @conversation_id) do
-            all_messages = Legion::LLM::Inference::Conversation.messages(@conversation_id, expected_generation: generation)
+            all_messages = Legion::LLM::Inference::Conversation.messages(@conversation_id, expected_generation: generation, visible_only: true)
             if all_messages.nil?
               log.debug "[llm][curator] action=discard conversation_id=#{@conversation_id} reason=stale_generation"
               next

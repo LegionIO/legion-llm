@@ -12,7 +12,7 @@
 <p align="center">
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg">
   <img alt="Ruby" src="https://img.shields.io/badge/ruby-3.4%2B-CC342D.svg">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.16.77-informational.svg">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.16.78-informational.svg">
   <img alt="Tests" src="https://img.shields.io/badge/tests-3200%2B%20examples%20·%200%20failures-success.svg">
   <img alt="RuboCop" src="https://img.shields.io/badge/rubocop-0%20offenses-success.svg">
 </p>
@@ -867,6 +867,15 @@ A server tool result belongs to a particular execution. A matching name or
 an ID from another round cannot supply a missing result. The proxy rejects
 ambiguous IDs in one provider round. Interrupted or incomplete replies do
 not authorize a tool handoff.
+
+Deleting a conversation item hides it from subsequent item reads and provider
+history. Internal reconciliation retains its deletion marker. After deletion,
+explicit item references and requests for the closed conversation return 404
+across Chat, Responses, Messages and native inference in the same owner scope
+while the in-process record is retained. Repeating a deletion is idempotent.
+Responses accepts a conversation ID as a string or as an object with an
+`id` field. Replay recognition excludes deleted exchanges and checks the
+latest reply after regeneration.
 
 ### Routing and generation controls
 

@@ -281,15 +281,46 @@ module Legion
             reply_index = signatures.size - 2
             return unless matches.last&.first == reply_index && matches[-2]&.first == reply_index - 1
             return if %i[system assistant].include?(@request.messages[-3].role)
-            return unless matches.last.last == state.entries.size - 1 || repeated_answer?(entries: state.entries, matches: matches, signatures: signatures)
 
-            [:after, state.entries.last.fetch(:message_id), origin.digest]
+            answer = paired_answer(state: state, matches: matches, signatures: signatures)
+            return unless answer
+
+            # Reconciliation retains deleted entries. Neither a matched pair
+            # nor an equivalent regenerated pair may supply deleted evidence.
+            matched = matches.last(2).map { |_, position| state.entries.fetch(position) }
+            item_ids = (matched | Array(state.latest_pair)).map { |entry| entry.fetch(:message_id) }
+            return if Legion::LLM::Inference::Conversation.tombstoned?(conversation_id: key, item_ids: item_ids)
+
+            [:after, answer.fetch(:message_id), origin.digest]
           end
 
-          # Replay alignment prefers the earliest matching prefix. A retry
-          # can append another copy of the same answer, or the same pair for
-          # a singleton request. Require the whole prefix and account for every
-          # later entry before treating the unmatched terminal item as new.
+          # The newest regenerated answer can precede its alternatives in
+          # replay order. Require the latest pair, including the prompt, and
+          # use the generated ID that actually belongs to that exchange.
+          def paired_answer(state:, matches:, signatures:, **)
+            index = matches.last.last
+            reply = state.entries[index]
+            return unless reply[:origin] == :generated
+            return reply if !state.latest_pair && index == state.entries.size - 1
+            return unless state.latest_pair
+
+            prompt, latest = state.latest_pair
+            return unless prompt[:signature] == signatures[-3] && latest[:signature] == reply[:signature]
+            return latest if index == state.entries.size - 1 && latest.equal?(reply)
+
+            prompt_index = matches[-2].last
+            if state.entries[prompt_index].equal?(prompt)
+              alternatives = ((prompt_index + 1)...state.entries.size)
+              return latest if alternatives.all? { |position| state.entries[position][:origin] == :generated }
+            end
+            return unless latest.equal?(state.entries.last)
+            return unless repeated_answer?(entries: state.entries, matches: matches, signatures: signatures)
+
+            latest
+          end
+
+          # Align the entire repeated prefix. Later entries can only be
+          # generated alternatives or a retry of the very same question.
           def repeated_answer?(entries:, matches:, signatures:, **)
             return false unless matches.size == signatures.size - 1 && matches.first.last.zero?
 
@@ -304,7 +335,7 @@ module Legion
             ((index + 1)...entries.size).all? do |position|
               entry = entries[position]
               case entry[:origin]
-              when :generated then entry[:signature] == signatures[-2]
+              when :generated then true
               when :input then entry[:signature] == signatures[-3] && entries[position + 1]&.dig(:origin) == :generated
               else false
               end

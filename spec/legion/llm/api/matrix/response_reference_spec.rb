@@ -51,6 +51,15 @@ RSpec.describe 'Reply IDs with optional human observation' do
     ids.first
   end
 
+  def request_history(path:, stream:, thread:, message:, **)
+    content = path == '/v1/responses' ? { input: [message], conversation: thread } : { messages: [message], conversation_id: thread }
+    body = content.merge(model: MatrixHelper::FAKE_MODEL, stream: stream, max_tokens: 128)
+    Rack::MockRequest.new(app).post(
+      path, input: Legion::JSON.dump(body), 'CONTENT_TYPE' => 'application/json', 'HTTP_X_LEGION_CONVERSATION_ID' => thread,
+      'HTTP_ACCEPT' => stream ? 'text/event-stream' : 'application/json'
+    )
+  end
+
   %i[namespaces legacy].each do |tree|
     context "with #{tree} routes" do
       let(:app) do
@@ -68,6 +77,50 @@ RSpec.describe 'Reply IDs with optional human observation' do
             register Legion::LLM::API::OpenAI::Responses
             register Legion::LLM::API::OpenAI::ChatCompletions
           end
+        end
+      end
+
+      [false, true].each do |stream|
+        it "resolves Responses conversation objects to the same scoped history as strings, stream=#{stream}" do
+          observe_as(state: :active)
+          thread = SecureRandom.uuid
+          history = Legion::LLM::Inference::Conversation
+          key = history.history_key(conversation_id: thread, requested_by: { type: :human, principal_id: 'owner', identity: 'display' })
+          history.append(key, role: :user, content: 'Earlier')
+          request = Rack::MockRequest.new(app)
+          payload = { model: MatrixHelper::FAKE_MODEL, input: 'Next', stream: stream }
+          headers = { 'CONTENT_TYPE' => 'application/json', 'HTTP_ACCEPT' => stream ? 'text/event-stream' : 'application/json' }
+          ask = lambda do |reference|
+            request.post('/v1/responses', headers.merge(input: Legion::JSON.dump(payload.merge(conversation: reference))))
+          end
+          expect(ask.call({ id: thread }).status).to eq(200)
+          expect(FakeProvider.calls.last.fetch(:messages).map(&:text).join).to include('Earlier')
+          history.tombstone_conversation(conversation_id: key)
+          expect(ask.call({ id: thread }).status).to eq(404)
+          expect(ask.call(thread).status).to eq(404)
+          [{}, { id: 123 }, { id: ' ' }].each { |reference| expect(ask.call(reference).status).to eq(400) }
+          expect(FakeProvider.calls.size).to eq(1)
+        end
+      end
+
+      %w[/v1/chat/completions /v1/responses /v1/messages /api/llm/inference].product([false, true]).each do |path, stream|
+        it "rejects deleted conversation and item IDs before emitting or learning on #{path}, stream=#{stream}" do
+          observe_as(state: :active)
+          thread = SecureRandom.uuid
+          history = Legion::LLM::Inference::Conversation
+          key = history.history_key(conversation_id: thread, requested_by: { type: :human, principal_id: 'owner', identity: 'display' })
+          item = history.append(key, role: :user, content: 'Earlier')
+          history.tombstone_item(conversation_id: key, item_id: item.fetch(:id))
+          message = { role: 'user', content: 'Continue' }
+          removed = request_history(path: path, stream: stream, thread: thread, message: message.merge(id: item[:id]))
+          history.tombstone_conversation(conversation_id: key)
+          closed = request_history(path: path, stream: stream, thread: thread, message: message)
+          [removed, closed].each do |response|
+            expect(response.status).to eq(404), response.body
+            expect(Legion::JSON.load(response.body)).to have_key(:error)
+          end
+          expect(Legion::Gaia).not_to have_received(:observe_turn)
+          expect(FakeProvider.calls).to be_empty
         end
       end
 

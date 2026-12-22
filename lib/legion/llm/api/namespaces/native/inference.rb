@@ -63,6 +63,7 @@ module Legion
 
                 effective_caller = build_server_caller(source: 'api', path: request.path, env: env,
                                                        caller_context: caller_context)
+                require_current_history!(conversation_id: conversation_id, requested_by: effective_caller[:requested_by], input: body[:messages], dialect: :native)
                 route_t0 = request_started_at
                 streaming = body[:stream] == true && request.preferred_type.to_s.include?('text/event-stream')
                 caller_summary = [effective_caller[:source], effective_caller[:path]].compact.join(':')

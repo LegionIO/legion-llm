@@ -45,6 +45,7 @@ module Legion
                   current = body[:messages].last unless canonical_format || echo_request
                   origin = Legion::LLM::Inference::Steps::HumanTurn.origin(body: body, env: env, current: current, conversation: canonical_request.conversation_id)
                   server_caller = build_server_caller(source: 'openai_compat', path: request.path, env: env, caller_context: canonical_request.metadata[:caller_context])
+                  require_current_history!(conversation_id: canonical_request.conversation_id, requested_by: server_caller[:requested_by], input: body[:messages])
                   reply = Legion::LLM::API::OpenAI::Reply.new(request_id: request_id, caller: server_caller, origin: origin,
                                                               client_id: body[:request_id] || env['HTTP_X_CLIENT_REQUEST_ID'])
                   inference_request = translator.build_inference_request(

@@ -92,6 +92,16 @@ module Legion
             :openai_responses
           end
 
+          def self.conversation_id(body:, env:, **)
+            reference = env['HTTP_X_LEGION_CONVERSATION_ID'] || env['HTTP_THREAD_ID'] || body[:conversation]
+            return if reference.nil?
+
+            id = reference.is_a?(Hash) ? (reference[:id] || reference['id']) : reference
+            raise Legion::LLM::Errors::InvalidRequest, 'conversation requires a nonempty string ID' unless id.is_a?(String) && !id.strip.empty?
+
+            id
+          end
+
           def parse_request(body, env = {})
             log.debug('[llm][client_translator][openai_responses] action=parse_request')
             body = symbolize(body)
@@ -111,7 +121,7 @@ module Legion
               params:          params,
               thinking:        thinking,
               stream:          body[:stream] == true,
-              conversation_id: env['HTTP_X_LEGION_CONVERSATION_ID'] || env['HTTP_THREAD_ID'] || body[:conversation],
+              conversation_id: Legion::LLM::API::ClientTranslators::OpenAIResponses.conversation_id(body: body, env: env),
               routing:         legion_routing_from_env(env),
               metadata:        {
                 client_model:     body[:model],

@@ -40,13 +40,15 @@ module Legion
               # original final message can establish a new human action.
               current = body[:messages].last unless canonical_format || echo_request
               conversation = Legion::LLM::API::ClientTranslators::AnthropicMessages.conversation_id(body: body, env: env)
+              server_caller = build_server_caller(source: 'anthropic_compat', path: request.path, env: env)
+              require_current_history!(conversation_id: conversation, requested_by: server_caller[:requested_by], input: body[:messages], dialect: :anthropic)
               origin = Legion::LLM::Inference::Steps::HumanTurn.origin(body: body, env: env, current: current, conversation: conversation)
 
               inference_request = translator.build_inference_request(
                 canonical_request,
                 request_id:    request_id,
                 origin:        origin,
-                server_caller: build_server_caller(source: 'anthropic_compat', path: request.path, env: env),
+                server_caller: server_caller,
                 modality:      detect_modality(canonical_request.messages.map { |m| m.respond_to?(:to_h) ? m.to_h : m })
               )
 

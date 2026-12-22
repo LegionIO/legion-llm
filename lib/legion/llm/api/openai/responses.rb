@@ -68,7 +68,8 @@ module Legion
               )
 
               effective_caller = build_server_caller(source: 'openai_responses', path: request.path, env: env)
-              conversation = env['HTTP_X_LEGION_CONVERSATION_ID'] || env['HTTP_THREAD_ID'] || body[:conversation]
+              conversation = Legion::LLM::API::ClientTranslators::OpenAIResponses.conversation_id(body: body, env: env)
+              require_current_history!(conversation_id: conversation, requested_by: effective_caller[:requested_by], input: input)
               current = (input.is_a?(Array) ? input.last : input) unless Legion::LLM::API::DebugFormats.canonical_format?(env) || Legion::LLM::API::DebugFormats.echo_request?(env)
               origin = Legion::LLM::Inference::Steps::HumanTurn.origin(body: body, env: env, current: current, conversation: conversation)
               reply = Legion::LLM::API::OpenAI::Reply.new(request_id: request_id, caller: effective_caller, origin: origin, client_id: nil)

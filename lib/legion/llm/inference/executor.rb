@@ -381,13 +381,13 @@ module Legion
 
           loaded_history = nil
           projection = nil
-          Legion::LLM::Inference::Conversation.with_history_snapshot(conversation_id: conv_id, wait: false) do |snapshot|
+          Legion::LLM::Inference::Conversation.with_history_snapshot(conversation_id: conv_id, wait: false, visible_only: true) do |snapshot|
             loaded_history = snapshot.messages
             curator = Legion::LLM::Context::Curator.new(conversation_id: conv_id)
             projection = context_history_projection(snapshot: snapshot, curator: curator, conversation_id: conv_id)
           end
           unless loaded_history
-            snapshot = Legion::LLM::Inference::Conversation.read_snapshot(conversation_id: conv_id)
+            snapshot = Legion::LLM::Inference::Conversation.read_snapshot(conversation_id: conv_id, visible_only: true)
             if snapshot
               loaded_history = snapshot.messages
               curator = Legion::LLM::Context::Curator.new(conversation_id: conv_id)
@@ -1192,6 +1192,9 @@ module Legion
             generated_messages: context_store_generated_messages, assistant_message: assistant,
             task_id: @request.respond_to?(:task_id) ? @request.task_id : nil
           )
+          # The owner may have deleted the conversation during generation.
+          return if receipt.nil? && Legion::LLM::Inference::Conversation.tombstoned?(conversation_id: conv_id)
+
           trigger_async_curation(
             conversation_id: conv_id, turn_messages: receipt[:request_messages] + receipt[:generated_messages],
             assistant_response: receipt[:assistant_message]&.dig(:content), generation: receipt[:generation]

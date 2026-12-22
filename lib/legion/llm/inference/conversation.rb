@@ -56,13 +56,14 @@ module Legion
             detached(row)
           end
 
-          def messages(conversation_id, expected_generation: nil, **)
+          def messages(conversation_id, expected_generation: nil, visible_only: false, **)
             result = with_record(conversation_id, create: false) do |record|
               next if expected_generation && record[:generation] != expected_generation
 
               record[:write_monitor].synchronize do
                 rows = record[:messages].reject { |message| internal_role?(message[:role]) }
-                detached(chain_or_seq(rows))
+                ordered = chain_or_seq(rows)
+                detached(visible_only ? visible_rows(rows: ordered) : ordered)
               end
             end
             result || (expected_generation ? nil : [])
@@ -204,8 +205,41 @@ module Legion
             end
           end
 
+          # Maintenance and replay reconciliation still own the tombstones.
+          # Public projections omit them and any summaries derived from them.
+          def visible_rows(rows:, **)
+            hidden = rows.filter_map { |row| row[:id] if row[:__deleted__] }.to_set
+            return rows if hidden.empty?
+
+            rows.reject { |row| row[:__deleted__] || (row[:role] == CURATED_ROLE && hidden.include?(row[:source_id])) }
+          end
+
           def conversation_exists?(conversation_id)
-            !lookup_record(conversation_id).nil?
+            record = lookup_record(conversation_id)
+            !record.nil? && !record[:deleted]
+          end
+
+          # Unknown IDs can start a new conversation. A user-supplied title
+          # cannot tombstone a conversation or undo an actual deletion.
+          def tombstone_conversation(conversation_id:, **)
+            registry.synchronize do
+              record = conversations[conversation_id]
+              return false unless record
+
+              record[:deleted] = true
+            end
+          end
+
+          def tombstoned?(conversation_id:, item_ids: [], **)
+            record = lookup_record(conversation_id)
+            return false unless record
+            return true if record[:deleted]
+            return false if item_ids.empty?
+
+            requested = item_ids.to_set
+            record[:write_monitor].synchronize do
+              record[:messages].any? { |row| row[:__deleted__] && requested.include?(row[:id]) }
+            end
           end
 
           def create_conversation(conversation_id, **metadata)
@@ -303,9 +337,9 @@ module Legion
             result = nil
             mutate_record(conversation_id, maintenance: true) do |record|
               record[:messages] = record[:messages].map do |message|
-                next message unless message[:id] == item_id
+                next message if message[:id] != item_id || internal_role?(message[:role])
 
-                result = message.merge(__deleted__: true).freeze
+                result = message[:__deleted__] ? message : message.merge(__deleted__: true).freeze
               end
             end
             detached(result)
@@ -408,25 +442,25 @@ module Legion
             row
           end
 
-          def with_history_snapshot(conversation_id:, create: false, wait: true, **)
+          def with_history_snapshot(conversation_id:, create: false, wait: true, visible_only: false, **)
             result = nil
             with_maintenance(conversation_id, create:, wait:) do |record, lease|
               raw = record[:write_monitor].synchronize { detached(record[:messages], immutable: true) }
               public_rows = raw.reject { |message| internal_role?(message[:role]) }
-              snapshot = Snapshot.new(lease:, raw_messages: raw, messages: chain_or_seq(public_rows))
+              snapshot = Snapshot.new(lease:, raw_messages: raw, messages: chain_or_seq(public_rows), visible_only: visible_only)
               lease.snapshot = snapshot
               result = yield(snapshot)
             end
             result
           end
 
-          def read_snapshot(conversation_id:, **)
+          def read_snapshot(conversation_id:, visible_only: false, **)
             with_record(conversation_id, create: false) do |record|
               record[:write_monitor].synchronize do
                 raw = detached(record[:messages], immutable: true)
                 public_rows = raw.reject { |message| internal_role?(message[:role]) }
                 Snapshot.new(lease: nil, generation: record[:generation], revision: record[:revision], protected_context: record[:protected_context],
-                             raw_messages: raw, messages: chain_or_seq(public_rows), owned_regular_ids: [])
+                             raw_messages: raw, messages: chain_or_seq(public_rows), owned_regular_ids: [], visible_only: visible_only)
               end
             end
           end
@@ -569,6 +603,8 @@ module Legion
           def acquire_record(conversation_id, create:)
             registry.synchronize do
               record = conversations[conversation_id]
+              return if record && record[:deleted]
+
               if !record && create
                 record = new_record(conversation_id:, metadata: {})
                 conversations[conversation_id] = record
@@ -815,7 +851,7 @@ module Legion
               revision = lease.revision + 1
               follow_on = Snapshot.new(
                 lease:, revision:, raw_messages: follow_on_rows + original_internals,
-                messages: follow_on_rows, owned_regular_ids: submitted.map { |row| row[:id] }
+                messages: follow_on_rows, owned_regular_ids: submitted.map { |row| row[:id] }, visible_only: snapshot.visible_only
               )
               ::Thread.handle_interrupt(::Exception => :never) do
                 record[:messages] = result_rows

@@ -1,5 +1,12 @@
 # Legion LLM Changelog
 
+## [0.16.78] - 2026-12-22
+
+### Fixed
+- Resolve string and object conversation IDs to the same scoped Responses history.
+- Exclude deleted conversation items and their curated summaries from reads and provider history. Refuse later writes and inference against a deleted conversation within the same owner scope.
+- Bind a new question after regeneration to the latest verified reply, retaining replay protection for stale or unrelated alternatives.
+
 ## [0.16.77] - 2026-12-22
 
 ### Fixed

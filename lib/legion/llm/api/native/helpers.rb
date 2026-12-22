@@ -9,6 +9,7 @@ require 'legion/logging/helper'
 require 'legion/llm/api/translators/openai_response'
 require 'legion/llm/api/client_translators/shared_extractors'
 require 'legion/llm/api/error_translator'
+require 'legion/llm/api/response_history'
 require 'legion/llm/publisher_identity'
 require 'legion/llm/types'
 
@@ -197,6 +198,7 @@ module Legion
             app.helpers do # rubocop:disable Metrics/BlockLength
               include Legion::Logging::Helper
               include Legion::LLM::API::ErrorTranslator
+              include Legion::LLM::API::ResponseHistory
               include ::Legion::Cache::Helper
 
               unless method_defined?(:parse_request_body)

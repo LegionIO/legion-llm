@@ -37,6 +37,8 @@ module Legion
               require 'legion/llm/inference/executor' unless defined?(Legion::LLM::Inference::Executor)
 
               conversation = Legion::LLM::API::ClientTranslators::AnthropicMessages.conversation_id(body: body, env: env)
+              server_caller = build_server_caller(source: 'anthropic_compat', path: request.path, env: env)
+              require_current_history!(conversation_id: conversation, requested_by: server_caller[:requested_by], input: body[:messages], dialect: :anthropic)
               origin = Legion::LLM::Inference::Steps::HumanTurn.origin(body: body, env: env, current: body[:messages].last, conversation: conversation)
               pipeline_request = Legion::LLM::Inference::Request.build(
                 history_mode:    body.fetch(:history_mode, :replay),
@@ -47,7 +49,7 @@ module Legion
                 system:          normalized[:system],
                 routing:         normalized[:routing],
                 tools:           Legion::LLM::API::Anthropic::Messages.build_tool_classes(tool_specs: normalized[:tools] || []),
-                caller:          build_server_caller(source: 'anthropic_compat', path: request.path, env: env),
+                caller:          server_caller,
                 stream:          streaming,
                 thinking:        body[:thinking],
                 cache:           { strategy: :default, cacheable: true },

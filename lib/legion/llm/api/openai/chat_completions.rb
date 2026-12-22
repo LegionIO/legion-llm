@@ -56,6 +56,7 @@ module Legion
                 source: 'openai_compat', path: request.path, env: env,
                 caller_context: ext[:caller_context]
               )
+              require_current_history!(conversation_id: ext[:conversation_id], requested_by: effective_caller[:requested_by], input: body[:messages])
 
               current = body[:messages].last unless Legion::LLM::API::DebugFormats.canonical_format?(env) || Legion::LLM::API::DebugFormats.echo_request?(env)
               origin = Legion::LLM::Inference::Steps::HumanTurn.origin(

@@ -12,7 +12,7 @@ module Legion
         class ReplayState
           include Legion::Logging::Helper
 
-          attr_reader :entries
+          attr_reader :entries, :latest_pair
 
           class << self
             def signature(message:, **)
@@ -165,7 +165,7 @@ module Legion
             end
           end
 
-          def initialize(entries: [], **)
+          def initialize(entries: [], latest_pair_ids: nil, **)
             raise ArgumentError, 'journal entries must be an Array' unless entries.is_a?(Array)
 
             @by_id = {}
@@ -182,6 +182,7 @@ module Legion
               (@signature_positions[binding[:signature]] ||= []) << @by_id.size if binding[:signature]
               @by_id[binding[:message_id]] = binding
             end.freeze
+            @latest_pair = latest_pair_ids&.map { |id| @by_id.fetch(id) }&.freeze
             @by_id.freeze
             @signature_positions.each_value(&:freeze)
             @signature_positions.freeze
@@ -263,10 +264,20 @@ module Legion
                 journal_index += 1
               end
             end
-            self.class.new(entries: merged)
+            binding = pair_ids(input_bindings: input_bindings, generated_bindings: generated_bindings)
+            self.class.new(entries: merged, latest_pair_ids: binding)
           end
 
           private
+
+          # A fully replayed prompt inserts its new answer before the previous
+          # answer. Preserve just the IDs of the last unambiguous exchange.
+          def pair_ids(input_bindings:, generated_bindings:, **)
+            return unless input_bindings.last&.fetch(:origin) == :input
+            return unless generated_bindings.size == 1 && generated_bindings.first[:origin] == :generated
+
+            [input_bindings.last[:message_id], generated_bindings.first[:message_id]]
+          end
 
           def validate_binding!(binding:)
             unless binding.is_a?(Hash) && binding[:message_id].is_a?(String) &&
