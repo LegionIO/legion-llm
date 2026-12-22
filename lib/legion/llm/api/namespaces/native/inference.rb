@@ -202,7 +202,7 @@ module Legion
                       Legion::LLM::API::ResponseDelivery.rendered!(env: env, executor: executor, response_id: done_payload[:response_id]) { full_text }
                     end
                   rescue IOError, Errno::EPIPE, Errno::ECONNRESET, Errno::ECONNABORTED => e
-                    handle_exception(e, level: :debug, handled: true, operation: 'llm.api.inference.disconnect', request_id: request_id)
+                    handle_exception(e, level: :warn, handled: true, operation: 'llm.api.inference.disconnect', request_id: request_id)
                   rescue StandardError => e
                     handle_exception(e, level: :error, handled: false, operation: 'llm.api.inference.stream', request_id: request_id)
                     emit_sse_event(out, 'error', { code: 'stream_error', message: e.message })

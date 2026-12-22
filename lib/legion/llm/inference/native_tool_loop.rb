@@ -190,7 +190,7 @@ module Legion
           @native_tool_loop_round = nil
         end
 
-        def execute_native_streaming_tool_loop(&block)
+        def execute_native_streaming_tool_loop(&)
           messages, round, executed_calls = start_native_tool_loop
           max_rounds = Legion::Settings[:llm][:tools][:max_rounds]
 
@@ -198,7 +198,7 @@ module Legion
 
           while round <= max_rounds
             @native_tool_loop_round = round
-            result = dispatch_tool_stream(messages: messages, &block)
+            result = dispatch_tool_stream(messages: messages, &)
             return incomplete_tool_result(result, messages) if incomplete_tool_stop?(result.stop_reason)
 
             tool_calls = extract_tool_calls(result)
