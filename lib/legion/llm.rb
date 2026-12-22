@@ -143,13 +143,13 @@ module Legion
       # Deprecated shim per CHANGELOG 0.12.16; routes through the governed pipeline.
       def chat_direct(...) = Inference.chat_direct(...) # rubocop:disable Legion/Framework/NoDirectDispatch
 
-      def embed(text, **)
+      def embed(text, **, &)
         if defined?(Legion::Telemetry::OpenInference)
           Legion::Telemetry::OpenInference.embedding_span(
             model: (Legion::Settings[:llm][:default_model] || Legion::Settings[:llm][:telemetry][:unknown_model_tag]).to_s
-          ) { |_span| Inference::EmbedPipeline.call(text: text, **) }
+          ) { |_span| Legion::LLM::Inference::EmbedPipeline.call(text: text, **, &) }
         else
-          Inference::EmbedPipeline.call(text: text, **)
+          Legion::LLM::Inference::EmbedPipeline.call(text: text, **, &)
         end
       end
 
@@ -161,7 +161,7 @@ module Legion
         result
       end
 
-      def embed_batch(texts, **) = Call::Embeddings.generate_batch(texts: texts, **)
+      def embed_batch(texts, **, &) = Legion::LLM::Inference::EmbedPipeline.call_batch(texts: texts, **, &)
 
       def structured(messages:, schema:, **)
         if defined?(Legion::Telemetry::OpenInference)

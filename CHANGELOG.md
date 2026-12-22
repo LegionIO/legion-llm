@@ -1,5 +1,11 @@
 # Legion LLM Changelog
 
+## [0.16.80] - 2026-12-22
+
+### Fixed
+- Use the measured embedding total once for the batch. Link HTTP audit and metering records to the same execution, retain retry and cache evidence and meter ordinary Ruby batches once.
+- Report a canonical error reply as a failed outcome without losing measured usage or changing the original provider submission record.
+
 ## [0.16.79] - 2026-12-22
 
 ### Fixed

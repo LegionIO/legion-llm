@@ -32,7 +32,7 @@ module Legion
           end
 
           def generate(text:, model: nil, dimensions: nil, task: :document,
-                       provider: nil, instance: nil, request: nil, router: nil, routing_seed: nil, **)
+                       provider: nil, instance: nil, request: nil, router: nil, routing_seed: nil, **, &)
             return not_started_result(model: model) unless LLM.started?
 
             validate_dimensions!(dimensions: dimensions)
@@ -40,11 +40,11 @@ module Legion
             rtr = router || build_router(model: model, provider: provider, instance: instance,
                                          dimensions: dimensions, request: request, routing_seed: routing_seed)
             run_single(router: rtr, text: coerce_text(value: text),
-                       dimensions: rtr.requested_embedding_dimensions || dimensions, task: task)
+                       dimensions: rtr.requested_embedding_dimensions || dimensions, task: task, &)
           end
 
           def generate_batch(texts:, model: nil, dimensions: nil, task: :document,
-                             provider: nil, instance: nil, request: nil, router: nil, routing_seed: nil, **)
+                             provider: nil, instance: nil, request: nil, router: nil, routing_seed: nil, **, &)
             return texts.map { not_started_result(model: model) } unless LLM.started?
 
             validate_dimensions!(dimensions: dimensions)
@@ -52,7 +52,7 @@ module Legion
             rtr = router || build_router(model: model, provider: provider, instance: instance,
                                          dimensions: dimensions, request: request, routing_seed: routing_seed)
             run_batch(router: rtr, texts: texts.map { |text| coerce_text(value: text) },
-                      dimensions: rtr.requested_embedding_dimensions || dimensions, task: task)
+                      dimensions: rtr.requested_embedding_dimensions || dimensions, task: task, &)
           end
 
           private
@@ -86,7 +86,7 @@ module Legion
             end
           end
 
-          def run_single(router:, text:, dimensions:, task:, **)
+          def run_single(router:, text:, dimensions:, task:, **, &)
             router.maximum_attempts.times do
               attempt = router.next_attempt!
               policy = input_policy(attempt: attempt, task: task)
@@ -98,11 +98,13 @@ module Legion
 
               key = cache_key(attempt: attempt, dimensions: dimensions, policy: policy, digest_source: text, chunks: chunks)
               cached = cache_get(key: key, attempt: attempt, dimensions: dimensions, policy: policy, chunks: chunks.size)
-              return cached.merge(cache_hit: true) if cached
+              if cached
+                reported = cached.delete(:usage_reported)
+                yield(input_tokens: reported ? cached[:tokens] : nil, cache_hit: true) if block_given?
+                return cached.merge(cache_hit: true)
+              end
 
-              result = Legion::LLM::Call::SelectionDispatch.call(
-                attempt_context: attempt, arguments: embed_arguments(chunks: chunks, dimensions: dimensions)
-              )
+              result = submit(attempt: attempt, chunks: chunks, dimensions: dimensions, &)
               unless result.success?
                 terminal = classify_failure(router: router, result: result, attempt: attempt)
                 raise terminal if terminal
@@ -122,15 +124,16 @@ module Legion
               end
 
               payload = build_result(attempt: attempt, vector: vector, policy: policy, chunks: chunks.size)
-              payload[:tokens] = extract_tokens(value: result.value)
-              cache_set(key: key, payload: payload)
+              tokens = extract_tokens(value: result.value)
+              payload[:tokens] = tokens || 0
+              cache_set(key: key, payload: payload.merge(usage_reported: !tokens.nil?))
               return payload.merge(cache_hit: false)
             end
 
             raise routing_rejected(rejection: exhausted_rejection(router: router))
           end
 
-          def run_batch(router:, texts:, dimensions:, task:, **)
+          def run_batch(router:, texts:, dimensions:, task:, **, &)
             router.maximum_attempts.times do
               attempt = router.next_attempt!
               policy = input_policy(attempt: attempt, task: task)
@@ -141,9 +144,7 @@ module Legion
               end
 
               flat = per_item_chunks.flatten(1)
-              result = Legion::LLM::Call::SelectionDispatch.call(
-                attempt_context: attempt, arguments: embed_arguments(chunks: flat, dimensions: dimensions)
-              )
+              result = submit(attempt: attempt, chunks: flat, dimensions: dimensions, &)
               unless result.success?
                 terminal = classify_failure(router: router, result: result, attempt: attempt)
                 raise terminal if terminal
@@ -190,6 +191,17 @@ module Legion
             outcome = Legion::Extensions::Llm::Routing::ProviderOutcome.new(kind: :malformed_output, reason: reason)
             failure = Legion::LLM::Call::SelectionDispatch::Result.failure(outcome: outcome)
             classify_failure(router: router, result: failure, attempt: attempt)
+          end
+
+          # A provider can return one usage report for the entire flattened
+          # request. Record it before checking vector completeness or retrying.
+          def submit(attempt:, chunks:, dimensions:, **, &)
+            started = block_given? ? -> { yield(attempt: attempt) } : nil
+            result = Legion::LLM::Call::SelectionDispatch.call(
+              attempt_context: attempt, arguments: embed_arguments(chunks: chunks, dimensions: dimensions), on_submit: started
+            )
+            yield(input_tokens: extract_tokens(value: result.value)) if block_given? && result.success?
+            result
           end
 
           def embed_arguments(chunks:, dimensions:, **)
@@ -282,7 +294,11 @@ module Legion
             end
             return nil unless compatible
 
-            payload[:tokens] = cached[:tokens] || 0
+            count = cached[:tokens]
+            return if !count.nil? && !(count.is_a?(Integer) && count >= 0)
+
+            payload[:tokens] = count || 0
+            payload[:usage_reported] = cached.fetch(:usage_reported) { payload[:tokens].positive? } == true
             payload
           end
 
@@ -465,10 +481,11 @@ module Legion
 
           def extract_tokens(value:, **)
             usage = value.is_a?(Hash) ? value[:usage] : nil
-            return usage.input_tokens.to_i if usage.is_a?(Legion::Extensions::Llm::Canonical::Usage)
-            return usage[:input_tokens].to_i if usage.is_a?(Hash) && usage.key?(:input_tokens)
-
-            0
+            count = case usage
+                    when Legion::Extensions::Llm::Canonical::Usage then usage.input_tokens
+                    when Hash then usage[:input_tokens]
+                    end
+            count if count.is_a?(Integer) && count >= 0
           end
 
           def not_started_result(model:, **)

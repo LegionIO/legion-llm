@@ -1036,6 +1036,8 @@ module Legion
             route_attempts:        attempts.size,
             route_attempt_details: attempts
           }
+          reason = @raw_response.is_a?(Legion::Extensions::Llm::Canonical::Response) ? @raw_response.stop_reason : nil
+          outcome = Legion::LLM::Inference::AuditPublisher.terminal_failure(reason: reason, submitted: @submitted_attempts.to_i.positive?)
           event = Legion::LLM::Inference::Steps::Metering.build_event(
             provider:           @resolved_provider,
             model_id:           @resolved_model,
@@ -1067,7 +1069,7 @@ module Legion
             response_content:   capture_content ? extract_response_content : nil,
             response_thinking:  capture_content ? extract_thinking : nil,
             context_accounting: finalize_context_accounting.merge(accounting ? accounting[:context] : {}),
-            **routing
+            **routing, **outcome
           )
           @meter_publication_started = true
           Steps::Metering.publish_or_spool(event)

@@ -5,6 +5,7 @@ require 'legion/llm/api/client_translators/shared_extractors'
 require 'legion/llm/api/translators/openai_response'
 require 'legion/llm/errors'
 require 'legion/llm/inference/request'
+require 'legion/llm/inference/embed_pipeline'
 
 module Legion
   module LLM
@@ -26,7 +27,7 @@ module Legion
 
           # Both registrations use the same native call. A complete batch
           # keeps its order, duplicate entries and the selected model.
-          def self.response(body:, env:, **)
+          def self.response(body:, env:, caller:, **)
             input = body[:input]
             texts = input.is_a?(Array) ? input : [input]
             raise Legion::LLM::Errors::InvalidRequest, 'input must be a string or an array of nonempty strings' unless texts.all? { |text| text.is_a?(String) && !text.empty? }
@@ -52,13 +53,15 @@ module Legion
               options[:model] = options[:request].trusted_constraints.model
             end
 
-            results = input.is_a?(Array) ? Legion::LLM.embed_batch(texts, **options) : [Legion::LLM.embed(input, **options)]
+            input_tokens = nil
+            capture = ->(count) { input_tokens = count }
+            options[:caller] = caller
+            results = input.is_a?(Array) ? Legion::LLM.embed_batch(texts, **options, &capture) : [Legion::LLM.embed(input, **options, &capture)]
             raise Legion::LLM::ProviderError, 'incomplete embedding batch' unless results.size == texts.size
 
             selected = results.first
-            entries = results.map { |result| { vector: result.fetch(:vector), tokens: result[:tokens] } }
             rendered = Legion::LLM::API::Translators::OpenAIResponse.format_embeddings(
-              entries, model: selected.fetch(:model), input_texts: input, encoding_format: encoding.to_s
+              results, model: selected.fetch(:model), input_tokens: input_tokens || 0, encoding_format: encoding.to_s
             )
             [selected, rendered]
           end
@@ -76,7 +79,8 @@ module Legion
                                                   type: 'invalid_request_error', param: 'input', code: nil } })
               end
 
-              selected, response_body = Legion::LLM::API::OpenAI::Embeddings.response(body: body, env: env)
+              caller = build_server_caller(source: 'openai_embeddings', path: request.path, env: env)
+              selected, response_body = Legion::LLM::API::OpenAI::Embeddings.response(body: body, env: env, caller: caller)
               headers 'X-Legion-Provider' => selected.fetch(:provider).to_s,
                       'X-Legion-Instance' => selected.fetch(:instance).to_s,
                       'X-Legion-Model'    => selected.fetch(:model).to_s

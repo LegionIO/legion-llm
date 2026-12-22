@@ -67,6 +67,7 @@ module Legion
           routing = response.routing.is_a?(Hash) ? response.routing : {}
           event[:finish_reason] = finish_reason_value(response)
           attempts = Array(hash_value(routing, :route_attempts))
+          event.merge!(terminal_failure(reason: event[:finish_reason], submitted: attempts.any?))
           event[:provider_instance] = hash_value(attempts.last, :provider_instance) || hash_value(routing, :instance)
           event[:dispatch_path] = hash_value(attempts.last, :dispatch_path) || hash_value(routing, :dispatch_path)
           event[:latency_ms] = hash_value(routing, :latency_ms)
@@ -92,6 +93,15 @@ module Legion
         rescue StandardError => e
           handle_exception(e, level: :warn)
           { event: event, status: :dropped }
+        end
+
+        # A completed dispatch can return a failed canonical reply. Record
+        # the outcome separately from delivery of that provider attempt.
+        def terminal_failure(reason:, submitted:, **)
+          return {} unless reason.to_s == 'error'
+
+          { status: 'failed', finish_reason: 'error', provider_submitted: submitted,
+            error: { category: 'execution', code: reason.to_s, provider_submitted: submitted } }
         end
 
         def finish_reason_value(response)

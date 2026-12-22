@@ -12,7 +12,7 @@
 <p align="center">
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg">
   <img alt="Ruby" src="https://img.shields.io/badge/ruby-3.4%2B-CC342D.svg">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.16.79-informational.svg">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.16.80-informational.svg">
   <img alt="Tests" src="https://img.shields.io/badge/tests-3200%2B%20examples%20·%200%20failures-success.svg">
   <img alt="RuboCop" src="https://img.shields.io/badge/rubocop-0%20offenses-success.svg">
 </p>
@@ -881,6 +881,12 @@ Messages streams close each thinking block with its signature before emitting
 the next block. A published tool call that cannot finish ends with a protocol
 error. After a completed tool, the proxy can deliver the remaining assistant
 text when the provider confirms the same terminal and exact text prefix.
+
+HTTP embeddings report one aggregate token count, including for duplicate
+inputs or a batch split into chunks. If the provider omits usage, the response
+uses zero for compatibility and its accounting record marks usage incomplete.
+Each Ruby embedding call returns its usual hash or ordered array. An optional
+block receives the measured total, or `nil` when the count is unknown.
 
 ### Routing and generation controls
 

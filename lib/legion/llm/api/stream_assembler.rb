@@ -316,8 +316,8 @@ module Legion
           if !@text_block_open && @full_text.empty? && tool_calls.empty? && @completed_server_calls.empty?
             emit_fallback_text(final_response)
           else
-            message = final_response.message if final_response.respond_to?(:message)
-            answer = extract_content_text(message) if message.is_a?(Hash) && message[:role].to_s == 'assistant'
+            message = final_response.respond_to?(:message) ? final_response.message : nil
+            answer = message.is_a?(Hash) && message[:role].to_s == 'assistant' ? extract_content_text(message) : nil
             suffix = @delivery_evidence.missing_text(answer: answer, emitted: @full_text, reason: stop_reason, after_tool: @completed_server_calls.any?)
             if suffix
               handle_text_delta(suffix)

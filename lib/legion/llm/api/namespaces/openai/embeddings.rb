@@ -26,19 +26,11 @@ module Legion
                                                           param: 'input', code: nil, status_code: 400)
                 end
 
-                first_result, response_body = Legion::LLM::API::OpenAI::Embeddings.response(body: body, env: env)
+                caller = build_server_caller(source: 'openai_embeddings', path: request.path, env: env)
+                first_result, response_body = Legion::LLM::API::OpenAI::Embeddings.response(body: body, env: env, caller: caller)
                 selected_model = first_result.fetch(:model)
                 set_routing_response_headers(routing: first_result)
                 log.info("[llm][api][namespaces][openai][embeddings] action=complete model=#{selected_model} entries=#{response_body[:data].size}")
-
-                Legion::LLM::Audit.emit_prompt(
-                  request_id:   SecureRandom.uuid,
-                  caller:       build_server_caller(source: 'openai_embeddings', path: request.path, env: env),
-                  routing:      { model: selected_model, provider: first_result.fetch(:provider).to_s },
-                  tokens:       { input_tokens: response_body.dig(:usage, :prompt_tokens), output_tokens: 0 },
-                  request_type: 'embedding',
-                  timestamp:    Time.now
-                )
 
                 content_type :json
                 Legion::JSON.dump(response_body)

@@ -108,6 +108,7 @@ module Legion
           def operational_fields(opts)
             {
               status:             opts[:status],
+              finish_reason:      opts[:finish_reason],
               error:              opts[:error],
               provider_submitted: opts[:provider_submitted]
             }.compact
