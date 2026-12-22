@@ -71,10 +71,9 @@ RSpec.describe 'Namespaces::OpenAI::Responses' do
       end
 
       it 'returns completed status with a function_call item when client tool calls are present' do
-        # G3: a canonical client tool call carries the closed source enum and
-        # a result member — the double matches the real boundary (R15).
-        tool_call = double('ToolCall', name: 'get_weather', id: 'tc_1', arguments: { location: 'NYC' },
-                                     source: :client, result: nil)
+        tool_call = Legion::Extensions::Llm::Canonical::ToolCall.build(
+          name: 'get_weather', id: 'tc_1', arguments: { location: 'NYC' }, source: :client, status: :pending
+        )
         allow(executor_double).to receive(:call).and_return(
           double('Response',
                  routing:  { model: 'legionio' },

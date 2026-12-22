@@ -860,18 +860,19 @@ module Legion
                 tool_call:       {
                   id:          audit[:tc_id],
                   name:        audit[:tc_name],
-                  status:      audit[:is_error] ? :error : :success,
+                  source:      audit[:source],
+                  status:      audit[:status] || (audit[:is_error] ? :error : :success),
                   duration_ms: audit[:duration_ms],
                   started_at:  audit[:started_at],
                   finished_at: audit[:finished_at]
-                },
-                result:          audit[:result_str][0, result_limit],
+                }.compact,
+                result:          audit[:result_str]&.[](0, result_limit),
                 caller:          caller_data,
                 classification:  classification,
                 tracing:         tracing,
-                timestamp:       audit[:finished_at],
+                timestamp:       audit[:finished_at] || audit[:started_at],
                 request_type:    'tool'
-              }
+              }.compact
               Legion::LLM::Audit.emit_tools(event)
             rescue StandardError => e
               Legion::Logging.log.warn("[llm][pipeline] publish_tool_audit failed tool=#{audit[:tc_name]}: #{e.message} — spooling")
@@ -1654,17 +1655,8 @@ module Legion
               tool_call_field(tool_call, :source) || pending_data[:source] || timeline_data[:source_type] || find_tool_source(tc_name)
             )
 
-            # G24 execution-proxy invariant: a client-actionable (:client source)
-            # tool call is PENDING at the response exit — the client executes it
-            # and returns the result on the next turn. It must NEVER inherit a
-            # server/passthrough result (the "Passthrough to client: <name>"
-            # placeholder the tool loop emits for event/audit bookkeeping lands
-            # in pending history). If it did, the client dialect can no longer
-            # tell a pending client call (result nil → stop_reason tool_use)
-            # from a completed one, so format_stop_reason falls through to the
-            # provider stop (e.g. end_turn) and the pending call is lost.
-            # Server-source tools (special/registry/extension/mcp) keep their
-            # executed result/status/error unchanged.
+            # A client handoff must never inherit a result from a server
+            # execution in a previous round.
             client_pending = source == :client
 
             Legion::Extensions::Llm::Canonical::ToolCall.build(

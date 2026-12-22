@@ -114,12 +114,14 @@ module Legion
         # Accepts a full messages array and optional tool schemas.
         # Returns a status hash with structured inference fields on success.
         def inference(messages:, tools: [], model: nil, provider: nil, caller: nil, conversation_id: nil,
-                      timeout: Legion::Settings[:llm][:daemon][:inference_timeout])
+                      request_id: nil, in_reply_to: nil, timeout: Legion::Settings[:llm][:daemon][:inference_timeout], **)
           body = { messages: messages, tools: tools }
           body[:model]           = model           if model
           body[:provider]        = provider        if provider
           body[:caller]          = caller          if caller
           body[:conversation_id] = conversation_id if conversation_id
+          body[:request_id]      = request_id      if request_id
+          body[:in_reply_to]     = in_reply_to     if in_reply_to
 
           response = http_post('/api/llm/inference', body, timeout: timeout)
           interpret_inference_response(response)
@@ -230,7 +232,7 @@ module Legion
                 model:         data[:model],
                 input_tokens:  data[:input_tokens],
                 output_tokens: data[:output_tokens]
-              }
+              }.merge(data.slice(:requires_tool_result, :response_id))
             }
           end
 

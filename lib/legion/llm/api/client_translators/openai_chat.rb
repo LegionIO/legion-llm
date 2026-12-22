@@ -561,14 +561,14 @@ module Legion
             tools = pipeline_response.respond_to?(:tools) ? pipeline_response.tools : nil
             return [] unless tools.respond_to?(:any?) && tools.any?
 
-            tools.each_with_index.filter_map do |tc, idx|
+            pending = tools.select { |call| pending_client_tool?(tool_call: call) }
+            pending.each_with_index.filter_map do |tc, idx|
               # G3: the envelope carries Array<Canonical::ToolCall> — member
               # reads only (the former respond_to?/Hash dual shape was the
               # split-world seam).
               name = tc.name
               args = tc.arguments
               next if name.nil?
-              next if server_tool_resolved?(tc)
 
               {
                 id:       tc.id,
@@ -582,26 +582,9 @@ module Legion
             end
           end
 
-          # The canonical ToolCall.source is the closed dispatch-type enum —
-          # a server-executed (G24) tool is registry/special/extension/mcp
-          # with a populated result.
-          def server_tool_resolved?(tool_call)
-            source = tool_call.source
-            return false if source.nil?
-            return false unless %i[special registry extension mcp].include?(source.to_sym)
-
-            !tool_call.result.nil?
-          end
-
           def server_tool_results_text(pipeline_response)
             tools = pipeline_response.respond_to?(:tools) ? pipeline_response.tools : nil
-            return '' unless tools.respond_to?(:any?) && tools.any?
-
-            tools.filter_map do |tool_call|
-              next unless server_tool_resolved?(tool_call)
-
-              server_tool_exchange_text(tool_call: tool_call)
-            end.join
+            completed_server_transcript(tools: tools)
           end
 
           # M7/N8: one finish-reason policy. A provider-declared stop maps

@@ -34,6 +34,7 @@ RSpec.describe 'Legion::LLM::API::Namespaces::Native::Inference' do
       message:         { content: 'Hello, world!' },
       routing:         { model: 'llama3.2', provider: 'ollama', instance: 'local', tier: 'local' },
       tokens:          { input: 15, output: 25 },
+      tools:           [],
       stop:            double('Stop', dig: 'end_turn'),
       conversation_id: 'conv-abc',
       enrichments:     nil,

@@ -206,21 +206,20 @@ module Legion
             end
             result = response_with_tool_calls(result, updated_tool_calls)
 
-            # Only emit events for client passthrough tools here.
+            # The client still owns execution. A handoff has no result or
+            # measured duration until the client actually returns one.
             tool_calls.each do |tool_call|
               next unless client_passthrough_tool_call?(tool_call)
 
-              normalized = normalize_native_tool_call(tool_call)
-              emit_tool_call_event(normalized, round)
-              emit_tool_result_event(
-                Executor::ToolResultEvent.new(
-                  result:       "Passthrough to client: #{normalized[:name]}",
-                  tool_call_id: normalized[:id],
-                  tool_name:    normalized[:name],
-                  started_at:   Time.now,
-                  status:       :success
-                )
+              started_at = Time.now
+              @tool_event_handler&.call(
+                type: :tool_call, tool_call_id: tool_call.id, tool_name: tool_call.name,
+                arguments: tool_call.arguments, round: round, started_at: started_at
               )
+              @deferred_tool_audits << {
+                tc_id: tool_call.id, tc_name: tool_call.name, started_at: started_at,
+                status: :pending, source: { type: :client }
+              }
             end
             log.debug "[llm][executor] action=native_tool_loop.complete rounds=#{round} reason=client_passthrough"
             result

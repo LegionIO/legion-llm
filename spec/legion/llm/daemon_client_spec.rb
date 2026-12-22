@@ -575,6 +575,20 @@ RSpec.describe Legion::LLM::DaemonClient do
     end
 
     context 'when daemon returns 200 with content' do
+      [true, false].each do |pending|
+        it "preserves an explicit handoff decision of #{pending} and the correlated reply" do
+          data = { request_id: 'turn-2', response_id: 'reply-2', requires_tool_result: pending }
+          response = double('Response', code: '200', body: Legion::JSON.dump({ data: data }))
+          expected = {
+            messages: [{ role: 'user', content: 'Continue' }], tools: [], request_id: 'turn-2',
+            conversation_id: 'thread', in_reply_to: 'reply-1'
+          }
+          expect(described_class).to receive(:http_post).with('/api/llm/inference', expected, timeout: 15).and_return(response)
+          result = described_class.inference(**expected, timeout: 15)
+          expect(result.fetch(:data)).to include(data)
+        end
+      end
+
       it 'returns status :ok with structured data' do
         payload = { data: { content: 'The answer is 42', tool_calls: [], stop_reason: 'end_turn',
                             model: 'claude-sonnet-4-6', input_tokens: 10, output_tokens: 5 } }
@@ -585,6 +599,7 @@ RSpec.describe Legion::LLM::DaemonClient do
         result = described_class.inference(messages: [{ role: 'user', content: 'hello' }])
         expect(result[:status]).to eq(:ok)
         expect(result[:data][:content]).to eq('The answer is 42')
+        expect(result[:data]).not_to have_key(:requires_tool_result)
         expect(result[:data][:tool_calls]).to eq([])
         expect(result[:data][:stop_reason]).to eq('end_turn')
         expect(result[:data][:model]).to eq('claude-sonnet-4-6')

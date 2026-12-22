@@ -108,6 +108,11 @@ module Legion
                     text_delta_lines.clear
                   end
 
+                  transcript = Legion::LLM::API::Translators::OpenAIResponse.completed_server_transcript(tools: pipeline_response.tools)
+                  unless transcript.empty?
+                    exchange = Legion::LLM::API::Translators::OpenAIResponse.format_stream_chunk(transcript, model: model, request_id: reply.wire_id)
+                    out << "data: #{Legion::JSON.dump(exchange)}\n\n"
+                  end
                   text_delta_lines.each { |line| out << line }
 
                   routing = pipeline_response.routing || {}
@@ -122,7 +127,7 @@ module Legion
                     nil,
                     model:         final_model,
                     request_id:    reply.wire_id,
-                    finish_reason: tool_calls.empty? ? 'stop' : 'tool_calls',
+                    finish_reason: tool_calls.empty? ? Legion::LLM::API::Translators::OpenAIResponse.map_finish_reason(pipeline_response.stop&.dig(:reason)) : 'tool_calls',
                     usage:         {
                       prompt_tokens:     Legion::LLM::API::Translators::OpenAIResponse.extract_token_count(pipeline_response.tokens, :input),
                       completion_tokens: Legion::LLM::API::Translators::OpenAIResponse.extract_token_count(pipeline_response.tokens, :output),

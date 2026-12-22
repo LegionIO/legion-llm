@@ -2,6 +2,7 @@
 
 require 'securerandom'
 require 'legion/logging/helper'
+require 'legion/llm/api/native/tool_handoff'
 require 'legion/llm/api/response_delivery'
 require 'legion/llm/inference/steps/human_turn'
 require 'legion/llm/inference/request'
@@ -16,6 +17,7 @@ module Legion
 
           def self.registered(app) # rubocop:disable Metrics/MethodLength,Metrics/AbcSize,Metrics/CyclomaticComplexity,Metrics/PerceivedComplexity
             log.debug('[llm][api][inference] registering POST /api/llm/inference')
+            app.helpers Legion::LLM::API::Native::ToolHandoff
 
             app.post '/api/llm/inference' do # rubocop:disable Metrics/BlockLength
               require_llm!
@@ -39,7 +41,10 @@ module Legion
                      Legion::JSON.dump({ error: { code: 'invalid_messages', message: 'messages must be an array' } })
               end
 
-              validate_messages!(messages)
+              messages = native_history(messages: messages)
+              validate_messages!(messages.reject do |message|
+                message.is_a?(Hash) && message[:role].to_s == 'assistant' && message[:tool_calls].is_a?(Array) && message[:tool_calls].any?
+              end)
 
               unless raw_tools.nil? || raw_tools.is_a?(Array)
                 halt 400, { 'Content-Type' => 'application/json' },
@@ -158,11 +163,12 @@ module Legion
                       when :error
                         stream_failed = true
                       when :thinking_delta
-                        emit_sse_event(out, 'thinking-delta', { delta: chunk.delta }) if include_thinking && !chunk.delta.to_s.empty?
+                        thinking = extract_text_content(chunk.delta)
+                        emit_sse_event(out, 'thinking-delta', { delta: thinking }) if include_thinking && !thinking.empty?
                       end
                       next unless chunk.type == :text_delta
 
-                      text = chunk.delta.to_s
+                      text = extract_text_content(chunk.delta)
                     else
                       thinking = extract_text_content(chunk.thinking) if chunk.respond_to?(:thinking)
                       emit_sse_event(out, 'thinking-delta', { delta: thinking }) if include_thinking && !thinking.to_s.empty?
@@ -183,8 +189,8 @@ module Legion
 
                   routing = pipeline_response.routing || {}
                   tokens = pipeline_response.tokens || {}
-                  tool_calls = extract_tool_calls(pipeline_response)
-                  stop_reason = pipeline_response.stop&.dig(:reason)&.to_s
+                  tool_calls = Legion::LLM::API::Translators::OpenAIResponse.build_tool_calls(pipeline_response, native: true)
+                  stop_reason = Legion::LLM::API::Translators::OpenAIResponse.native_stop_reason(response: pipeline_response, tool_calls: tool_calls)
                   done_payload = {
                     request_id:           request_id,
                     response_id:          pipeline_response.id,
@@ -241,8 +247,9 @@ module Legion
                 content = extract_text_content(raw_msg.is_a?(Hash) ? (raw_msg[:content] || raw_msg['content']) : raw_msg)
                 routing = pipeline_response.routing || {}
                 tokens = pipeline_response.tokens || {}
-                tool_calls = extract_tool_calls(pipeline_response)
-                stop_reason = pipeline_response.stop&.dig(:reason)&.to_s
+                tool_calls = Legion::LLM::API::Translators::OpenAIResponse.build_tool_calls(pipeline_response, native: true)
+                stop_reason = Legion::LLM::API::Translators::OpenAIResponse.native_stop_reason(response: pipeline_response, tool_calls: tool_calls)
+                content = Legion::LLM::API::Translators::OpenAIResponse.with_server_transcript(response: pipeline_response, content: content)
 
                 log.info(
                   "[llm][api][inference] action=completed request_id=#{request_id} " \

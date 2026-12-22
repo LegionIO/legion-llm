@@ -3,6 +3,7 @@
 require 'securerandom'
 require 'time'
 require 'legion/logging/helper'
+require 'legion/llm/api/client_translators/server_tool_transcript'
 
 module Legion
   module LLM
@@ -10,12 +11,14 @@ module Legion
       module Translators
         module OpenAIResponse
           extend Legion::Logging::Helper
+          extend Legion::LLM::API::ClientTranslators::ServerToolTranscript
 
           FINISH_REASON_MAP = {
             'stop'           => 'stop',
             'end_turn'       => 'stop',
             'stop_sequence'  => 'stop',
             'length'         => 'length',
+            'max_tokens'     => 'length',
             'tool_calls'     => 'tool_calls',
             'content_filter' => 'content_filter'
           }.freeze
@@ -40,6 +43,7 @@ module Legion
             # (e.g. vLLM/qwen forced tool choice), clear the content field
             # so the client sees only structured tool_calls.
             content = nil if tool_calls.any? && content_looks_like_tool_json?(content)
+            content = with_server_transcript(response: pipeline_response, content: content)
 
             message_body = { role: 'assistant', content: content }
             message_body[:tool_calls] = tool_calls unless tool_calls.empty?
@@ -196,17 +200,30 @@ module Legion
             obj
           end
 
-          def build_tool_calls(pipeline_response)
+          def with_server_transcript(response:, content:, **)
+            transcript = completed_server_transcript(tools: response.tools)
+            transcript.empty? ? content : transcript + content.to_s
+          end
+
+          def native_stop_reason(response:, tool_calls:, **)
+            reason = response.stop&.dig(:reason)&.to_s
+            return reason if tool_calls.empty? || %w[error content_filter max_tokens].include?(reason)
+
+            'tool_use'
+          end
+
+          def build_tool_calls(pipeline_response, native: false, **)
             tools_data = pipeline_response.respond_to?(:tools) ? pipeline_response.tools : nil
             return [] unless tools_data.is_a?(Array) && !tools_data.empty?
 
-            tools_data.each_with_index.filter_map do |tc, idx|
+            pending = tools_data.select { |call| pending_client_tool?(tool_call: call) }
+            pending.each_with_index.filter_map do |tc, idx|
               name = tc.respond_to?(:name) ? tc.name : (tc[:name] || tc['name'])
               args = tc.respond_to?(:arguments) ? tc.arguments : (tc[:arguments] || tc['arguments'] || {})
               tc_id = tc.respond_to?(:id) ? tc.id : (tc[:id] || tc['id'] || "call_#{SecureRandom.hex(8)}")
               next unless name
 
-              {
+              item = {
                 id:       tc_id,
                 type:     'function',
                 index:    idx,
@@ -215,6 +232,8 @@ module Legion
                   arguments: args.is_a?(String) ? args : Legion::JSON.dump(args)
                 }
               }
+              item.merge!(source: :client, status: :pending) if native && tc.is_a?(Legion::Extensions::Llm::Canonical::ToolCall)
+              item
             end
           end
 

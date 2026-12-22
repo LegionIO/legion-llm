@@ -12,7 +12,7 @@
 <p align="center">
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg">
   <img alt="Ruby" src="https://img.shields.io/badge/ruby-3.4%2B-CC342D.svg">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.16.66-informational.svg">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.16.67-informational.svg">
   <img alt="Tests" src="https://img.shields.io/badge/tests-3200%2B%20examples%20·%200%20failures-success.svg">
   <img alt="RuboCop" src="https://img.shields.io/badge/rubocop-0%20offenses-success.svg">
 </p>
@@ -808,6 +808,16 @@ credits the suggestion only if the exact wording appears on its own final line
 in both the provider answer and the delivered reply. This works across stream
 chunks. The receipt identifies the matching adjustment by ID. Structured
 requests and older GAIA versions skip these optional suggestions.
+
+### Pending tool calls
+
+Native inference and Chat Completions expose only pending client functions in
+`tool_calls`. The function name and JSON argument string remain under
+`function`. Native clients should check `requires_tool_result` and verify
+`source: "client"` and `status: "pending"` on each call before executing a
+declared function. Completed server work appears as transcript text in JSON replies
+and as activity events on the native stream. A failed server tool remains
+server-owned. Clients should never execute transcript entries.
 
 ### Prompt audit capture
 

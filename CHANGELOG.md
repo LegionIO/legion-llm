@@ -1,5 +1,12 @@
 # Legion LLM Changelog
 
+## [0.16.67] - 2026-12-22
+
+### Fixed
+- Reserve actionable tool calls for pending client work. Native inference and Chat Completions keep completed server calls and their results visible without asking the client to run them again.
+- Report a pending client handoff even if the provider returned an ordinary end-of-turn reason. Render native streamed text blocks as text.
+- Keep the native client ownership and pending status on each requested function. Accept the returned function shape in both native replay paths. DaemonClient preserves explicit handoff decisions and the response ID and accepts optional request and reply references.
+
 ## [0.16.66] - 2026-12-22
 
 ### Fixed
