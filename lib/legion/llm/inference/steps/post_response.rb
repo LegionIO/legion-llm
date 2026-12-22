@@ -14,6 +14,9 @@ module Legion
 
           def step_post_response
             response = current_response
+            # The public envelope retains the client's request ID. Ledger
+            # joins prompt, metering and tool events by execution instead.
+            response = response.with(request_id: @execution_request_id) if @execution_request_id
             log_step_debug(:post_response, :publish_audit, provider: @resolved_provider || 'none', model: @resolved_model || 'none')
 
             publication = AuditPublisher.publish(request: @request, response: response)

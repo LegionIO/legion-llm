@@ -168,6 +168,18 @@ RSpec.describe Legion::LLM::Inference::Executor, 'GAIA provider handoff', :ssot_
       expect(executor.delivery_receipt { notice }[:applied]).not_to have_key(:visible_adjustment_ids)
     end
 
+    it 'checks a newly approved kind by the same visible delivery rule' do
+      line = 'I will check before applying this preference again.'
+      stub_const('Legion::Gaia::VisibleGrowth::PROMPTS', { 'growth' => [line] })
+      selected[:adjustments].last[:kind] = 'growth'
+      advice[:partner_context_items].last.merge!(kind: 'growth', text: line)
+      allow(self).to receive(:provider_response).and_return(native_dispatch_result(content: line))
+      executor.call
+      expect(provider_messages.first.first.text).to include(line)
+      expect(executor.delivery_receipt { 'Answer only.' }[:applied][:adjustment_ids]).not_to include('notice')
+      expect(executor.delivery_receipt { line }[:applied][:visible_adjustment_ids]).to eq(['notice'])
+    end
+
     it 'omits unapproved text, even for an otherwise valid selection' do
       advice[:partner_context_items].last[:text] = 'A private claim.'
       executor.call

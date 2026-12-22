@@ -146,7 +146,13 @@ module Legion
           @warnings = []
           @timestamps = { received: Time.now }
           @raw_response = nil
-          @exchange_id = nil
+          # Some HTTP clients repeat the thread ID as the request ID for
+          # every submission. Allocate this execution's exchange before
+          # preflight so all its records share one key, including retries.
+          if request.caller.is_a?(Hash) && request.caller[:path] && request.conversation_id && request.id == request.conversation_id
+            @execution_request_id = Legion::LLM::Inference::Tracing.exchange_id
+          end
+          @exchange_id = @execution_request_id
           @discovered_tools = []
           @triggered_tools = []
           @resolved_provider = nil
@@ -281,6 +287,7 @@ module Legion
         def set_log_context
           Thread.current[:legion_log_request_id] = @request.id
           Thread.current[:legion_log_conv_id] = @request.conversation_id
+          Thread.current[:legion_log_exchange_id] = @exchange_id if @exchange_id
         end
 
         def clear_log_context
@@ -822,7 +829,7 @@ module Legion
           audits = @deferred_tool_audits.dup
           @deferred_tool_audits.clear
 
-          request_id      = @request.id
+          request_id      = @execution_request_id || @request.id
           conversation_id = @request.conversation_id
           exchange_id     = @exchange_id
           caller_data     = @request.caller
@@ -1007,7 +1014,7 @@ module Legion
             latency_ms:         latency_ms,
             wall_clock_ms:      wall_clock_ms,
             cost_usd:           cost_usd,
-            request_id:         @request.id,
+            request_id:         @execution_request_id || @request.id,
             conversation_id:    @request.conversation_id,
             correlation_id:     @tracing&.dig(:correlation_id),
             caller:             @request.caller,

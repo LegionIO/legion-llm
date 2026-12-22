@@ -104,7 +104,7 @@ module Legion
           end
 
           def step_request_normalization
-            @exchange_id = Tracing.exchange_id
+            @exchange_id ||= Legion::LLM::Inference::Tracing.exchange_id
             Thread.current[:legion_log_exchange_id] = @exchange_id
           end
 

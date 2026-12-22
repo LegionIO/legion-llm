@@ -1,5 +1,11 @@
 # Legion LLM Changelog
 
+## [0.16.65] - 2026-12-22
+
+### Fixed
+- Keep separate Ledger records when an HTTP client uses the conversation ID as the request ID. Use one execution reference for the prompt, meter, tools and fleet while preserving the original request and reply IDs on the client connection.
+- Apply the same delivery check to every approved GAIA notice, including changes in behavior. Only the exact approved final line earns credit.
+
 ## [0.16.64] - 2026-12-22
 
 ### Fixed

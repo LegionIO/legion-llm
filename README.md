@@ -12,7 +12,7 @@
 <p align="center">
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg">
   <img alt="Ruby" src="https://img.shields.io/badge/ruby-3.4%2B-CC342D.svg">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.16.64-informational.svg">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.16.65-informational.svg">
   <img alt="Tests" src="https://img.shields.io/badge/tests-3200%2B%20examples%20·%200%20failures-success.svg">
   <img alt="RuboCop" src="https://img.shields.io/badge/rubocop-0%20offenses-success.svg">
 </p>
@@ -802,14 +802,21 @@ Interrupted streams, tool-only replies and servers without a
 `rack.response_finished` callback produce no delivery receipt. Native replies
 include a `response_id` in the JSON payload or final stream event.
 
-For plain text, GAIA can suggest one approved introduction, clarification or
-milestone. The model may omit it. The proxy leaves the answer intact and
+For plain text, GAIA can suggest one approved line, such as a clarification,
+milestone or change in behavior. The model may omit it. The proxy leaves the answer intact and
 credits the suggestion only if the exact wording appears on its own final line
 in both the provider answer and the delivered reply. This works across stream
 chunks. The receipt identifies the matching adjustment by ID. Structured
 requests and older GAIA versions skip these optional suggestions.
 
 ### Prompt audit capture
+
+When an HTTP client sends the same value for its request and conversation IDs,
+the proxy keeps that value on the client request. Ledger uses a separate
+server-generated exchange ID for each execution. The prompt audit, metering,
+tool events and fleet request share this ID, so replaying an event refers to the
+same execution while a later turn creates its own record. Distinct client
+request IDs keep their existing Ledger references.
 
 Prompt audit capture is a projection, not a replacement for inference history:
 
