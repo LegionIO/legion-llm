@@ -12,7 +12,7 @@
 <p align="center">
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg">
   <img alt="Ruby" src="https://img.shields.io/badge/ruby-3.4%2B-CC342D.svg">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.16.84-informational.svg">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.16.85-informational.svg">
   <img alt="Tests" src="https://img.shields.io/badge/tests-3200%2B%20examples%20·%200%20failures-success.svg">
   <img alt="RuboCop" src="https://img.shields.io/badge/rubocop-0%20offenses-success.svg">
 </p>
@@ -919,6 +919,10 @@ The compatibility routes accept the same inline image forms as the current
 Chat and Messages APIs. Media and tool-result turns stay outside human
 observations. A later standalone user question remains eligible.
 
+Call `legion_list_all_tools` with `{"extension":"*"}` or omit `extension` to
+include every registered extension. Both forms preserve full registry names
+and respect the optional `deferred` filter.
+
 ### Routing and generation controls
 
 Native inference, Chat Completions, Responses and Messages apply
@@ -932,6 +936,10 @@ Headers override them individually. A body tier is a hint. Send
 `X-Legion-Tier` to require a particular tier. Protocol body models on the compatibility
 endpoints follow the configured body hint policy. The router reserves the
 requested output budget and checks structured output support before dispatch.
+
+Preferred context ranges use the caller’s input, including system instructions,
+and the reserved output. The full prompt, including server guidance and tool
+results, must still fit the selected model’s context window.
 
 `Legion::LLM::Call::DaemonClient.inference` accepts `system:`, `tokens:`,
 `generation:`, `stop:`, `stop_sequences:` and `response_format:`. Pass

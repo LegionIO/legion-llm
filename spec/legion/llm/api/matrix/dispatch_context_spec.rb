@@ -23,11 +23,11 @@ RSpec.describe 'Canonical context and optional tools through the native endpoint
     MatrixHelper.restore_started_state!
   end
 
-  def publish(id:, weight:, context:, tools:, provider: 'fake', overloaded: false, **)
+  def publish(id:, weight:, context:, tools:, provider: 'fake', overloaded: false, max_output: 512, **)
     draft = SsotV3SnapshotFactory.offering_draft(
       model: MatrixHelper::FAKE_MODEL, tier: :direct, supported: %i[chat stream_chat],
       capabilities: { streaming: :supported, tools: tools },
-      context: context, max_output: 512,
+      context: context, max_output: max_output,
       weight_inputs: { tier: 1, provider: 1, instance: weight, model_or_offering: 1 }, base_weight: weight
     )
     callable = SsotV3SnapshotFactory::FactoryCallable.new(responder: lambda do |operation, args, options, block|
@@ -46,6 +46,64 @@ RSpec.describe 'Canonical context and optional tools through the native endpoint
       'HTTP_ACCEPT' => stream ? 'text/event-stream' : 'application/json'
     )
     expect(response.status).to eq(200), response.body
+  end
+
+  context 'when preferred bands differ from physical capacity' do
+    before do
+      Legion::Settings[:llm][:rag][:enabled] = false
+      Legion::Settings[:llm][:router].merge!(input_framing_overhead_tokens: 1024, context_headroom_ppm: 900_000)
+      Legion::Settings[:extensions][:llm] ||= {}
+      Legion::Settings[:extensions][:llm][:fake] = {
+        instances: {
+          'small' => { preferred_max_context_tokens: 4096 },
+          'wide'  => { preferred_min_context_tokens: 4096, preferred_max_context_tokens: 220_000 }
+        }
+      }
+      Legion::LLM::Routing::SettingsState.reset!
+      publish(id: 'small', weight: 80, context: 8192, tools: :unsupported, max_output: 4096)
+      publish(id: 'wide', weight: 180, context: 1_010_000, tools: :supported, max_output: 128_000)
+    end
+
+    after { Legion::LLM::Routing::SettingsState.reset! }
+
+    def routed_reply(stream:, baseline_size:, prompt: 'What is 2+2?', output: 1024, instructions: nil, pin: nil, **)
+      Legion::Settings[:llm][:system_baseline] = 'b' * baseline_size
+      body = { input: [{ role: 'user', content: prompt }], stream: stream, max_output_tokens: output, instructions: instructions }.compact
+      headers = { 'CONTENT_TYPE' => 'application/json', 'HTTP_ACCEPT' => stream ? 'text/event-stream' : 'application/json',
+                  'HTTP_X_LEGION_PROVIDER' => 'fake', 'HTTP_X_LEGION_MAX_ATTEMPTS' => '1' }
+      headers['HTTP_X_LEGION_INSTANCE'] = pin if pin
+      Rack::MockRequest.new(app).post('/v1/responses', headers.merge(input: Legion::JSON.dump(body)))
+    end
+
+    [false, true].each do |stream|
+      it "ranks by caller size while retaining server instructions, stream=#{stream}" do
+        expect(routed_reply(stream: stream, baseline_size: 4465).status).to eq(200)
+        expect(calls.map { |call| call[:instance] }).to eq(['small'])
+        expect(calls.first[:messages].first.text).to eq('b' * 4465)
+        expect(calls.first[:tools]).to be_empty
+        large = routed_reply(stream: stream, baseline_size: 4465, prompt: 'm' * 13_507, output: 128_000)
+        expect(large.status).to eq(200)
+        expect(calls.last[:instance]).to eq('wide')
+      end
+
+      it "counts caller instructions on either side of the exclusive preference boundary, stream=#{stream}" do
+        # The typed request reserves 2,113 bytes and output tokens before instructions.
+        [1982, 1983].each do |size|
+          response = routed_reply(stream: stream, baseline_size: 1024, instructions: 'c' * size)
+          expect(response.status).to eq(200)
+          expect(calls.last[:messages].first.text).to eq("#{'b' * 1024}\n\n#{'c' * size}")
+        end
+        expect(calls.map { |call| call[:instance] }).to eq(%w[small wide])
+      end
+
+      it "respects 7,372 units of usable context before spending the only attempt, stream=#{stream}" do
+        expect(routed_reply(stream: stream, baseline_size: 5259).status).to eq(200)
+        expect(routed_reply(stream: stream, baseline_size: 5260).status).to eq(200)
+        expect(calls.map { |call| call[:instance] }).to eq(%w[small wide])
+        expect(routed_reply(stream: stream, baseline_size: 5260, pin: 'small').status).to eq(400)
+        expect(calls.size).to eq(2)
+      end
+    end
   end
 
   [false, true].each do |stream|

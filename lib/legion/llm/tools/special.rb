@@ -87,7 +87,7 @@ module Legion
           extension_filter = args[:extension] || args['extension']
           deferred_filter = args.key?(:deferred) ? args[:deferred] : args['deferred']
 
-          if extension_filter
+          if extension_filter && extension_filter != '*'
             normalized_filter = extension_filter.to_s.tr('-', '_').delete_prefix('lex_')
             tools = tools.select { |t| t[:extension].to_s.tr('-', '_').delete_prefix('lex_').include?(normalized_filter) }
           end

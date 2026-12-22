@@ -48,8 +48,13 @@ module Legion
 
       attr_reader :affinity_strength_bps, :last_rejection
 
-      def initialize(request:, operation:, body_model:, **)
+      def initialize(request:, operation:, body_model:, **options)
         requirements_initialize(request: request, operation: operation, body_model: body_model)
+
+        # Preferred ranges describe the caller's workload. Eligibility and
+        # dispatch still account for the complete system prompt on every lane.
+        caller_system = options.fetch(:caller_system, request.system)
+        @injected_system_bytes = requirements_text_bytes(request.system) - requirements_text_bytes(caller_system)
 
         # Attempt state (absorbed from inference/routing_session.rb — D9).
         @exclusions       = []
@@ -287,7 +292,7 @@ module Legion
           routing_seed:                @routing_seed,
           routing_affinities:          [],
           affinity_strength_bps:       @affinity_strength_bps,
-          context_budget:              @dispatch_context_floor,
+          context_budget:              @dispatch_context_floor - @injected_system_bytes,
           preferred_context_range_for: ->(lane) { preferred_context_range_for(lane: lane) }
         )
       end

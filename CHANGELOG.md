@@ -1,5 +1,11 @@
 # Legion LLM Changelog
 
+## [0.16.85] - 2026-12-22
+
+### Fixed
+- Treat an exact `*` extension filter as an unfiltered tool inventory. Preserve deferred and substring filters.
+- Use the caller’s input and reserved output for preferred routing ranges. Keep the complete prompt and tool results in hard context checks.
+
 ## [0.16.84] - 2026-12-22
 
 ### Fixed

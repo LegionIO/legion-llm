@@ -87,7 +87,7 @@ module Legion
             )
             @gaia_injected_system = @cached_injected_system if @gaia_projection
             routed = @request.with(system: @cached_injected_system, tools: @request.tools_disabled? ? [] : @request.tools)
-            @router = Legion::LLM::Router.new(request: routed, operation: operation, body_model: body_model)
+            @router = Legion::LLM::Router.new(request: routed, operation: operation, body_model: body_model, caller_system: @request.system)
             log.debug "[llm][executor] action=ssot_router_built operation=#{operation} " \
                       "output_tokens=#{@router.required_output_tokens}"
           end
