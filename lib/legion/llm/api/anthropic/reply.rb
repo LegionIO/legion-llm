@@ -47,6 +47,19 @@ module Legion
             end
           end
 
+          # SSE headers have already been sent. End a writable response with
+          # an error in the selected dialect, without disclosing provider text.
+          def self.stream_error!(assembler:, error:, **)
+            type, status = case error
+                           when Legion::LLM::AuthError then ['authentication_error', 401]
+                           when Legion::LLM::RateLimitError then ['rate_limit_error', 429]
+                           when Legion::LLM::ContextOverflow then ['invalid_request_error', 400]
+                           when Legion::LLM::ProviderError, Legion::LLM::ProviderDown, Legion::LLM::Errors::RoutingRejected then ['overloaded_error', 529]
+                           else ['api_error', 500]
+                           end
+            assembler.on_failover_exhausted(error, type: type, status: status, message: 'The request could not be completed.')
+          end
+
           # The legacy renderer can show end_turn for an unrecognized stop.
           # Require a successful provider stop as well as a completed message.
           def self.terminal?(response:, stop_reason:, **)

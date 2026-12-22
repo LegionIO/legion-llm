@@ -19,6 +19,7 @@ module Legion
             response = response.with(request_id: @execution_request_id) if @execution_request_id
             log_step_debug(:post_response, :publish_audit, provider: @resolved_provider || 'none', model: @resolved_model || 'none')
 
+            @audit_publication_started = true
             publication = AuditPublisher.publish(request: @request, response: response)
             audit_event = publication[:event]
             status = publication[:status]

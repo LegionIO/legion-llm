@@ -58,7 +58,10 @@ module Legion
               )
 
               current = body[:messages].last unless Legion::LLM::API::DebugFormats.canonical_format?(env) || Legion::LLM::API::DebugFormats.echo_request?(env)
-              origin = Legion::LLM::Inference::Steps::HumanTurn.origin(body: body, env: env, current: current, conversation: ext[:conversation_id])
+              origin = Legion::LLM::Inference::Steps::HumanTurn.origin(
+                body: body, env: env, current: current, conversation: ext[:conversation_id],
+                block_separator: Legion::LLM::API::Translators::OpenAIRequest::TEXT_BLOCK_SEPARATOR
+              )
               reply = Legion::LLM::API::OpenAI::Reply.new(request_id: request_id, caller: effective_caller, origin: origin, client_id: body[:request_id])
               inference_request = Legion::LLM::API::OpenAI::ChatCompletions.build_inference_request(
                 request_id: request_id, normalized: normalized, model: model,

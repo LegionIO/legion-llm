@@ -10,6 +10,8 @@ module Legion
         module OpenAIRequest
           extend Legion::Logging::Helper
 
+          TEXT_BLOCK_SEPARATOR = "\n\n"
+
           module_function
 
           def normalize(body)
@@ -94,7 +96,7 @@ module Legion
 
             normalized.filter_map do |b|
               b[:text] if b[:type].to_s == 'text'
-            end.join("\n\n")
+            end.join(TEXT_BLOCK_SEPARATOR)
           end
 
           def normalize_tools(raw_tools)

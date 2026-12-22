@@ -34,6 +34,7 @@ module Legion
                                                 else
                                                   [messages, raw_options]
                                                 end
+          stream_block = observe_stream_usage(consumer: stream_block) if stream_block
           if fleet_dispatch?
             fleet_operation = ssot_v3_fleet_operation(operation)
             log.debug "[llm][route_attempts] action=dispatch path=fleet provider=#{@resolved_provider} model=#{@resolved_model} operation=#{fleet_operation}"
@@ -48,6 +49,8 @@ module Legion
               raw_messages: messages, dispatch_options: dispatch_options,
               raw_dispatch_options: raw_options, stream_block: stream_block
             )
+          end.tap do |response|
+            remember_usage(usage: response.usage) if response.is_a?(Legion::Extensions::Llm::Canonical::Response)
           end
         end
 
@@ -69,6 +72,7 @@ module Legion
             )
           end
 
+          mark_submission!
           result = Legion::LLM::Call::Dispatch.call(
             provider:   @resolved_provider,
             instance:   @resolved_instance,
@@ -87,15 +91,42 @@ module Legion
           )
           result
         rescue StandardError => e
-          record_route_attempt(
-            dispatch_path:   :direct,
-            operation:       operation,
-            status:          :failure,
-            idempotency_key: idempotency_key,
-            selected_lane:   nil,
-            failure_reason:  e.message
-          )
+          record_unfinished_attempt(error: e, dispatch_path: :direct, operation: operation, idempotency_key: idempotency_key)
           raise
+        end
+
+        def mark_submission!
+          @submitted_attempts = @submitted_attempts.to_i + 1
+        end
+
+        def observe_stream_usage(consumer:)
+          lambda do |chunk|
+            remember_usage(usage: chunk.usage) if chunk.is_a?(Legion::Extensions::Llm::Canonical::Chunk) && chunk.usage
+            consumer.call(chunk)
+          end
+        end
+
+        def remember_usage(usage:)
+          return unless usage
+
+          # A provider can repeat cumulative counts on its usage and done
+          # chunks. Retain its latest report once for each actual submission.
+          counters = usage.to_h.slice(:input_tokens, :output_tokens, :thinking_tokens, :cache_read_tokens, :cache_write_tokens)
+          return if counters.empty?
+
+          @usage_by_submission ||= {}
+          (@usage_by_submission[@submitted_attempts] ||= {}).merge!(counters)
+        end
+
+        # A normalized provider outcome already has an attempt. A rejected
+        # budget, invalid invocation or stale lease has none.
+        def record_unfinished_attempt(error:, dispatch_path:, operation:, idempotency_key:, selected_lane: nil)
+          return unless @submitted_attempts.to_i > @route_attempts.length
+
+          record_route_attempt(
+            dispatch_path: dispatch_path, operation: operation, status: :failure,
+            idempotency_key: idempotency_key, selected_lane: selected_lane, failure_reason: error.class.name
+          )
         end
 
         # SSOT v3 §15 — dispatch through SelectionDispatch using the AttemptContext
@@ -113,6 +144,7 @@ module Legion
             attempt_context: @current_attempt_context,
             arguments:       arguments,
             dispatch_lease:  @preflight_lease,
+            on_submit:       method(:mark_submission!),
             &stream_block
           )
           if sd_result.success?
@@ -165,13 +197,13 @@ module Legion
           idempotency_key = next_route_idempotency_key
           selected_lane = fleet_selected_lane(operation)
           log.info "[llm][route_attempts] action=fleet_dispatch provider=#{@resolved_provider} model=#{@resolved_model} lane=#{selected_lane} operation=#{operation}"
+          payload = fleet_dispatch_request(messages, idempotency_key, dispatch_options: dispatch_options)
+          mark_submission!
           result = Fleet::Dispatcher.dispatch(
             operation:       operation,
             routing_key:     selected_lane,
             message_context: fleet_message_context,
-            request:         fleet_dispatch_request(
-              messages, idempotency_key, dispatch_options: dispatch_options
-            )
+            request:         payload
           )
           if result[:success] == false || result['success'] == false
             failure_reason = result[:error] || result['error'] || 'fleet_error'
@@ -197,6 +229,9 @@ module Legion
             selected_lane:   selected_lane
           )
           response
+        rescue StandardError => e
+          record_unfinished_attempt(error: e, dispatch_path: :fleet, operation: operation, idempotency_key: idempotency_key, selected_lane: selected_lane)
+          raise
         end
 
         # The v3 worker returns one collected Canonical::Response per fleet

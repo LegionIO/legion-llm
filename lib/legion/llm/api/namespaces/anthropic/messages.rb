@@ -102,6 +102,9 @@ module Legion
                   # Client disconnected — assembler logged the disconnect; treat as cancellation (G10).
                 rescue IOError, Errno::EPIPE
                   # Client disconnected mid-write before assembler caught it.
+                rescue Legion::LLM::LLMError => e
+                  handle_exception(e, level: :error, operation: 'llm.ns.anthropic.messages.stream', request_id: request_id)
+                  Legion::LLM::API::Anthropic::Reply.stream_error!(assembler: assembler, error: e)
                 rescue StandardError => e
                   handle_exception(e, level: :error, handled: false,
                                       operation: 'llm.ns.anthropic.messages.stream', request_id: request_id)

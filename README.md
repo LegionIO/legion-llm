@@ -12,7 +12,7 @@
 <p align="center">
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg">
   <img alt="Ruby" src="https://img.shields.io/badge/ruby-3.4%2B-CC342D.svg">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.16.65-informational.svg">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.16.66-informational.svg">
   <img alt="Tests" src="https://img.shields.io/badge/tests-3200%2B%20examples%20·%200%20failures-success.svg">
   <img alt="RuboCop" src="https://img.shields.io/badge/rubocop-0%20offenses-success.svg">
 </p>
@@ -775,7 +775,7 @@ System callers (type: `:system`) derive the `:system` profile, which skips gover
 Native inference, OpenAI Chat Completions and Responses, and Anthropic Messages
 use the same check after translation. The server must resolve a human principal,
 and the current text must match the final canonical user message. Client metadata
-cannot establish identity. History, tool results and internal helper calls do not
+cannot establish identity. Regenerations, history, tool results and internal helper calls do not
 count as new human input. The server keeps conversation history separate for
 different principals even when clients reuse the same conversation ID.
 
@@ -817,6 +817,16 @@ server-generated exchange ID for each execution. The prompt audit, metering,
 tool events and fleet request share this ID, so replaying an event refers to the
 same execution while a later turn creates its own record. Distinct client
 request IDs keep their existing Ledger references.
+
+For a terminal failure, the audit and metering events distinguish a rejection
+before dispatch (`status: rejected`, `provider_submitted: false`) from an
+attempted execution (`status: failed`, `provider_submitted: true`). Rejected
+input stays out of both events. The proxy omits unknown usage and preserves the
+original API error. A successful retry follows the normal success path.
+
+Ledger versions that store an error in a response row can still mark the
+request as `responded` and default absent numeric fields to zero. Check the
+response's `error` status before interpreting those fields as measured usage.
 
 Prompt audit capture is a projection, not a replacement for inference history:
 

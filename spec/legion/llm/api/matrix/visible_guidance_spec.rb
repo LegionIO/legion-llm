@@ -65,7 +65,7 @@ RSpec.describe 'Visible GAIA questions through the client renderers' do
     status, headers, body = app.call(env)
     bytes = +''
     body.each { |part| bytes << part }
-    body.close
+    body.close if body.respond_to?(:close)
     expect(status).to eq(200), bytes
     expect(receipts).to be_empty
     expect(FakeProvider.calls.size).to eq(1)
@@ -145,6 +145,27 @@ RSpec.describe 'Visible GAIA questions through the client renderers' do
 
       it 'withholds a fully rendered question after a failed final write' do
         deliver(path: '/v1/chat/completions', stream: true, error: Errno::EPIPE.new)
+        expect(receipts).to be_empty
+      end
+
+      it 'matches two user text blocks using the same separator as the Chat translator' do
+        blocks = [{ type: 'text', text: 'Review' }, { type: 'text', text: 'this proposal.' }]
+        deliver(path: '/v1/chat/completions', stream: false, messages: [{ role: 'user', content: blocks }])
+        submitted = FakeProvider.calls.first[:messages].last.text
+        expect(submitted).to eq(tree == :legacy ? "Review\n\nthis proposal." : 'Reviewthis proposal.')
+        expect(Legion::Gaia).to have_received(:observe_turn).once.with(hash_including(content: submitted))
+      end
+
+      it 'admits an initial native CLI request with a system prefix and no per-turn ID' do
+        messages = [{ role: 'system', content: 'Review.' }, { role: 'user', content: 'Start here.' }]
+        deliver(path: '/api/llm/inference', stream: false, messages: messages, conversation_id: SecureRandom.uuid,
+                request_id: nil, caller: { source: 'cli', client: 'legion-chat' })
+        expect(Legion::Gaia).to have_received(:observe_turn).once.with(hash_including(content: 'Start here.'))
+      end
+
+      it 'keeps regenerated output out of human observations even with a fresh request ID' do
+        deliver(path: '/v1/responses', stream: false, metadata: { regenerated: true })
+        expect(Legion::Gaia).not_to have_received(:observe_turn)
         expect(receipts).to be_empty
       end
     end

@@ -1,5 +1,15 @@
 # Legion LLM Changelog
 
+## [0.16.66] - 2026-12-22
+
+### Fixed
+- Record rejected requests separately from provider failures. Emit the final audit and metering outcome once per execution, omit unknown usage and keep rejected input out of the events.
+- End writable Anthropic Messages streams with a typed error if the provider fails after HTTP headers have been sent. Leave disconnected streams closed.
+- Ignore regenerated submissions for GAIA learning. Recognize initial native turns without per-turn IDs and preserve the legacy Chat Completions translator's spacing between text blocks.
+
+### Migration
+- The two route-level Chat Completions `gaia_ingest` helpers have been removed. Submit the request normally through the canonical inference API. The executor handles eligible user input once. `llm_chat` continues to accept both positional and keyword messages.
+
 ## [0.16.65] - 2026-12-22
 
 ### Fixed

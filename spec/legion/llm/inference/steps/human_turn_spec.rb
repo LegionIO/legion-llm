@@ -195,6 +195,27 @@ RSpec.describe Legion::LLM::Inference::Steps::HumanTurn do
     expect(observations).to be_empty
   end
 
+  it 'treats a regeneration marker as a veto at every supported boundary' do
+    [{ regenerated: true }, { client_metadata: { regenerated: true } }, { caller: { context: { regenerated: true } } }].each do |body|
+      build_executor(body: body.merge(request_id: SecureRandom.uuid)).step_human_turn
+    end
+    build_executor(messages: [message.merge(regenerated: true)]).step_human_turn
+    build_executor(messages: [message.merge(content: [{ type: 'text', text: 'Retry', metadata: { regenerated: true } }])]).step_human_turn
+    expect(observations).to be_empty
+  end
+
+  it 'admits the initial delta and withholds a retry unless it has a separate occurrence' do
+    first = build_executor(history_mode: :delta)
+    first.step_human_turn
+    conversation = Legion::LLM::Inference::Conversation
+    conversation.ingest_turn(conversation_id: conversation.history_key(request: first.request), messages: first.request.messages,
+                             generated_messages: [], assistant_message: nil, history_mode: :delta)
+    build_executor(history_mode: :delta).step_human_turn
+    expect(observations.size).to eq(1)
+    build_executor(history_mode: :delta, body: { request_id: 'new-action' }).step_human_turn
+    expect(observations.size).to eq(2)
+  end
+
   it 'keeps inference available with an absent or older host that lacks the public exclusion contract' do
     legacy = Module.new
     allow(legacy).to receive(:started?).and_return(true)

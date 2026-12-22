@@ -282,12 +282,14 @@ module Legion
         # Handle a provider-error after the failover ladder is exhausted (G6).
         # Emits the client-format error event so the client sees a clean
         # failure rather than a truncated stream.
-        def on_failover_exhausted(error, status: 502, type: 'overloaded_error')
-          return if @closed
+        def on_failover_exhausted(error, status: 502, type: 'overloaded_error', message: error.message, **)
+          return if @closed || @phase == :finished
 
           start! unless @started
+          return if @closed
+
           @delivery_evidence.fail!
-          guard { @emitter.on_error(message: error.message, type: type, status_code: status) }
+          guard { @emitter.on_error(message: message, type: type, status_code: status) }
           @phase = :finished
         rescue StandardError => e
           raise unless client_write_error?(e)

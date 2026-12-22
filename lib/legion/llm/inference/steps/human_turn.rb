@@ -18,10 +18,10 @@ module Legion
 
           NON_HUMAN_HEADERS = %w[HTTP_X_OPENAI_SUBAGENT HTTP_X_CLAUDE_CODE_AGENT_ID HTTP_X_CLAUDE_CODE_PARENT_AGENT_ID
                                  HTTP_X_LEGION_AGENT_ID HTTP_X_LEGION_PARENT_AGENT_ID].freeze
-          EXCLUSIONS = %i[quoted forwarded document attachment attachments generated system_generated replay replayed sensitive
+          EXCLUSIONS = %i[quoted forwarded document attachment attachments generated regenerated system_generated replay replayed sensitive
                           tool_call_id tool_result tool_calls function_call background internal agent agent_id subagent parent_agent_id
                           task_id test contains_phi contains_pii human_turn].freeze
-          NESTED_FIELDS = %i[caller classification metadata context extra].freeze
+          NESTED_FIELDS = %i[caller classification metadata client_metadata context extra].freeze
           private_constant :NON_HUMAN_HEADERS, :EXCLUSIONS, :NESTED_FIELDS
 
           class << self
@@ -29,12 +29,12 @@ module Legion
 
             # A JSON client cannot supply an Origin. It does not contain the
             # original text or grant identity, project access or permission.
-            def origin(body:, env:, current:, conversation: body.is_a?(Hash) ? body[:conversation_id] : nil, **)
+            def origin(body:, env:, current:, conversation: body.is_a?(Hash) ? body[:conversation_id] : nil, block_separator: '', **)
               return {} unless current && body.is_a?(Hash)
               return {} if NON_HUMAN_HEADERS.any? { |key| env[key] } || env['HTTP_X_APP'] == 'cli-bg'
               return {} if excluded?(fields: body)
 
-              text = original_text(current: current)
+              text = original_text(current: current, block_separator: block_separator)
               return {} unless text.is_a?(String) && text.valid_encoding? && !text.strip.empty?
 
               occurrence = codex_occurrence(body: body, env: env, conversation: conversation)
@@ -111,7 +111,7 @@ module Legion
               false
             end
 
-            def original_text(current:)
+            def original_text(current:, block_separator:)
               return current if current.is_a?(String)
               return unless current.is_a?(Hash) && current[:role].to_s == 'user' && !excluded?(fields: current)
               return if current[:type] && current[:type].to_s != 'message'
@@ -125,7 +125,7 @@ module Legion
                 return nil unless part[:text].is_a?(String) && !excluded?(fields: part)
 
                 part[:text]
-              end.join
+              end.join(block_separator)
             end
 
             def excluded?(fields:, envelope: false)
@@ -250,10 +250,14 @@ module Legion
 
             first = @request.messages.drop_while { |message| message.role == :system }.one?
             return [:request, @request.id] if !origin.conversation && first
-            return unless origin.conversation && @request.history_mode == :replay
+            return unless origin.conversation
 
             key = Legion::LLM::Inference::Conversation.history_key(request: @request)
             state = Legion::LLM::Inference::Conversation.replay_state(conversation_id: key)
+            # A new thread's single input is unambiguous in either mode.
+            # Subsequent deltas still need an occurrence ID or verified reply.
+            return unless @request.history_mode == :replay || (first && !state&.entries&.any?)
+
             if first
               # A single repeated terminal item may be a truncated retry.
               signature = Legion::LLM::Inference::Conversation::ReplayState.signature(message: @request.messages.last)

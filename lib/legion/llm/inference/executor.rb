@@ -7,6 +7,7 @@ require_relative '../publisher_identity'
 require_relative '../tools/special'
 require_relative '../tools/mcp_execution'
 require 'legion/llm/inference/background'
+require 'legion/llm/inference/executor/failure_accounting'
 require 'legion/llm/inference/steps/human_turn'
 require_relative 'native_tool_loop'
 require_relative 'route_attempts'
@@ -20,6 +21,7 @@ module Legion
     module Inference
       class Executor
         include Legion::Logging::Helper
+        include Legion::LLM::Inference::Executor::FailureAccounting
         include NativeToolLoop
         include RouteAttempts
         include Routing
@@ -196,6 +198,9 @@ module Legion
           log.debug "[llm][executor] action=call request_id=#{@request.id} profile=#{@profile}"
           execute_steps
           build_response
+        rescue StandardError, NotImplementedError => e
+          account_failed_execution(error: e)
+          raise
         ensure
           Thread.current[:legion_llm_in_pipeline] = nil
           clear_log_context
@@ -221,6 +226,9 @@ module Legion
           execute_pre_provider_steps
           @pre_provider_steps_done = true
           ssot_v3_stream_preflight
+        rescue StandardError, NotImplementedError => e
+          account_failed_execution(error: e)
+          raise
         ensure
           Thread.current[:legion_llm_in_pipeline] = nil
           clear_log_context
@@ -237,6 +245,9 @@ module Legion
           step_provider_call_stream(&block)
           execute_post_provider_steps
           build_response
+        rescue StandardError, NotImplementedError => e
+          account_failed_execution(error: e)
+          raise
         ensure
           release_preflight_lease
           @stream_observer = nil
@@ -276,6 +287,9 @@ module Legion
           end
           execute_post_provider_steps
           build_response
+        rescue StandardError, NotImplementedError => e
+          account_failed_execution(error: e)
+          raise
         ensure
           Thread.current[:legion_llm_in_pipeline] = nil
           @stream_observer = nil
@@ -1028,6 +1042,7 @@ module Legion
             response_thinking:  capture_content ? extract_thinking : nil,
             context_accounting: finalize_context_accounting
           )
+          @meter_publication_started = true
           Steps::Metering.publish_or_spool(event)
           flush_deferred_tool_audits
         rescue StandardError => e
