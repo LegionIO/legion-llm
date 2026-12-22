@@ -124,7 +124,7 @@ module Legion
           body[:in_reply_to]     = in_reply_to     if in_reply_to
           body.merge!(controls.slice(:system, :tokens, :max_tokens, :max_output_tokens, :max_completion_tokens, :num_predict,
                                      :generation, :temperature, :top_p, :top_k, :seed, :frequency_penalty, :presence_penalty,
-                                     :stop, :stop_sequences, :response_format).compact)
+                                     :stop, :stop_sequences, :response_format, :tool_choice).compact)
 
           response = http_post('/api/llm/inference', body, timeout: timeout)
           interpret_inference_response(response)

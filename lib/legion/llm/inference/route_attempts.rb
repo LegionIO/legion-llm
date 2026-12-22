@@ -300,7 +300,9 @@ module Legion
           end
 
           response = normalize_fleet_result(result)
-          stream_fleet_response(stream_block, response) if stream_block
+          # Fleet returns a complete response before client delivery starts.
+          # A consumer failure cannot erase that submission or its usage.
+          remember_usage(usage: response.usage) if stream_block
           record_route_attempt(
             dispatch_path:   :fleet,
             operation:       operation,
@@ -308,6 +310,7 @@ module Legion
             idempotency_key: idempotency_key,
             selected_lane:   selected_lane
           )
+          stream_fleet_response(stream_block, response) if stream_block
           response
         rescue StandardError => e
           record_unfinished_attempt(error: e, dispatch_path: :fleet, operation: operation, idempotency_key: idempotency_key, selected_lane: selected_lane)

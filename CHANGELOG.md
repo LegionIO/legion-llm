@@ -1,5 +1,11 @@
 # Legion LLM Changelog
 
+## [0.16.75] - 2026-12-22
+
+### Fixed
+- Propagate the original stream consumer exception without retrying it on a different provider. Preserve ordinary provider failover and release the acquired lease on every exit.
+- Keep measured fleet usage when the consumer stops reading and forward explicit no-tools choices from DaemonClient.
+
 ## [0.16.74] - 2026-12-22
 
 ### Fixed

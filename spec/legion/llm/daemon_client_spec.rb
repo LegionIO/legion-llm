@@ -579,7 +579,7 @@ RSpec.describe Legion::LLM::DaemonClient do
         messages = [{ role: 'user', content: 'Pick a color.' }]
         controls = {
           system: 'Identify a color.', max_tokens: 137, temperature: 0, seed: 0, stop: ['END'],
-          response_format: { type: 'json_object' }
+          response_format: { type: 'json_object' }, tool_choice: { mode: :none }
         }
         payload = { messages: messages, tools: [] }.merge(controls)
         response = double('Response', code: '200', body: Legion::JSON.dump({ data: { content: '{}' } }))

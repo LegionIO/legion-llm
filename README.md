@@ -12,7 +12,7 @@
 <p align="center">
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg">
   <img alt="Ruby" src="https://img.shields.io/badge/ruby-3.4%2B-CC342D.svg">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.16.74-informational.svg">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.16.75-informational.svg">
   <img alt="Tests" src="https://img.shields.io/badge/tests-3200%2B%20examples%20·%200%20failures-success.svg">
   <img alt="RuboCop" src="https://img.shields.io/badge/rubocop-0%20offenses-success.svg">
 </p>
@@ -841,8 +841,10 @@ the final reply. An automatic model leaves explicit provider, instance and tier
 constraints in place.
 
 ```ruby
+require 'legion/llm/api/stream_assembler'
+
 reply = llm_chat(message: "Summarize the report", max_tokens: 256) do |chunk|
-  print chunk.delta if chunk.text_delta?
+  print Legion::LLM::API::StreamAssembler::ChunkAdapter.delta_text(chunk.delta) if chunk.text_delta?
 end
 summary = reply.message.fetch(:content)
 ```
@@ -862,7 +864,8 @@ endpoints follow the configured body hint policy. The router reserves the
 requested output budget and checks structured output support before dispatch.
 
 `Legion::LLM::Call::DaemonClient.inference` accepts `system:`, `tokens:`,
-`generation:`, `stop:`, `stop_sequences:` and `response_format:`. It also
+`generation:`, `stop:`, `stop_sequences:` and `response_format:`. Pass
+`tool_choice: { mode: :none }` to disable tool injection. It also
 forwards `max_tokens:`, `max_output_tokens:`, `max_completion_tokens:`,
 `num_predict:`, `temperature:`, `top_p:`, `top_k:`, `seed:`,
 `frequency_penalty:` and `presence_penalty:` when supplied. These options
@@ -932,106 +935,46 @@ fields that reached the consumer.
 
 ### Routing
 
-legion-llm includes a dynamic weighted routing engine that dispatches requests across local, fleet, OpenAI-compatible, cloud, and frontier tiers based on caller intent, priority rules, time schedules, cost multipliers, and real-time provider health. Routing is enabled by default; set `routing.enabled: false` to bypass routing and call the configured provider directly.
+Each inference request has a router. It checks live provider availability,
+policy, capabilities and the input and output budget before selecting a
+provider instance and model. The router prefers eligible offerings in their
+configured context range. It ranks by effective weight and uses the request
+seed to break ties. A retry keeps the original constraints and skips targets
+already tried.
 
-#### Routing Tiers
+#### Routing tiers
 
-```
-┌─────────────────────────────────────────────────────────┐
-│              Legion::LLM Router (per-node)               │
-│                                                          │
-│  Tier 1: LOCAL  → Ollama on this machine (direct HTTP)   │
-│          Zero network overhead, no Transport              │
-│                                                          │
-│  Tier 2: FLEET  → provider-owned lex-llm-* responders     │
-│          Shared lex-llm fleet envelopes over AMQP         │
-│                                                          │
-│  Tier 3: CLOUD  → Bedrock / Azure / Gemini               │
-│  Tier 4: FRONTIER → Anthropic / OpenAI                   │
-│          Existing provider API calls                     │
-└─────────────────────────────────────────────────────────┘
-```
+| Tier | Example target |
+|------|----------------|
+| `direct` | A directly configured provider instance |
+| `local` | A model running on the local machine |
+| `fleet` | A remote worker reached over AMQP |
+| `cloud` | A managed inference service |
+| `frontier` | A provider offering configured for the frontier tier |
 
-| Tier | Target | Use Case |
-|------|--------|----------|
-| `local` | Ollama on localhost | Privacy-sensitive, offline, or low-latency workloads |
-| `fleet` | Shared hardware via provider-owned lex-llm responders over AMQP | Larger vLLM/Ollama models on dedicated GPU servers |
-| `openai_compat` | OpenAI-compatible provider instances | Self-hosted or proxy endpoints with OpenAI-compatible APIs |
-| `cloud` | API providers (Bedrock, Azure, Gemini) | Managed cloud inference |
-| `frontier` | API providers (Anthropic, OpenAI) | Frontier models, full-capability inference |
+#### Ruby constraints
 
-Fleet dispatch is built into `legion-llm`, but fleet consumption is provider-owned. `Fleet::Dispatcher` publishes shared `lex-llm` protocol-v2 `FleetRequest` envelopes to keys such as `llm.fleet.inference.qwen3-6-27b.ctx32000` or `llm.fleet.embed.nomic-embed-text`; the enabled provider gem actor consumes the request, validates the signed token and idempotency key through `Legion::Extensions::Llm::Fleet::ProviderResponder`, calls its local provider instance through the canonical `lex-llm` provider methods, and replies with shared `FleetResponse` or `FleetError` envelopes. Keep `routing.tiers.fleet.routing_style` set to `shared_lane` for the default pooled model lanes, or set it to `offering_lane` for exact provider-instance lanes such as `llm.fleet.offering.vllm-gpu-01.qwen3-6.inference`.
-
-#### Intent-Based Dispatch
-
-Pass an `intent:` hash to route based on privacy, capability, or cost requirements:
+An `intent:` hash describes the task. Use an explicit `tier:`, `provider:`,
+`instance:` or `model:` to constrain selection. Automatic model selection
+preserves the other constraints.
 
 ```ruby
-# Route to local tier for strict privacy
-result = llm_chat("Summarize this PII data", intent: { privacy: :strict })
+reply = llm_chat("Summarize this report", tier: :local)
+puts reply.message.fetch(:content)
 
-# Route to cloud for reasoning tasks
-result = llm_chat("Solve this proof", intent: { capability: :reasoning })
-
-# Minimize cost — prefers local/fleet over cloud
-result = llm_chat("Translate this", intent: { cost: :minimize })
-
-# Request a specific model
-result = llm_chat("Translate this", model: "claude-sonnet-4-6")
+reply = Legion::LLM.chat(
+  message: "Translate this paragraph",
+  provider: :openai,
+  model: "auto",
+  maximum_attempts: 2
+)
+puts reply.routing[:model]
 ```
 
-Supply the current message with each request. To continue an exchange, pass
-the ordered history with `messages:` to `Legion::LLM.chat`.
-
-```ruby
-response = Legion::LLM.chat(message: "Summarize this text", system: "Use one sentence.")
-puts response.message.fetch(:content)
-```
-
-#### Intent Dimensions
-
-| Dimension | Values | Default | Effect |
-|-----------|--------|---------|--------|
-| `privacy` | `:strict`, `:normal` | `:normal` | `:strict` -> never cloud (via constraint rules) |
-| `capability` | `:basic`, `:moderate`, `:reasoning` | `:moderate` | Higher prefers larger/cloud models |
-| `cost` | `:minimize`, `:normal` | `:normal` | `:minimize` prefers local/fleet |
-
-#### Routing Resolution — RANKING v2
-
-`Router.request_lane(**routing_payload)` returns one lane hash from the live `Inventory` catalog
-or `nil`. The catalog is a `Concurrent::Map` of 5-part lane ids
-(`tier:provider:instance:type:model`) populated by `lex-llm-*` discovery actors. No recomputation
-on read.
-
-**Selection algorithm:**
-```
-1. Hard filters applied (provider/instance/model/tier constraints from routing_payload).
-2. Soft filter: lanes with lane_weight ≤ 0 excluded (open circuit or policy-denied).
-3. Max-weight bucket selected (all lanes with the highest lane_weight value).
-4. One lane sampled uniformly within the bucket (seeded RNG for reproducibility).
-5. Returns the lane, or nil if no lanes survive filters.
-```
-
-**RANKING v2 lane_weight formula:**
-```
-lane_weight = tier_weight × provider_weight × instance_weight × model_weight × health_multiplier
-```
-
-All weights default to 100. The health multiplier is:
-- `1.0` — closed circuit (full weight)
-- `0.5` — half-open (reduced weight; cautious retry)
-- `-100_000_000` — open circuit (effectively disabled; excluded by soft filter)
-
-Weights are operator-tunable via settings and take effect immediately (no restart required).
-Surfaced in `/api/llm/providers/<provider>/models` as `lane_weight`.
-
-**Escalation:** "try again with the failed lane excluded." The executor calls `request_lane` in a
-`while remaining.positive?` loop, appending each tried lane to `tried_lanes`. This replaces the
-old pre-built escalation chain.
-
-**Errors:**
-- `Errors::NoLaneAvailable` (HTTP 400) — all filters excluded everything before the first attempt.
-- `Errors::EscalationExhausted` (HTTP 503 + `Retry-After`) — attempts exhausted mid-flight.
+For a multi-turn request, pass the ordered conversation to
+`Legion::LLM.chat(messages: history)`. A routing rejection raises
+`Legion::LLM::Errors::RoutingRejected` and exposes the reason through
+`error.rejection.kind`.
 
 #### Settings
 
@@ -1051,7 +994,6 @@ Add routing configuration under the `llm` key:
           "timeout_seconds": 30,
           "timeouts": { "embed": 10, "chat": 30, "generate": 30, "default": 30 }
         },
-        "openai_compat": { "providers": ["openai"] },
         "cloud": { "providers": ["bedrock", "azure", "gemini"] },
         "frontier": { "providers": ["anthropic", "openai"] }
       },

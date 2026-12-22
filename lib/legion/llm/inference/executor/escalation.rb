@@ -206,18 +206,28 @@ module Legion
           # Bounded failover loop (no `loop do`/`retry`). Router bounds the
           # attempt count: next_attempt returns an attempts_exhausted Rejection
           # once maximum_attempts distinct targets are consumed.
-          def run_provider_call_ssot_v3_stream_loop(session:, attempt_context:, &)
+          def run_provider_call_ssot_v3_stream_loop(session:, attempt_context:, **)
             current = attempt_context
             while current
               populate_ssot_v3_resolved_state(current)
+              consumer_error = nil
               begin
-                execute_provider_request_stream(&)
+                execute_provider_request_stream do |chunk|
+                  yield chunk
+                rescue StandardError => e
+                  consumer_error = e
+                  raise
+                end
                 session.classify(
                   dispatch_result: Legion::LLM::Call::SelectionDispatch::Result.success(value: @raw_response),
                   attempt_context: current
                 )
                 return
               rescue StandardError => e
+                # The exact consumer exception ends delivery. A provider
+                # raising the same error class still follows normal retry.
+                raise if e.equal?(consumer_error)
+
                 current = ssot_v3_stream_handle_failure(error: e, session: session, attempt_context: current)
               end
             end
