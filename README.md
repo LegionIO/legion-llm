@@ -12,7 +12,7 @@
 <p align="center">
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg">
   <img alt="Ruby" src="https://img.shields.io/badge/ruby-3.4%2B-CC342D.svg">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.16.67-informational.svg">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.16.68-informational.svg">
   <img alt="Tests" src="https://img.shields.io/badge/tests-3200%2B%20examples%20·%200%20failures-success.svg">
   <img alt="RuboCop" src="https://img.shields.io/badge/rubocop-0%20offenses-success.svg">
 </p>
@@ -818,6 +818,10 @@ Native inference and Chat Completions expose only pending client functions in
 declared function. Completed server work appears as transcript text in JSON replies
 and as activity events on the native stream. A failed server tool remains
 server-owned. Clients should never execute transcript entries.
+
+Streaming uses the tool declarations for the active provider round. Only
+confirmed client functions can start streaming arguments before execution
+ownership is settled. Server calls wait for the executor's activity events.
 
 ### Prompt audit capture
 

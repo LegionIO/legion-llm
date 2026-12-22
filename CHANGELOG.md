@@ -1,5 +1,11 @@
 # Legion LLM Changelog
 
+## [0.16.68] - 2026-12-22
+
+### Fixed
+- Check unbuffered tool fragments against client functions available to the active provider round. A provider's client label alone cannot expose an executable server call.
+- Preserve server results and errors in canonical debug streams without interrupting the next provider round.
+
 ## [0.16.67] - 2026-12-22
 
 ### Fixed

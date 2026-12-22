@@ -192,7 +192,15 @@ module Legion
           if adapted.tool_calls.any?
             close_text_block
             close_thinking_block
-            adapted.tool_calls.each { |tc| handle_tool_call_delta(tc) }
+            adapted.tool_calls.each do |fragment|
+              # A provider describes the requested function. Only the executor
+              # can confirm server ownership and report a result.
+              if @client_tool_names
+                fragment = fragment.except(:server_tool, :result, :error)
+                fragment[:server_tool] = false if @client_tool_names.include?(fragment[:name])
+              end
+              handle_tool_call_delta(fragment)
+            end
           end
 
           if adapted.thinking_text && !adapted.thinking_text.empty?
@@ -213,7 +221,8 @@ module Legion
 
         # Provider indices restart for each completion, not for the logical request.
         # Completed calls remain available to deduplicate final response emission.
-        def provider_round_started(**)
+        def provider_round_started(client_tools: nil, **)
+          @client_tool_names = client_tools&.map(&:name)
           @delivery_evidence.start_round!
           @tool_call_ids_by_index.clear
           @latest_tool_call_id = nil

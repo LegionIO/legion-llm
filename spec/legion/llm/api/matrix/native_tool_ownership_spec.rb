@@ -83,8 +83,10 @@ RSpec.describe 'Server execution and client tool handoff', type: :request do
 
       [false, true].repeated_permutation(2) do |native, stream|
         context "on #{native ? 'native' : 'Chat'} with stream=#{stream}" do
-          %i[server same later].product([false, true]).each do |mode, failure|
-            it "executes server tool once and preserves the #{mode} handoff, failure=#{failure}" do
+          modes = stream ? %i[buffered unbuffered] : [:buffered]
+          %i[server same later].product([false, true], modes).each do |mode, failure, buffering|
+            it "executes server tool once and preserves the #{mode} handoff, failure=#{failure}, #{buffering}" do
+              Legion::Settings[:llm][:streaming][:tool_call_buffering] = buffering
               allow(MatrixHelper::FakeLegionEcho).to receive(:call).and_raise(ArgumentError, 'fixture tool failed') if failure
               mix_client_call(mode: mode) unless mode == :server
               bytes = submit(native: native, stream: stream)
