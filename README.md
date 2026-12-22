@@ -12,7 +12,7 @@
 <p align="center">
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg">
   <img alt="Ruby" src="https://img.shields.io/badge/ruby-3.4%2B-CC342D.svg">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.16.69-informational.svg">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.16.70-informational.svg">
   <img alt="Tests" src="https://img.shields.io/badge/tests-3200%2B%20examples%20·%200%20failures-success.svg">
   <img alt="RuboCop" src="https://img.shields.io/badge/rubocop-0%20offenses-success.svg">
 </p>
@@ -807,6 +807,11 @@ credits the suggestion only if the exact wording appears on its own final line
 in both the provider answer and the delivered reply. This works across stream
 chunks. The receipt identifies the matching adjustment by ID. Structured
 requests and older GAIA versions skip these optional suggestions.
+
+A preference conflict check uses the verified owner, conversation and current
+applied guidance. It can report a measured output length or a successfully
+parsed JSON format. A conflict adds a warning and a confidence value. The
+check never triggers a second provider call or confirms delivery.
 
 ### Routing and generation controls
 

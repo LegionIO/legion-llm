@@ -268,10 +268,39 @@ module Legion
             return unless state && state.entries.last&.fetch(:origin) == :generated
 
             signatures = @request.messages.map { |message| Legion::LLM::Inference::Conversation::ReplayState.signature(message: message) }
-            anchor = state.align(signatures: signatures).last
-            return unless anchor == [signatures.size - 2, state.entries.size - 1]
+            matches = state.align(signatures: signatures)
+            # A repeated answer alone cannot establish which turn preceded it.
+            reply_index = signatures.size - 2
+            return unless matches.last&.first == reply_index && matches[-2]&.first == reply_index - 1
+            return if %i[system assistant].include?(@request.messages[-3].role)
+            return unless matches.last.last == state.entries.size - 1 || repeated_answer?(entries: state.entries, matches: matches, signatures: signatures)
 
             [:after, state.entries.last.fetch(:message_id), origin.digest]
+          end
+
+          # Replay alignment prefers the earliest matching prefix. A retry
+          # can append another copy of the same answer, or the same pair for
+          # a singleton request. Require the whole prefix and account for every
+          # later entry before treating the unmatched terminal item as new.
+          def repeated_answer?(entries:, matches:, signatures:, **)
+            return false unless matches.size == signatures.size - 1 && matches.first.last.zero?
+
+            prompt, answer = @request.messages[-3, 2]
+            return false unless prompt.role == :user && answer.role == :assistant
+            return false if prompt.tool_call_id || answer.tool_call_id || Array(answer.tool_calls).any?
+
+            index = matches.last.last
+            return false unless matches[-2].last == index - 1 && entries[index - 1][:origin] == :input
+            return false unless entries[index][:origin] == :generated
+
+            ((index + 1)...entries.size).all? do |position|
+              entry = entries[position]
+              case entry[:origin]
+              when :generated then entry[:signature] == signatures[-2]
+              when :input then entry[:signature] == signatures[-3] && entries[position + 1]&.dig(:origin) == :generated
+              else false
+              end
+            end
           end
         end
       end

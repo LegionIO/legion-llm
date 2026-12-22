@@ -1,5 +1,11 @@
 # Legion LLM Changelog
 
+## [0.16.70] - 2026-12-22
+
+### Fixed
+- Check for a conflict only after a verified human turn receives current GAIA guidance. Use the scoped principal, applied source IDs and measured output, keeping raw text out of conflict diagnostics.
+- Recognize a genuine follow-up after a retried or regenerated answer. Require the matching question and generated answer before admitting a new turn without a submission ID.
+
 ## [0.16.69] - 2026-12-22
 
 ### Fixed
