@@ -1,5 +1,12 @@
 # Legion LLM Changelog
 
+## [0.16.72] - 2026-12-22
+
+### Fixed
+- Reserve the injected system prompt during selection. Before each direct or fleet submission, check the canonical messages, selected tool definitions and original output reservation against the selected context window.
+- Honor explicit no-tools requests and omit optional tool definitions without positive capability evidence.
+- Continue retries from completed server calls, preserving their results, identifiers and execution limits across providers. Drop provider-specific reasoning on transfer.
+
 ## [0.16.71] - 2026-12-22
 
 ### Fixed

@@ -65,7 +65,7 @@ module Legion
         def dispatch_direct_request(capability:, operation:, messages:, raw_messages:,
                                     dispatch_options:, raw_dispatch_options:, stream_block: nil)
           idempotency_key = next_route_idempotency_key
-          enforce_final_context_budget!(raw_messages, raw_dispatch_options)
+          enforce_final_context_budget!(raw_messages, raw_dispatch_options) unless @current_attempt_context
 
           if @current_attempt_context
             return ssot_v3_direct_dispatch(
@@ -349,12 +349,28 @@ module Legion
           }
         end
 
+        def enforce_projected_context!(messages:, options:, **)
+          return unless @router
+
+          # At this point the system text has already been folded, and the
+          # effective tool catalogue reflects this exact selection.
+          projected = @request.with(system: nil, messages: messages, tools: options.fetch(:tools, {}).values)
+          state = @router.check_dispatch_context!(lane: @current_attempt_context.lane, request: projected)
+          return if %i[fits not_applicable].include?(state)
+
+          outcome = Legion::Extensions::Llm::Routing::ProviderOutcome.new(
+            kind: :context_rejected, reason: 'projected request and reserved output exceed the selected context'
+          )
+          raise ssot_v3_provider_outcome_error(outcome)
+        end
+
         def project_dispatch_arguments(messages:, options:)
           system_text = options[:system].to_s
           # SSOT dispatch boundary: every SSOT message is canonical before it
           # reaches either dispatch branch (direct callable or fleet wire).
           canonical_messages = Legion::LLM::Inference::Request.canonicalize_messages(messages)
           folded = fold_system_into_messages(messages: canonical_messages, system: system_text)
+          enforce_projected_context!(messages: folded, options: options)
           # Only the final canonical system message can establish that the
           # selected text reached this attempt, never a budget preview.
           if @gaia_projection

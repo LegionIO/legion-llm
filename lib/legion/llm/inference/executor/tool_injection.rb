@@ -19,21 +19,15 @@ module Legion
             if withdrawn
               @gaia_projection = nil
               @gaia_injected_system = nil
+              @cached_injected_system = nil
               @gaia_rendered = false
               @enrichments.delete('gaia:advisory')
               @enrichments.delete('gaia:routing_hint')
               @gaia_suppressed_tool_names = nil
-              @native_dispatch_tools = nil
-              @native_tool_definitions = nil
+              clear_native_tool_catalog
             end
-            injected_system = if @native_tool_loop_round.to_i.positive? && !withdrawn
-                                @cached_injected_system
-                              else
-                                @cached_injected_system = @gaia_injected_system || Legion::LLM::Inference::EnrichmentInjector.inject(
-                                  system:      @request.system,
-                                  enrichments: @enrichments
-                                )
-                              end
+            @cached_injected_system ||= Legion::LLM::Inference::EnrichmentInjector.inject(system: @request.system, enrichments: @enrichments)
+            injected_system = @cached_injected_system
 
             record_system_accounting(injected_system) if withdrawn || @native_tool_loop_round.to_i.zero?
 
@@ -101,9 +95,26 @@ module Legion
           # passes non-Hash values through untouched, and the fleet wire
           # serializes via as_json.
           def native_dispatch_tools
+            return {} if @request.tools_disabled?
+
+            if @router && @current_attempt_context
+              status = @router.evaluate_capabilities(lane: @current_attempt_context.lane, required_capabilities: [:tools])
+              return {} unless status == :supported
+            end
+
             @native_dispatch_tools ||=
               native_tool_definitions.to_h { |tool| [tool.name.to_sym, canonical_tool_definition_for_dispatch(tool)] }
           end
+
+          # Rebuild only the selected catalogue and its authority maps. The
+          # completed executions and repeat guard belong to the whole request.
+          def clear_native_tool_catalog
+            @native_dispatch_tools = nil
+            @native_tool_definitions = nil
+            @native_tool_source_map.clear
+            @injected_tool_map.clear
+          end
+          private :clear_native_tool_catalog
 
           def canonical_tool_definition_for_dispatch(tool)
             source = tool.source

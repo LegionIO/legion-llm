@@ -167,15 +167,13 @@ module Legion
         # Zero budget → :not_applicable (no context requirement).
         # Authoritative limit: fits when budget <= (limit * headroom_ppm) / 1_000_000.
         # Absent or unknown context evidence → :unknown.
-        def evaluate_context(lane:, budget:, **)
+        def evaluate_context(lane:, budget:, headroom_ppm: Legion::Settings[:llm][:router][:context_headroom_ppm], **)
           return :not_applicable if budget.zero?
 
           ctx_ev = lane.context_evidence
           return :unknown unless ctx_ev.known?
 
-          limit    = ctx_ev.value
-          headroom = Legion::Settings[:llm][:router][:context_headroom_ppm]
-          budget <= (limit * headroom) / 1_000_000 ? :fits : :rejected
+          budget <= (ctx_ev.value * headroom_ppm) / 1_000_000 ? :fits : :rejected
         end
 
         # §9.7 step 6 — embedding dimensions.

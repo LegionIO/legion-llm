@@ -24,6 +24,7 @@ module Legion
           # provider/instance/model/tier/offering_id for this attempt.
           def populate_ssot_v3_resolved_state(attempt_context)
             sel = attempt_context.selection
+            clear_native_tool_catalog if @resolved_offering_id && @resolved_offering_id != sel.lane_id
             @resolved_provider     = sel.provider_family.to_sym
             @resolved_instance     = sel.instance_id.to_sym
             @resolved_model        = sel.model
@@ -70,6 +71,7 @@ module Legion
             raise Legion::LLM::Errors::RoutingRejected.new(rejection: attempts_exhausted_rejection)
           ensure
             @current_attempt_context = nil
+            @native_tool_progress = nil
           end
 
           # Run one selected attempt through the exact callable. Returns a Phase 1
@@ -187,6 +189,7 @@ module Legion
             run_provider_call_ssot_v3_stream_loop(session: session, attempt_context: attempt_context, &)
           ensure
             @current_attempt_context = nil
+            @native_tool_progress = nil
           end
 
           # Resolve the (router, attempt_context) pair for streaming dispatch.

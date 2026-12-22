@@ -80,15 +80,13 @@ module Legion
           def build_ssot_router
             operation = @request.stream == true ? :stream_chat : :chat
             body_model = @request.metadata[:client_model]
-            routed = @request
-            if @gaia_projection
-              # Reserve the exact system text sent on every attempt. Keep it
-              # separate from caller-owned input, history, and response audit.
-              @gaia_injected_system = Legion::LLM::Inference::EnrichmentInjector.inject(
-                system: @request.system, enrichments: @enrichments, gaia_prompt: @gaia_projection.fetch(:content)
-              )
-              routed = @request.with(system: @gaia_injected_system)
-            end
+            # The baseline, history and optional guidance all occupy context.
+            # Keep this projection separate from caller-owned input and audit.
+            @cached_injected_system = Legion::LLM::Inference::EnrichmentInjector.inject(
+              system: @request.system, enrichments: @enrichments, gaia_prompt: @gaia_projection&.fetch(:content)
+            )
+            @gaia_injected_system = @cached_injected_system if @gaia_projection
+            routed = @request.with(system: @cached_injected_system, tools: @request.tools_disabled? ? [] : @request.tools)
             @router = Legion::LLM::Router.new(request: routed, operation: operation, body_model: body_model)
             log.debug "[llm][executor] action=ssot_router_built operation=#{operation} " \
                       "output_tokens=#{@router.required_output_tokens}"

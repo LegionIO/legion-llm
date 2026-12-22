@@ -12,7 +12,7 @@
 <p align="center">
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg">
   <img alt="Ruby" src="https://img.shields.io/badge/ruby-3.4%2B-CC342D.svg">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.16.71-informational.svg">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.16.72-informational.svg">
   <img alt="Tests" src="https://img.shields.io/badge/tests-3200%2B%20examples%20·%200%20failures-success.svg">
   <img alt="RuboCop" src="https://img.shields.io/badge/rubocop-0%20offenses-success.svg">
 </p>
@@ -817,6 +817,11 @@ Client request IDs keep their ordinary wire behavior when GAIA is unavailable
 or declines a turn. An admitted human turn can use a separate reply ID for
 feedback. Native inference always retains the original request ID alongside
 its response ID.
+
+The input budget includes the injected system prompt. Each provider submission
+rechecks the final messages, tool definitions and output reservation against
+the selected context limit. Use `tool_choice: { mode: :none }` to omit optional
+tools. The same setting works on the native inference endpoint.
 
 ### Routing and generation controls
 

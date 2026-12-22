@@ -112,6 +112,12 @@ module Legion
           )
         end
 
+        def tools_disabled?(**)
+          choice = tool_choice
+          choice = choice[:mode] || choice[:choice] || choice[:type] if choice.is_a?(Hash)
+          choice.to_s == 'none'
+        end
+
         def self.from_chat_args(**kwargs)
           request_id = kwargs[:request_id] || kwargs[:id]
           # Plain strings, wire hashes, and canonical objects are all translated

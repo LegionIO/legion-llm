@@ -287,7 +287,7 @@ module Legion
           routing_seed:                @routing_seed,
           routing_affinities:          [],
           affinity_strength_bps:       @affinity_strength_bps,
-          context_budget:              @context_budget,
+          context_budget:              @dispatch_context_floor,
           preferred_context_range_for: ->(lane) { preferred_context_range_for(lane: lane) }
         )
       end
@@ -327,8 +327,8 @@ module Legion
           pin_state:            filter_pins(lane: lane, provider_pin: @provider_pin, instance_pin: @instance_pin,
                                             model_pin: model_pin, tier_constraint: @tier_pin),
           policy_state:         filter_policy(lane: lane, whitelist: policy[:whitelist], blacklist: policy[:blacklist]),
-          capability_state:     evaluate_capabilities(lane: lane, required_capabilities: @required_capabilities),
-          context_state:        evaluate_context(lane: lane, budget: @context_budget),
+          capability_state:     evaluate_capabilities(lane: lane, required_capabilities: @dispatch_capabilities),
+          context_state:        evaluate_context(lane: lane, budget: @dispatch_budgets.fetch(lane.lane_id, @dispatch_context_floor), headroom_ppm: @context_headroom_ppm),
           dimension_state:      evaluate_dimensions(lane: lane, requested_dimensions: @requested_embedding_dimensions),
           availability_state:   filter_availability(instance: instance),
           exclusion_state:      filter_exclusions(lane: lane, exclusions: exclusions),

@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-require 'digest'
+require 'legion/json'
 
 module Legion
   module LLM
@@ -36,14 +36,66 @@ module Legion
 
         private
 
+        # A new lane continues this request after the last completed server
+        # round. Only the assistant/tool suffix belongs in the checkpoint.
+        def start_native_tool_loop
+          progress = @native_tool_progress ||= { provider: @resolved_provider, generated: [], executed: {}, round: 0, failures: 0 }
+          input = native_dispatch_messages.filter_map do |message|
+            author = message.provider || progress[:provider]
+            author.to_s == @resolved_provider.to_s ? message : transferable_message(message: message)
+          end
+          generated = progress[:generated].filter_map do |provider, message|
+            provider == @resolved_provider ? message : transferable_message(message: message)
+          end
+          [input + generated, progress[:round], progress[:executed]]
+        end
+
+        def complete_native_tool_round!(messages:, results:, round:, **)
+          progress = @native_tool_progress
+          results.each do |entry|
+            call = entry[:tool_call]
+            key = tool_call_key(call.name, call.arguments)
+            progress[:executed][key] = progress[:executed].fetch(key, 0) + 1
+          end
+
+          # Each round appends one canonical assistant followed by one result
+          # per server call. Preserve IDs, failures and per-turn limits.
+          completed = messages.last(results.size + 1)
+          completed.each { |message| progress[:generated] << [@resolved_provider, message] }
+          @router&.record_tool_round!(messages: completed.filter_map { |message| transferable_message(message: message) })
+          progress[:round] = round
+          failed = results.all? { |entry| entry[:result][:status] == :error }
+          progress[:failures] = failed ? progress[:failures] + 1 : 0
+        end
+
+        # A new lane must see each completed public call and result. Remove
+        # provider-bound reasoning without changing the original messages.
+        def transferable_message(message:, **)
+          return message unless message.role == :assistant
+
+          content = message.content
+          if content.is_a?(Array) || content.is_a?(Legion::Extensions::Llm::Canonical::ContentBlock)
+            blocks = (content.is_a?(Array) ? content : [content]).filter_map do |block|
+              block.with(metadata: transferable_metadata(metadata: block.metadata)) unless block.thinking?
+            end
+            content = content.is_a?(Array) ? blocks : blocks.first
+          end
+          calls = message.tool_calls&.map { |call| call.with(metadata: transferable_metadata(metadata: call.metadata)) }
+          projected = message.with(content: strip_leading_thinking_content(content: content),
+                                   tool_calls: calls, metadata: transferable_metadata(metadata: message.metadata))
+          projected unless empty_assistant_message?(projected)
+        end
+
+        def transferable_metadata(metadata:, **)
+          metadata.reject do |key, _value|
+            %w[signature thinking reasoning reasoning_content redacted_thinking thinking_signature
+               thought_signature reasoning_signature encrypted_content].include?(key.to_s)
+          end
+        end
+
         def execute_native_tool_loop
-          messages = native_dispatch_messages.dup
+          messages, round, executed_calls = start_native_tool_loop
           max_rounds = Legion::Settings[:llm][:tools][:max_rounds]
-          round = 0
-          # Track which (tool_name, args) pairs LegionIO executed,
-          # and how many consecutive rounds ended in all Legion-tool failures.
-          executed_calls = {} # "name:hash(args)" => count
-          consecutive_failures = 0
 
           log.debug "[llm][executor] action=native_tool_loop.enter max_rounds=#{max_rounds} messages=#{messages.size}"
 
@@ -116,17 +168,8 @@ module Legion
                 messages << native_tool_result_message(tool_call, deferred_result)
               end
 
-              # Record which calls were executed this round for repeat detection.
-              round_results.each do |entry|
-                tc = entry[:tool_call]
-                call_key = tool_call_key(tc.name, tc.arguments)
-                executed_calls[call_key] = (executed_calls[call_key] || 0) + 1
-              end
-
-              # Check if all tools in this round failed.
-              all_failed = round_results.all? { |entry| entry[:result][:status] == :error }
-              if all_failed
-                consecutive_failures += 1
+              consecutive_failures = complete_native_tool_round!(messages: messages, results: round_results, round: round)
+              if consecutive_failures.positive?
                 failed_names = round_results.map { |e| e[:tool_call].name }.join(',')
                 log.warn "[llm][native_tool_loop] action=all_legion_executed_tools_failed round=#{round} " \
                          "consecutive_failures=#{consecutive_failures} tools=#{failed_names}"
@@ -134,8 +177,6 @@ module Legion
                   log.warn "[llm][native_tool_loop] action=legion_tool_failure_loop_broken consecutive_failures=#{consecutive_failures}"
                   return client_passthrough_tool_loop_result(result, client_calls, round)
                 end
-              else
-                consecutive_failures = 0
               end
             end
 
@@ -150,11 +191,8 @@ module Legion
         end
 
         def execute_native_streaming_tool_loop(&block)
-          messages = native_dispatch_messages.dup
+          messages, round, executed_calls = start_native_tool_loop
           max_rounds = Legion::Settings[:llm][:tools][:max_rounds]
-          round = 0
-          executed_calls = {}
-          consecutive_failures = 0
 
           log.debug "[llm][executor] action=native_streaming_tool_loop.enter max_rounds=#{max_rounds} messages=#{messages.size}"
 
@@ -222,15 +260,8 @@ module Legion
                 messages << native_tool_result_message(tool_call, deferred_result)
               end
 
-              round_results.each do |entry|
-                tc = entry[:tool_call]
-                call_key = tool_call_key(tc.name, tc.arguments)
-                executed_calls[call_key] = (executed_calls[call_key] || 0) + 1
-              end
-
-              all_failed = round_results.all? { |entry| entry[:result][:status] == :error }
-              if all_failed
-                consecutive_failures += 1
+              consecutive_failures = complete_native_tool_round!(messages: messages, results: round_results, round: round)
+              if consecutive_failures.positive?
                 failed_names = round_results.map { |e| e[:tool_call].name }.join(',')
                 log.warn "[llm][native_tool_loop] action=all_legion_executed_tools_failed round=#{round} " \
                          "consecutive_failures=#{consecutive_failures} tools=#{failed_names}"
@@ -238,8 +269,6 @@ module Legion
                   log.warn "[llm][native_tool_loop] action=legion_tool_failure_loop_broken consecutive_failures=#{consecutive_failures}"
                   return client_passthrough_tool_loop_result(result, client_calls, round)
                 end
-              else
-                consecutive_failures = 0
               end
             end
 
@@ -612,19 +641,11 @@ module Legion
           end
         end
 
-        # Build a stable key for repeat detection: tool name + hash of arguments.
+        # Different providers may serialize the same object in a different
+        # order or use string instead of symbol keys. Compare detached values
+        # with normal Hash equality, preserving array order and scalar types.
         def tool_call_key(name, args)
-          arg_value = if args.is_a?(String)
-                        args
-                      else
-                        (args ? Legion::JSON.dump(args) : '{}')
-                      end
-          "name=#{name}:args_hash=#{::Digest::MD5.hexdigest(arg_value)}"
-        rescue StandardError => e
-          # Unserializable arguments collapse to a shared key — the fault
-          # must be visible (a daemon programming error, not model output).
-          handle_exception(e, level: :warn, operation: 'llm.native_tool_loop.tool_call_key', tool: name)
-          "name=#{name}:args_hash=default"
+          [name, Legion::JSON.load(Legion::JSON.dump(args))].freeze
         end
 
         # G3: the loop's result is the canonical provider response — tool

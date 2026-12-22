@@ -37,7 +37,11 @@ module Legion
             headers['HTTP_X_LEGION_PROVIDER'] ||= provider if provider
             headers['HTTP_X_LEGION_INSTANCE'] ||= instance if instance
             headers['HTTP_X_LEGION_MODEL'] ||= model if model
-            generation_controls(body: body).merge(routing_headers: headers, client_model: body[:model])
+            controls = generation_controls(body: body).merge(routing_headers: headers, client_model: body[:model])
+            choice = body[:tool_choice]
+            choice = choice[:mode] || choice[:choice] || choice[:type] if choice.is_a?(Hash)
+            controls[:tool_choice] = :none if choice.to_s == 'none'
+            controls
           end
 
           # Client-wire params spellings per canonical member (03 O03a).
