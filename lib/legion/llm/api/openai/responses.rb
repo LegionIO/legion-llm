@@ -60,13 +60,7 @@ module Legion
 
               tool_declarations = Responses.build_tool_declarations(body[:tools])
 
-              ext_provider = env['HTTP_X_LEGION_PROVIDER'] || body[:provider]
-              ext_tier     = env['HTTP_X_LEGION_TIER']     || body[:tier]
-              ext_instance = env['HTTP_X_LEGION_INSTANCE'] || body[:instance]
-
-              routing = { provider: ext_provider, instance: ext_instance, model: model }.compact
-              extra   = {}
-              extra[:tier] = ext_tier.to_sym if ext_tier
+              controls = Legion::LLM::API::OpenAI::Responses.inference_controls(body: body, env: env, model: model)
 
               log.info(
                 "[llm][api][openai][responses] action=accepted request_id=#{request_id} " \
@@ -86,19 +80,19 @@ module Legion
                 history_mode:    history_mode,
                 id:              request_id,
                 messages:        messages,
-                routing:         routing,
                 tools:           tool_declarations,
                 caller:          effective_caller,
                 conversation_id: conversation,
                 metadata:        origin,
                 stream:          streaming,
                 cache:           { strategy: :default, cacheable: true },
-                extra:           extra.empty? ? {} : extra
+                **controls
               )
 
               executor = Legion::LLM::Inference::Executor.new(inference_request)
 
               if streaming
+                executor.stream_preflight!
                 content_type 'text/event-stream'
                 headers 'Cache-Control'     => 'no-cache',
                         'Connection'        => 'keep-alive',
@@ -124,6 +118,16 @@ module Legion
                 status 200
                 reply.serialize(body: response_body, response: pipeline_response, executor: executor, env: env)
               end
+            rescue Legion::LLM::Errors::InvalidRequest => e
+              translate_invalid_request(e, dialect: :openai, operation: 'llm.api.openai.responses.invalid_request')
+            rescue Legion::LLM::Errors::InvalidHeader => e
+              translate_invalid_header(e, operation: 'llm.api.openai.responses.invalid_header')
+            rescue Legion::LLM::Errors::NoLaneAvailable => e
+              translate_no_lane_available(e, operation: 'llm.api.openai.responses.no_lane_available')
+            rescue Legion::LLM::Errors::EscalationExhausted => e
+              translate_escalation_exhausted(e, operation: 'llm.api.openai.responses.escalation_exhausted')
+            rescue Legion::LLM::Errors::RoutingRejected => e
+              translate_routing_rejected(e, dialect: :openai, operation: 'llm.api.openai.responses.routing_rejected')
             rescue Legion::LLM::AuthError => e
               handle_exception(e, level: :error, handled: true, operation: 'llm.api.openai.responses.auth')
               halt 401, { 'Content-Type' => 'application/json' },
@@ -141,6 +145,17 @@ module Legion
               halt 500, { 'Content-Type' => 'application/json' },
                    Legion::JSON.dump({ error: { message: e.message, type: 'server_error' } })
             end
+          end
+
+          def self.inference_controls(body:, env:, model:, **)
+            provider = env['HTTP_X_LEGION_PROVIDER'] || body[:provider]
+            tier = env['HTTP_X_LEGION_TIER'] || body[:tier]
+            instance = env['HTTP_X_LEGION_INSTANCE'] || body[:instance]
+            controls = Legion::LLM::API::ClientTranslators::SharedExtractors.inference_controls(
+              body: body, env: env, provider: provider, instance: instance
+            )
+            hint = Legion::LLM::API::ClientTranslators::SharedExtractors.tier_hint(value: tier)
+            controls.merge(routing: { provider: provider, instance: instance, model: model }.compact, extra: { tier: hint }.compact)
           end
 
           def self.normalize_input_array(input)

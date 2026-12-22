@@ -575,6 +575,19 @@ RSpec.describe Legion::LLM::DaemonClient do
     end
 
     context 'when daemon returns 200 with content' do
+      it 'forwards only supported inference controls and keeps zero values' do
+        messages = [{ role: 'user', content: 'Pick a color.' }]
+        controls = {
+          system: 'Identify a color.', max_tokens: 137, temperature: 0, seed: 0, stop: ['END'],
+          response_format: { type: 'json_object' }
+        }
+        payload = { messages: messages, tools: [] }.merge(controls)
+        response = double('Response', code: '200', body: Legion::JSON.dump({ data: { content: '{}' } }))
+        expect(described_class).to receive(:http_post).with('/api/llm/inference', payload, timeout: 15).and_return(response)
+        result = described_class.inference(messages: messages, timeout: 15, **controls, headers: { ignored: true }, private_tag: 'ignored')
+        expect(result[:status]).to eq(:ok)
+      end
+
       [true, false].each do |pending|
         it "preserves an explicit handoff decision of #{pending} and the correlated reply" do
           data = { request_id: 'turn-2', response_id: 'reply-2', requires_tool_result: pending }

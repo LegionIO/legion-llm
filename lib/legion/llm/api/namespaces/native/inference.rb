@@ -74,7 +74,7 @@ module Legion
                 )
 
                 extra = {}
-                extra[:tier] = tier.to_sym if tier
+                extra[:tier] = Legion::LLM::API::ClientTranslators::SharedExtractors.tier_hint(value: tier) unless tier.nil?
                 metadata = { requested_tools: requested_tools }
                 latest = body[:messages].last
                 metadata.merge!(Legion::LLM::Inference::Steps::HumanTurn.origin(body: body, env: env, current: latest)) if latest.is_a?(Hash) && latest[:role].to_s == 'user'
@@ -96,7 +96,8 @@ module Legion
                   metadata:        metadata,
                   stream:          streaming,
                   cache:           { strategy: :default, cacheable: true },
-                  extra:           extra
+                  extra:           extra,
+                  **Legion::LLM::API::ClientTranslators::SharedExtractors.inference_controls(body: body, env: env, provider: provider, instance: body[:instance], model: model)
                 )
 
                 setup_ms = ((::Process.clock_gettime(::Process::CLOCK_MONOTONIC) - route_t0) * 1000).round
@@ -105,6 +106,7 @@ module Legion
                 executor = Legion::LLM::Inference::Executor.new(pipeline_request)
 
                 if streaming
+                  executor.stream_preflight!
                   content_type 'text/event-stream'
                   headers 'Cache-Control'     => 'no-cache',
                           'Connection'        => 'keep-alive',
@@ -252,6 +254,14 @@ module Legion
                   end
                   Legion::LLM::API::ResponseDelivery.wrap(env: env, body: json)
                 end
+              rescue Legion::LLM::Errors::InvalidRequest => e
+                translate_invalid_request(e, dialect: :native, operation: 'llm.api.namespaces.native.inference.invalid_request')
+              rescue Legion::LLM::Errors::InvalidHeader => e
+                translate_invalid_header(e, operation: 'llm.api.namespaces.native.inference.invalid_header')
+              rescue Legion::LLM::Errors::NoLaneAvailable => e
+                translate_no_lane_available(e, operation: 'llm.api.namespaces.native.inference.no_lane_available')
+              rescue Legion::LLM::Errors::EscalationExhausted => e
+                translate_escalation_exhausted(e, operation: 'llm.api.namespaces.native.inference.escalation_exhausted')
               rescue Legion::LLM::Errors::RoutingRejected => e
                 translate_routing_rejected(e, dialect: :native, operation: 'llm.api.inference.routing_rejected')
               rescue Legion::LLM::AuthError => e

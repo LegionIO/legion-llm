@@ -37,6 +37,9 @@ module Legion
 
         def self.call(headers:, settings_snapshot:)
           raw = HEADER_KEYS.transform_values { |name| fetch_header(headers, name) }
+          # An automatic model alias leaves the other explicit constraints
+          # intact. Resolve aliases from the same snapshot as the attempt cap.
+          raw[:model] = nil if raw[:model] && settings_snapshot.auto_routing_model_aliases.any? { |value| value.casecmp?(raw[:model].strip) }
           from_internal(
             provider: raw[:provider], instance_id: raw[:instance_id], model: raw[:model],
             tier: raw[:tier], maximum_attempts: raw[:maximum_attempts], settings_snapshot: settings_snapshot

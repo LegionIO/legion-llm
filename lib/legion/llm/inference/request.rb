@@ -48,7 +48,7 @@ module Legion
         # build_for_test; otherwise a fresh server seed is created here. The new
         # trusted fields are always populated (derived from existing routing kwargs
         # when a caller has not yet migrated), so every Request carries them.
-        def self.build(routing_context: nil, **kwargs)
+        def self.build(routing_context: nil, routing_headers: nil, **kwargs)
           history_mode = kwargs.fetch(:history_mode, :replay)
           history_mode = history_mode.to_sym if history_mode.is_a?(String)
           raise ArgumentError, "history_mode must be :delta or :replay, got #{history_mode.inspect}" unless %i[delta replay].include?(history_mode)
@@ -60,7 +60,11 @@ module Legion
 
           ctx = routing_context || Legion::LLM::RoutingContext.build
           settings_snapshot = kwargs[:routing_settings_snapshot] || Legion::LLM::Routing::SettingsState.current
-          trusted = kwargs[:trusted_constraints] || trusted_from_routing(routing, settings_snapshot)
+          trusted = kwargs[:trusted_constraints]
+          # A protocol model is a body hint. Only explicit server routing
+          # controls can pin a lane. Validate against this request's snapshot.
+          trusted ||= Legion::LLM::Routing::HeaderConstraints.call(headers: routing_headers, settings_snapshot: settings_snapshot) if routing_headers
+          trusted ||= trusted_from_routing(routing, settings_snapshot)
 
           # Preserve the raw body-model metadata for Requirements construction.
           # Client translators supply client_model:; this is its single bridge
@@ -192,7 +196,7 @@ module Legion
           instance = routing[:instance] || routing[:instance_id] || routing[:provider_instance]
           Legion::LLM::Routing::HeaderConstraints.from_internal(
             provider: routing[:provider], instance_id: instance, model: routing[:model],
-            tier: routing[:tier], maximum_attempts: nil, settings_snapshot: settings_snapshot
+            tier: routing[:tier], maximum_attempts: routing[:maximum_attempts], settings_snapshot: settings_snapshot
           )
         end
 

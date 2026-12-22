@@ -598,6 +598,7 @@ if defined?(Sinatra::Base) && defined?(Legion::LLM::Routes)
 
     it 'confirms the rendered ID only after a completed visible canonical stream' do
       executor = instance_double(Legion::LLM::Inference::Executor, tool_event_handler: nil)
+      expect(executor).to receive(:stream_preflight!).once
       allow(executor).to receive(:tool_event_handler=)
       allow(Legion::LLM::Inference::Executor).to receive(:new).and_return(executor)
       allow(executor).to receive(:call_stream) do |&block|

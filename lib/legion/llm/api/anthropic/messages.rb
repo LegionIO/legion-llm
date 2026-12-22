@@ -50,7 +50,8 @@ module Legion
                 caller:          build_server_caller(source: 'anthropic_compat', path: request.path, env: env),
                 stream:          streaming,
                 thinking:        body[:thinking],
-                cache:           { strategy: :default, cacheable: true }
+                cache:           { strategy: :default, cacheable: true },
+                **Legion::LLM::API::ClientTranslators::SharedExtractors.inference_controls(body: body, env: env)
               )
 
               executor = Legion::LLM::Inference::Executor.new(pipeline_request)
@@ -58,6 +59,7 @@ module Legion
               model = body[:model]
 
               if streaming
+                executor.stream_preflight!
                 content_type 'text/event-stream'
                 headers 'Cache-Control'     => 'no-cache',
                         'Connection'        => 'keep-alive',
@@ -126,6 +128,16 @@ module Legion
                 status 200
                 Legion::LLM::API::Anthropic::Reply.serialize(body: formatted, response: pipeline_response, message_id: message_id, executor: executor, env: env)
               end
+            rescue Legion::LLM::Errors::InvalidRequest => e
+              translate_invalid_request(e, dialect: :anthropic, operation: 'llm.api.anthropic.messages.invalid_request')
+            rescue Legion::LLM::Errors::InvalidHeader => e
+              translate_invalid_header(e, operation: 'llm.api.anthropic.messages.invalid_header')
+            rescue Legion::LLM::Errors::NoLaneAvailable => e
+              translate_no_lane_available(e, operation: 'llm.api.anthropic.messages.no_lane_available')
+            rescue Legion::LLM::Errors::EscalationExhausted => e
+              translate_escalation_exhausted(e, operation: 'llm.api.anthropic.messages.escalation_exhausted')
+            rescue Legion::LLM::Errors::RoutingRejected => e
+              translate_routing_rejected(e, dialect: :anthropic, operation: 'llm.api.anthropic.messages.routing_rejected')
             rescue Legion::LLM::AuthError => e
               handle_exception(e, level: :error, handled: true, operation: 'llm.api.anthropic.messages.auth')
               content_type :json

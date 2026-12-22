@@ -115,6 +115,7 @@ module Legion
               routing:         legion_routing_from_env(env),
               metadata:        {
                 client_model:     body[:model],
+                routing_headers:  Legion::LLM::API::ClientTranslators::SharedExtractors.routing_headers(env: env),
                 # previous_response_id is an external continuation reference,
                 # not a local restoration. Both it and an explicit body
                 # conversation identify incremental delivery; header-only
@@ -149,7 +150,7 @@ module Legion
 
             extra = {}
             tier = canonical_request.metadata[:tier]
-            extra[:tier] = tier.to_sym if tier
+            extra[:tier] = Legion::LLM::API::ClientTranslators::SharedExtractors.tier_hint(value: tier) unless tier.nil?
             routing_explicit = canonical_request.metadata[:routing_explicit]
             extra[:routing_explicit] = routing_explicit if routing_explicit
 
@@ -176,7 +177,7 @@ module Legion
               thinking:        canonical_request.thinking,
               cache:           { strategy: :default, cacheable: true },
               extra:           extra,
-              metadata:        canonical_request.metadata.merge(origin)
+              metadata:        canonical_request.metadata.except(:routing_headers).merge(origin)
             }
 
             apply_canonical_params_to_inference(request_kwargs, canonical_request.params,
@@ -834,16 +835,7 @@ module Legion
           end
 
           def build_params(body)
-            params = {
-              # Canonical member keys only — the Responses dialect spelling
-              # (max_output_tokens) is translated at this edge (03 O03a).
-              max_tokens:        param_spelling(body, :max_tokens),
-              temperature:       body[:temperature],
-              top_p:             body[:top_p],
-              frequency_penalty: body[:frequency_penalty],
-              presence_penalty:  body[:presence_penalty]
-            }.compact
-            params.empty? ? nil : params
+            Legion::LLM::API::ClientTranslators::SharedExtractors.generation_params(body: body)
           end
 
           # /v1/responses uses `reasoning: { effort: low|medium|high }`.

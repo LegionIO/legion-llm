@@ -77,6 +77,7 @@ module Legion
               routing:         legion_routing_from_env(env),
               metadata:        {
                 client_model:      body[:model],
+                routing_headers:   Legion::LLM::API::ClientTranslators::SharedExtractors.routing_headers(env: env),
                 anthropic_version: body[:anthropic_version],
                 history_mode:      :replay,
                 tier:              env['HTTP_X_LEGION_TIER'],
@@ -98,7 +99,7 @@ module Legion
 
             extra = {}
             tier = canonical_request.metadata[:tier]
-            extra[:tier] = tier.to_sym if tier
+            extra[:tier] = Legion::LLM::API::ClientTranslators::SharedExtractors.tier_hint(value: tier) unless tier.nil?
             routing_explicit = canonical_request.metadata[:routing_explicit]
             extra[:routing_explicit] = routing_explicit if routing_explicit
 
@@ -127,7 +128,7 @@ module Legion
               thinking:        canonical_request.thinking,
               cache:           { strategy: :default, cacheable: true },
               extra:           extra,
-              metadata:        canonical_request.metadata.except(:human_turn).merge(origin)
+              metadata:        canonical_request.metadata.except(:human_turn, :routing_headers).merge(origin)
             }
 
             apply_canonical_params_to_inference(request_kwargs, canonical_request.params,
@@ -576,14 +577,7 @@ module Legion
           end
 
           def extract_params(body)
-            params = {
-              max_tokens:     body[:max_tokens],
-              temperature:    body[:temperature],
-              top_p:          body[:top_p],
-              top_k:          body[:top_k],
-              stop_sequences: body[:stop_sequences]
-            }.compact
-            params.empty? ? nil : params
+            Legion::LLM::API::ClientTranslators::SharedExtractors.generation_params(body: body)
           end
 
           # Map an Anthropic-style thinking block ({type:, budget_tokens:}) to

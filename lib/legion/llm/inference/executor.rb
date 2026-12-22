@@ -279,7 +279,7 @@ module Legion
           Thread.current[:legion_llm_in_pipeline] = true
           log.debug "[llm][executor] action=call_responses->canonical request_id=#{@request.id} profile=#{@profile} stream=#{stream}"
 
-          execute_pre_provider_steps
+          execute_pre_provider_steps unless @pre_provider_steps_done
           if stream && block
             step_provider_call_stream(&block)
           else
@@ -291,6 +291,7 @@ module Legion
           account_failed_execution(error: e)
           raise
         ensure
+          release_preflight_lease
           Thread.current[:legion_llm_in_pipeline] = nil
           @stream_observer = nil
           clear_log_context

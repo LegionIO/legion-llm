@@ -70,6 +70,7 @@ module Legion
               routing:         legion_routing_from_env(env),
               metadata:        {
                 client_model:            body[:model],
+                routing_headers:         Legion::LLM::API::ClientTranslators::SharedExtractors.routing_headers(env: env),
                 history_mode:            :replay,
                 tier:                    env['HTTP_X_LEGION_TIER'] || body[:tier],
                 routing_explicit:        legion_routing_explicit_from_env(env),
@@ -89,7 +90,7 @@ module Legion
             extra = {}
             tier = canonical_request.metadata[:tier]
             cwd = canonical_request.metadata[:cwd]
-            extra[:tier] = tier.to_sym if tier
+            extra[:tier] = Legion::LLM::API::ClientTranslators::SharedExtractors.tier_hint(value: tier) unless tier.nil?
             extra[:cwd] = cwd if cwd
             routing_explicit = canonical_request.metadata[:routing_explicit]
             extra[:routing_explicit] = routing_explicit if routing_explicit
@@ -499,21 +500,7 @@ module Legion
           end
 
           def extract_params(body)
-            params = {
-              # Canonical member keys only — client spellings (max_output_tokens,
-              # num_predict, max_completion_tokens, stop) are translated at this
-              # edge (03 O03a).
-              max_tokens:        param_spelling(body, :max_tokens),
-              temperature:       body[:temperature],
-              top_p:             body[:top_p],
-              top_k:             body[:top_k],
-              stop_sequences:    param_spelling(body, :stop_sequences),
-              frequency_penalty: body[:frequency_penalty],
-              presence_penalty:  body[:presence_penalty],
-              response_format:   body[:response_format],
-              seed:              body[:seed]
-            }.compact
-            params.empty? ? nil : params
+            Legion::LLM::API::ClientTranslators::SharedExtractors.generation_params(body: body)
           end
 
           def extract_client_tool_passthrough(body, env)

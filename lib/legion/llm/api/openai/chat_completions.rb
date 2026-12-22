@@ -68,12 +68,14 @@ module Legion
                 tool_declarations: tool_declarations, caller: effective_caller,
                 streaming: streaming, ext: ext,
                 origin: origin,
+                controls: Legion::LLM::API::ClientTranslators::SharedExtractors.inference_controls(body: body, env: env, provider: ext[:provider], instance: ext[:instance]),
                 history_mode: body.fetch(:history_mode, :replay)
               )
 
               executor = Legion::LLM::Inference::Executor.new(inference_request)
 
               if streaming
+                executor.stream_preflight!
                 content_type 'text/event-stream'
                 headers 'Cache-Control'     => 'no-cache',
                         'Connection'        => 'keep-alive',
@@ -163,6 +165,16 @@ module Legion
                 status 200
                 reply.serialize(body: response_body, response: pipeline_response, executor: executor, env: env)
               end
+            rescue Legion::LLM::Errors::InvalidRequest => e
+              translate_invalid_request(e, dialect: :openai, operation: 'llm.api.openai.chat_completions.invalid_request')
+            rescue Legion::LLM::Errors::InvalidHeader => e
+              translate_invalid_header(e, operation: 'llm.api.openai.chat_completions.invalid_header')
+            rescue Legion::LLM::Errors::NoLaneAvailable => e
+              translate_no_lane_available(e, operation: 'llm.api.openai.chat_completions.no_lane_available')
+            rescue Legion::LLM::Errors::EscalationExhausted => e
+              translate_escalation_exhausted(e, operation: 'llm.api.openai.chat_completions.escalation_exhausted')
+            rescue Legion::LLM::Errors::RoutingRejected => e
+              translate_routing_rejected(e, dialect: :openai, operation: 'llm.api.openai.chat_completions.routing_rejected')
             rescue Legion::LLM::AuthError => e
               handle_exception(e, level: :error, handled: true, operation: 'llm.api.openai.chat_completions.auth')
               halt 401, { 'Content-Type' => 'application/json' },
@@ -205,9 +217,9 @@ module Legion
 
           # Build the Inference::Request with full pipeline field set.
           def self.build_inference_request(request_id:, normalized:, model:, tool_declarations:, caller:, streaming:, ext:,
-                                           history_mode: :replay, origin: {}, **)
+                                           history_mode: :replay, origin: {}, controls: {}, **)
             extra = {}
-            extra[:tier] = ext[:tier].to_sym if ext[:tier]
+            extra[:tier] = Legion::LLM::API::ClientTranslators::SharedExtractors.tier_hint(value: ext[:tier]) unless ext[:tier].nil?
             extra[:cwd] = ext[:cwd] if ext[:cwd]
 
             metadata = origin.merge(requested_tools: ext[:requested_tools])
@@ -226,7 +238,8 @@ module Legion
               metadata:        metadata.compact,
               stream:          streaming,
               cache:           { strategy: :default, cacheable: true },
-              extra:           extra.empty? ? {} : extra
+              extra:           extra.empty? ? {} : extra,
+              **controls
             )
           end
 

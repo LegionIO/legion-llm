@@ -285,6 +285,7 @@ RSpec.describe 'Legion::LLM::API::Namespaces::Native::Inference' do
     end
 
     it 'withholds delivery for a stream ending without a canonical terminal chunk' do
+      expect(mock_executor).to receive(:stream_preflight!).once
       allow(mock_executor).to receive(:tool_event_handler=)
       allow(mock_executor).to receive(:call_stream) do |&block|
         block.call(Legion::Extensions::Llm::Canonical::Chunk.text_delta(delta: 'partial', request_id: 'incomplete'))
@@ -300,6 +301,7 @@ RSpec.describe 'Legion::LLM::API::Namespaces::Native::Inference' do
 
     [false, true].each do |include_thinking|
       it "renders canonical text without leaking thinking, include_thinking=#{include_thinking}" do
+        expect(mock_executor).to receive(:stream_preflight!).once
         expect(Legion::LLM::API::ResponseDelivery).to receive(:rendered!).once.with(
           env: kind_of(Hash), executor: mock_executor, response_id: 'resp_native'
         )

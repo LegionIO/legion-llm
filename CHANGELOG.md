@@ -1,5 +1,12 @@
 # Legion LLM Changelog
 
+## [0.16.69] - 2026-12-22
+
+### Fixed
+- Apply all five trusted routing headers before provider selection across native inference, Chat Completions, Responses and Messages. Validate the attempt limit and return routing errors before opening streams in either API registration.
+- Carry declared output limits, sampling, stop sequences and response schemas into the canonical request. Enforce the same body model hint policy across the compatibility APIs and preserve explicit native controls.
+- Forward supported generation options from DaemonClient when supplied. Update the Ruby examples to use the chat response and routing fields.
+
 ## [0.16.68] - 2026-12-22
 
 ### Fixed

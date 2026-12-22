@@ -12,7 +12,7 @@
 <p align="center">
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg">
   <img alt="Ruby" src="https://img.shields.io/badge/ruby-3.4%2B-CC342D.svg">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.16.68-informational.svg">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.16.69-informational.svg">
   <img alt="Tests" src="https://img.shields.io/badge/tests-3200%2B%20examples%20·%200%20failures-success.svg">
   <img alt="RuboCop" src="https://img.shields.io/badge/rubocop-0%20offenses-success.svg">
 </p>
@@ -483,6 +483,7 @@ Large async responses that overflow the cache spool to disk under
 ```ruby
 # Immediate execution through the request path
 result = Legion::LLM.chat(message: "What is the capital of France?")
+puts result.message.fetch(:content)
 
 # Explicit multi-message request
 result = Legion::LLM.chat(
@@ -708,9 +709,8 @@ Any LEX extension can use LLM capabilities. The gem provides helper methods that
 module Legion::Extensions::MyLex::Runners
   module Analyzer
     def analyze(text:, **_opts)
-      chat = Legion::LLM.chat
-      response = chat.ask("Analyze this: #{text}")
-      { analysis: response.content }
+      response = Legion::LLM.chat(message: text, system: 'Analyze the supplied text.')
+      { analysis: response.message.fetch(:content) }
     end
   end
 end
@@ -755,8 +755,7 @@ embedding = llm_embed("some text to embed")
 # Request-shaped calls enter the pipeline
 result = Legion::LLM.chat(message: "hello")
 
-# Session creation does not
-session = Legion::LLM.chat(model: "gpt-4o")
+puts result.message.fetch(:content)
 ```
 
 The pipeline accepts a `caller:` hash describing the request origin:
@@ -808,6 +807,27 @@ credits the suggestion only if the exact wording appears on its own final line
 in both the provider answer and the delivered reply. This works across stream
 chunks. The receipt identifies the matching adjustment by ID. Structured
 requests and older GAIA versions skip these optional suggestions.
+
+### Routing and generation controls
+
+Native inference, Chat Completions, Responses and Messages apply
+`X-Legion-Provider`, `X-Legion-Instance`, `X-Legion-Model`, `X-Legion-Tier`
+and `X-Legion-Max-Attempts` before selecting a provider. The last header sets
+a positive attempt limit up to the configured maximum. Invalid headers and
+unsatisfiable routing constraints return an HTTP error before streaming starts.
+
+The native endpoint keeps explicit provider, instance and model controls.
+Headers override them individually. A body tier is a hint. Send
+`X-Legion-Tier` to require a particular tier. Protocol body models on the compatibility
+endpoints follow the configured body hint policy. The router reserves the
+requested output budget and checks structured output support before dispatch.
+
+`Legion::LLM::Call::DaemonClient.inference` accepts `system:`, `tokens:`,
+`generation:`, `stop:`, `stop_sequences:` and `response_format:`. It also
+forwards `max_tokens:`, `max_output_tokens:`, `max_completion_tokens:`,
+`num_predict:`, `temperature:`, `top_p:`, `top_k:`, `seed:`,
+`frequency_penalty:` and `presence_penalty:` when supplied. These options
+leave the ordinary CLI request unchanged.
 
 ### Pending tool calls
 
@@ -917,15 +937,16 @@ result = llm_chat("Solve this proof", intent: { capability: :reasoning })
 # Minimize cost — prefers local/fleet over cloud
 result = llm_chat("Translate this", intent: { cost: :minimize })
 
-# Explicit tier override (bypasses rules)
-result = llm_chat("Translate this", tier: :cloud, model: "claude-sonnet-4-6")
+# Request a specific model
+result = llm_chat("Translate this", model: "claude-sonnet-4-6")
 ```
 
-Same parameters work on `Legion::LLM.chat` and `llm_session`:
+Supply the current message with each request. To continue an exchange, pass
+the ordered history with `messages:` to `Legion::LLM.chat`.
 
 ```ruby
-chat = Legion::LLM.chat(intent: { privacy: :strict, capability: :basic })
-session = llm_session(tier: :local)
+response = Legion::LLM.chat(message: "Summarize this text", system: "Use one sentence.")
+puts response.message.fetch(:content)
 ```
 
 #### Intent Dimensions
@@ -1072,7 +1093,8 @@ tracker.adjustment(:anthropic)     # -> Integer (priority offset)
 tracker.register_handler(:gpu_utilization) { |data| ... }
 ```
 
-When routing is disabled, `chat`, `llm_chat`, and `llm_session` bypass route resolution and behave like direct provider calls.
+The inference pipeline still checks provider availability, capabilities and
+the request budget when optional routing rules are disabled.
 
 #### Local Model Discovery
 
@@ -1110,25 +1132,18 @@ When a routing rule targets a local Ollama model that isn't pulled or won't fit 
 
 ### Model Escalation
 
-When an LLM call fails (API error, timeout, or quality issue), the escalation system automatically retries with more capable models. If all attempts fail, `Legion::LLM::EscalationExhausted` is raised.
+The router can retry an eligible request after a provider error. Inspect the
+response routing data to see which model finished the request and the attempts
+that preceded it.
 
 ```ruby
-# Enable escalation and ask in one call
-response = Legion::LLM.chat(
-  message: "Generate a SQL query for user analytics",
-  escalate: true,
-  max_escalations: 3,
-  quality_check: ->(r) { r.content.include?('SELECT') }
-)
-
-# Check if escalation occurred (true only when more than one attempt was made)
-response.escalated?          # => true if >1 attempt was made
-response.escalation_history  # => [{model:, provider:, tier:, outcome:, failures:, duration_ms:}, ...]
-response.final_resolution    # => Resolution that succeeded
-response.escalation_chain    # => EscalationChain used for this call
+response = Legion::LLM.chat(message: "Generate a SQL query for user analytics")
+puts response.message.fetch(:content)
+puts response.routing[:model]
+attempts = Array(response.routing[:route_attempts])
 ```
 
-Raises `Legion::LLM::EscalationExhausted` if all attempts are exhausted.
+An exhausted route raises `Legion::LLM::Errors::RoutingRejected`.
 
 Configure globally in settings:
 
@@ -1188,20 +1203,19 @@ A complete example of a LEX extension that uses LLM for intelligent processing:
 module Legion::Extensions::SmartAlerts::Runners
   module Evaluate
     def evaluate(alert_data:, **_opts)
-      session = llm_session(model: 'us.anthropic.claude-sonnet-4-6-v1')
-      session.with_instructions(<<~PROMPT)
+      instructions = <<~PROMPT
         You are an alert triage system. Given alert data, determine:
         1. Severity (critical, warning, info)
         2. Whether it requires immediate human attention
         3. Suggested remediation steps
       PROMPT
 
-      result = session.ask("Evaluate this alert: #{alert_data.to_json}")
+      result = Legion::LLM.chat(message: Legion::JSON.dump(alert_data), system: instructions)
 
       {
-        evaluation: result.content,
+        evaluation: result.message.fetch(:content),
         timestamp: Time.now.utc,
-        model: 'us.anthropic.claude-sonnet-4-6-v1'
+        model: result.routing[:model]
       }
     end
   end
