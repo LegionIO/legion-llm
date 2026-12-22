@@ -32,6 +32,103 @@ RSpec.describe Legion::LLM::API::StreamAssembler do
     end
     let(:delta) { Legion::Extensions::Llm::Canonical::Chunk.text_delta(delta: 'Answer', request_id: 'reply') }
 
+    def text_chunk(value)
+      Legion::Extensions::Llm::Canonical::Chunk.text_delta(delta: value, request_id: 'reply')
+    end
+
+    def terminal_chunk(reason = :end_turn)
+      Legion::Extensions::Llm::Canonical::Chunk.done(request_id: 'reply', stop_reason: reason)
+    end
+
+    def text_deltas
+      parse_sse_events(wire).filter_map { |event| event[:delta] if event[:type] == 'response.output_text.delta' }
+    end
+
+    def finish_tool(narration: nil, **)
+      tool = Legion::Extensions::Llm::Canonical::ToolCall.build(
+        id: 'call_read', name: 'fixture_read', arguments: {}, source: :mcp, status: :success,
+        result: 'read', metadata: { mcp_server_label: 'local' }
+      )
+      assembler.push(text_chunk(narration)) if narration
+      assembler.push(terminal_chunk(:tool_use))
+      assembler.server_tool_completed(tool_call: tool)
+      assembler.provider_round_started
+      tool
+    end
+
+    it 'renders a batched answer after a completed server tool without duplicating narration' do
+      tool = finish_tool(narration: 'Checking. ')
+      assembler.push(terminal_chunk)
+      assembler.finalize(result.with(tools: [tool]))
+      expect(text_deltas).to eq(['Checking. ', 'Answer'])
+      expect(parse_sse_events(wire).count { |event| event[:type] == 'response.completed' }).to eq(1)
+      expect(assembler.reply_rendered?).to be(true)
+    end
+
+    it 'emits only the missing UTF-8 suffix and preserves its whitespace' do
+      finish_tool
+      assembler.push(text_chunk('Résumé'))
+      assembler.push(terminal_chunk(:stop_sequence))
+      assembler.finalize(result.with(message: { role: :assistant, content: "Résumé ✓\n" }, stop: { reason: :stop_sequence }))
+      expect(text_deltas).to eq(['Résumé', " ✓\n"])
+      expect(assembler.reply_rendered?).to be(true)
+    end
+
+    it 'never appends divergent final content or credits a partial answer' do
+      finish_tool
+      assembler.push(text_chunk('A different answer'))
+      assembler.push(terminal_chunk)
+      assembler.finalize(result)
+      expect(text_deltas).to eq(['A different answer'])
+      expect(assembler.reply_rendered?).to be(false)
+    end
+
+    it 'requires a matching terminal before appending a suffix' do
+      finish_tool
+      assembler.push(text_chunk('Ans'))
+      assembler.finalize(result)
+      expect(text_deltas).to eq(['Ans'])
+      expect(assembler.reply_rendered?).to be(false)
+    end
+
+    it 'never appends or credits an unstreamed suffix on the first round' do
+      assembler.push(text_chunk('Ans'))
+      assembler.push(terminal_chunk)
+      assembler.finalize(result)
+      expect(text_deltas).to eq(['Ans'])
+      expect(assembler.reply_rendered?).to be(false)
+    end
+
+    it 'withholds delivery if writing a verified suffix fails' do
+      finish_tool
+      assembler.push(text_chunk('Ans'))
+      assembler.push(terminal_chunk)
+      allow(wire).to receive(:<<).and_raise(Errno::EPIPE)
+      assembler.finalize(result)
+      expect(wire).to have_received(:<<).once
+      expect(assembler).to be_closed
+      expect(assembler.reply_rendered?).to be(false)
+    end
+
+    %i[content_filter max_tokens error].each do |reason|
+      it "discards batched content after an interrupted tool follow-up, reason=#{reason}" do
+        finish_tool
+        assembler.push(terminal_chunk(reason))
+        assembler.finalize(result)
+        expect(text_deltas).to be_empty
+        expect(assembler.reply_rendered?).to be(false)
+      end
+    end
+
+    it 'does not reconcile a pending client handoff as a finished answer' do
+      call = Legion::Extensions::Llm::Canonical::ToolCall.build(id: 'call_local', name: 'local_task', arguments: {}, source: :client, status: :pending)
+      assembler.push(text_chunk('Ans'))
+      assembler.push(terminal_chunk)
+      assembler.finalize(result.with(tools: [call]))
+      expect(text_deltas).to eq(['Ans'])
+      expect(assembler.reply_rendered?).to be(false)
+    end
+
     it 'requires text in the last provider round, not earlier narration' do
       assembler.push(delta)
       assembler.provider_round_started
@@ -48,10 +145,47 @@ RSpec.describe Legion::LLM::API::StreamAssembler do
       expect(assembler.reply_rendered?).to be(true)
     end
 
+    it 'renders a single sanitized error if the provider returns a successful envelope after an error chunk' do
+      assembler.push(delta)
+      assembler.push(Legion::Extensions::Llm::Canonical::Chunk.error_chunk(request_id: 'reply', error: { message: 'internal detail' }))
+      assembler.push(delta)
+      2.times { assembler.finalize(result) }
+      events = parse_sse_events(wire)
+      expect(events.count { |event| event[:type] == 'error' }).to eq(1)
+      expect(events.last[:type]).to eq('error')
+      expect(events.count { |event| event[:type] == 'response.output_text.delta' }).to eq(1)
+      expect(wire).not_to include('internal detail')
+      expect(wire).not_to include('response.completed')
+      expect(assembler.reply_rendered?).to be(false)
+    end
+
+    it 'lets a replacement provider complete the stream after the first one signals an error' do
+      assembler.push(Legion::Extensions::Llm::Canonical::Chunk.error_chunk(request_id: 'reply', error: { message: 'internal detail' }))
+      assembler.provider_failover_pending!(from: { id: 'first' })
+      assembler.begin_dispatch_on(lane: { id: 'replacement' })
+      assembler.provider_round_started
+      assembler.push(delta)
+      assembler.push(Legion::Extensions::Llm::Canonical::Chunk.done(request_id: 'reply', stop_reason: :end_turn))
+      assembler.finalize(result)
+      types = parse_sse_events(wire).map { |event| event[:type] }
+      expect(types.count('response.completed')).to eq(1)
+      expect(types).not_to include('error')
+      expect(assembler.reply_rendered?).to be(true)
+    end
+
     it 'rejects a truncated terminal event even when the final envelope claims completion' do
       assembler.push(delta)
       assembler.push(Legion::Extensions::Llm::Canonical::Chunk.done(request_id: 'reply', stop_reason: :max_tokens))
       assembler.finalize(result)
+      expect(assembler.reply_rendered?).to be(false)
+    end
+
+    it 'stops the current chunk after a broken pipe on the first event' do
+      allow(wire).to receive(:<<).and_raise(Errno::EPIPE)
+      assembler.push(delta)
+      assembler.finalize(result)
+      expect(wire).to have_received(:<<).once
+      expect(assembler).to be_closed
       expect(assembler.reply_rendered?).to be(false)
     end
 

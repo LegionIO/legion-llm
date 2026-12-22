@@ -1,5 +1,11 @@
 # Legion LLM Changelog
 
+## [0.16.79] - 2026-12-22
+
+### Fixed
+- Reconcile a partially streamed answer with the confirmed final text after a server tool completes. Suppress contradictory success events, duplicate terminals and later writes to a disconnected client.
+- Preserve the order and boundaries of Messages thinking, signatures, text and tool blocks on both route registrations. Send client arguments once and keep completed and failed server results distinct from pending work.
+
 ## [0.16.78] - 2026-12-22
 
 ### Fixed

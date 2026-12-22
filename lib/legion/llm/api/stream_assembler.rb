@@ -37,13 +37,16 @@ module Legion
 
         class StreamClosed < StandardError; end
 
-        # Record only whether the final provider round contained answer text.
-        # The replay buffer also includes earlier narration and cannot prove it.
+        # The replay buffer spans provider rounds. Track this round's byte
+        # count without retaining a second copy of the answer.
         class DeliveryEvidence
           include Legion::Logging::Helper
 
           def start_round!(**)
             @visible = false
+            @bytes = 0
+            @terminal = nil
+            @tool_round = false
           end
 
           def fail!(**)
@@ -51,12 +54,40 @@ module Legion
           end
 
           def record!(chunk:, text:, **)
-            @visible = true if text.is_a?(String) && text.match?(/\S/)
+            if text.is_a?(String)
+              @bytes = @bytes.to_i + text.bytesize
+              @visible = true if text.match?(/\S/)
+            end
             return unless chunk.is_a?(Legion::Extensions::Llm::Canonical::Chunk)
 
             reason = chunk.stop_reason
             fail! if chunk.error? || ((chunk.done? || reason) && !%i[end_turn stop_sequence tool_use pause_turn].include?(reason))
-            start_round! if chunk.tool_call_delta? || %i[tool_use pause_turn].include?(reason)
+            if chunk.tool_call_delta? || %i[tool_use pause_turn].include?(reason)
+              start_round!
+              @tool_round = true
+            elsif chunk.done?
+              @terminal = reason
+            end
+          end
+
+          # A provider can batch the tail of its answer into the final envelope.
+          # Only a matching terminal and an exact prefix authorize more bytes.
+          def missing_text(answer:, emitted:, reason:, after_tool:, **)
+            return if @failed || !%i[end_turn stop_sequence].include?(reason)
+
+            count = @bytes.to_i
+            prefix = count.zero? ? '' : emitted.byteslice(-count, count)
+            if @tool_round || !answer&.valid_encoding? || !prefix || !answer.start_with?(prefix) || (@terminal && @terminal != reason)
+              fail!
+              return
+            end
+            return if count == answer.bytesize
+
+            unless after_tool && @terminal == reason
+              fail!
+              return
+            end
+            answer.byteslice(count..)
           end
 
           # Only the flat HTTP routes also accept pre-canonical string deltas.
@@ -179,11 +210,19 @@ module Legion
         # Returns nil; emission happens through the emitter callbacks.
         def push(chunk)
           raise StreamClosed if @closed
+          return if @phase == :finished || @provider_failure
 
           start! unless @started
 
           adapted = ChunkAdapter.normalize(chunk)
           return if adapted.nil?
+
+          if chunk.error?
+            # The router may still replace this provider. Never retain the
+            # provider's diagnostic text or append a success from this round.
+            @provider_failure = true
+            return
+          end
 
           @delivery_evidence.record!(chunk: chunk, text: adapted.text)
 
@@ -223,6 +262,7 @@ module Legion
         # Provider indices restart for each completion, not for the logical request.
         # Completed calls remain available to deduplicate final response emission.
         def provider_round_started(client_tools: nil, **)
+          @provider_failure = false
           @client_tool_names = client_tools&.map(&:name)
           @delivery_evidence.start_round!
           @open_tool_calls.clear
@@ -263,7 +303,8 @@ module Legion
         # final_response is the executor's pipeline response (carries
         # tool_calls, thinking, stop_reason, tokens for the trailer events).
         def finalize(final_response)
-          return if @closed
+          return if @closed || @phase == :finished
+          return on_failover_exhausted(nil, message: 'The request could not be completed.') if @provider_failure
 
           start! unless @started
 
@@ -271,17 +312,21 @@ module Legion
           close_thinking_block
 
           tool_calls = extract_tool_calls(final_response)
-
-          # Emit a fallback text block when nothing was streamed and there are
-          # no tool calls — protects against providers that batched everything
-          # into a non-streaming-shaped final response.
-          emit_fallback_text(final_response) if !@text_block_open && @full_text.empty? && tool_calls.empty?
+          stop_reason = final_response_stop_reason(final_response, tool_calls)
+          if !@text_block_open && @full_text.empty? && tool_calls.empty? && @completed_server_calls.empty?
+            emit_fallback_text(final_response)
+          else
+            message = final_response.message if final_response.respond_to?(:message)
+            answer = extract_content_text(message) if message.is_a?(Hash) && message[:role].to_s == 'assistant'
+            suffix = @delivery_evidence.missing_text(answer: answer, emitted: @full_text, reason: stop_reason, after_tool: @completed_server_calls.any?)
+            if suffix
+              handle_text_delta(suffix)
+              @delivery_evidence.record!(chunk: nil, text: suffix)
+            end
+          end
 
           close_text_block
-
           tool_calls.each { |tc| emit_terminal_tool_call(tc) }
-
-          stop_reason = final_response_stop_reason(final_response, tool_calls)
           usage = final_response_usage(final_response)
           guard { @emitter.on_message_delta(stop_reason: stop_reason, output_tokens: usage[:output_tokens]) }
           guard { @emitter.on_done(stop_reason: stop_reason, usage: usage, model: resolved_model(final_response)) }
@@ -471,6 +516,8 @@ module Legion
         end
 
         def guard
+          return false if @closed
+
           yield
           true
         rescue StandardError => e
@@ -506,6 +553,9 @@ module Legion
         end
 
         def handle_text_delta(text)
+          # When the provider already attached the signature we can close now.
+          # A separate signature may arrive only in the completed envelope.
+          close_thinking_block unless @full_thinking_signature.to_s.empty?
           unless @text_block_open
             @text_block_index = @next_block_index
             @next_block_index += 1
@@ -518,20 +568,21 @@ module Legion
         end
 
         def handle_thinking_delta(text, signature)
+          if @emit_thinking_blocks && @text_block_open
+            close_thinking_block
+            close_text_block
+          end
+          if @thinking_block_closed
+            @full_thinking.clear
+            @full_thinking_signature = nil
+          end
           @full_thinking << text.to_s unless text.to_s.empty?
           @full_thinking_signature ||= signature.to_s unless signature.to_s.empty?
 
           return unless @emit_thinking_blocks
 
-          # If thinking arrives after text has started, open a new thinking block
-          if @thinking_block_closed
-            close_text_block
+          if @thinking_block_closed || !@thinking_block_open
             @thinking_block_closed = false
-            @thinking_block_index = @next_block_index
-            @next_block_index += 1
-            guard { @emitter.on_thinking_open(block_index: @thinking_block_index) }
-            @thinking_block_open = true
-          elsif !@thinking_block_open
             @thinking_block_index = @next_block_index
             @next_block_index += 1
             guard { @emitter.on_thinking_open(block_index: @thinking_block_index) }
@@ -555,11 +606,10 @@ module Legion
           state = @open_tool_calls[tc_id]
           if state.nil?
             state = {
-              block_index: @next_block_index, id: tc_id, name: tool_call[:name],
+              id: tc_id, name: tool_call[:name],
               server_tool: nil, arguments: +'', last_args_str: '',
               opened: false, call_closed: false, result_emitted: false, result: nil
             }
-            @next_block_index += 1
             @open_tool_calls[tc_id] = state
           end
           state[:name] = tool_call[:name] if tool_call[:name]
@@ -577,6 +627,7 @@ module Legion
           @phase = :mid_tool_call
 
           if @tool_call_buffering == :buffered
+            reserve_tool_index(state: state) if state[:server_tool] == false && state[:name]
             keep_alive! unless state[:call_closed]
           elsif !state[:call_closed] && state[:name] && !state[:server_tool].nil?
             open_tool_call(state)
@@ -587,9 +638,19 @@ module Legion
           state
         end
 
+        # Known client arguments can be buffered across later text. Server
+        # calls take their position only when the executor opens them.
+        def reserve_tool_index(state:, **)
+          return if state[:block_index]
+
+          state[:block_index] = @next_block_index
+          @next_block_index += 1
+        end
+
         def open_tool_call(state)
           return if state[:opened] || @closed
 
+          reserve_tool_index(state: state)
           guard do
             @emitter.on_tool_call_open(
               block_index: state[:block_index],
@@ -648,7 +709,7 @@ module Legion
         end
 
         def handle_final_thinking(final_response)
-          return if @thinking_block_open || @thinking_block_closed
+          return if @thinking_block_closed
 
           payload = extract_thinking_payload(final_response)
           return unless payload
@@ -658,6 +719,14 @@ module Legion
 
           return if text.empty? && signature.empty?
 
+          if @thinking_block_open
+            # Signature-only deltas can be folded into the final snapshot.
+            # Never sign another block's text or replay a completed block.
+            @full_thinking_signature = signature if text == @full_thinking && !signature.empty?
+            return
+          end
+
+          close_text_block
           @thinking_block_index = @next_block_index
           @next_block_index += 1
           guard { @emitter.on_thinking_open(block_index: @thinking_block_index) }
