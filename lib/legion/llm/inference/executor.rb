@@ -202,8 +202,7 @@ module Legion
         end
 
         def call
-          set_log_context
-          Thread.current[:legion_llm_in_pipeline] = true
+          previous = set_log_context
           log.debug "[llm][executor] action=call request_id=#{@request.id} profile=#{@profile}"
           execute_steps
           build_response
@@ -211,8 +210,7 @@ module Legion
           account_failed_execution(error: e)
           raise
         ensure
-          Thread.current[:legion_llm_in_pipeline] = nil
-          clear_log_context
+          restore_log_context(previous: previous)
         end
 
         # SSOT v4 §19 streaming preflight. Runs the pre-provider steps and, when
@@ -229,8 +227,7 @@ module Legion
         # inline). The selected AttemptContext, Router, and lease are retained on
         # the executor and reused by the subsequent call_stream.
         def stream_preflight!
-          set_log_context
-          Thread.current[:legion_llm_in_pipeline] = true
+          previous = set_log_context
           log.debug "[llm][executor] action=stream_preflight request_id=#{@request.id} profile=#{@profile}"
           execute_pre_provider_steps
           @pre_provider_steps_done = true
@@ -239,16 +236,14 @@ module Legion
           account_failed_execution(error: e)
           raise
         ensure
-          Thread.current[:legion_llm_in_pipeline] = nil
-          clear_log_context
+          restore_log_context(previous: previous)
         end
 
         def call_stream(stream_observer: nil, &block)
           @stream_observer = stream_observer
           return call unless block
 
-          set_log_context
-          Thread.current[:legion_llm_in_pipeline] = true
+          previous = set_log_context
           log.debug "[llm][executor] action=call_stream request_id=#{@request.id} profile=#{@profile}"
           execute_pre_provider_steps unless @pre_provider_steps_done
           step_provider_call_stream(&block)
@@ -260,8 +255,7 @@ module Legion
         ensure
           release_preflight_lease
           @stream_observer = nil
-          Thread.current[:legion_llm_in_pipeline] = nil
-          clear_log_context
+          restore_log_context(previous: previous)
         end
 
         # Release the streaming preflight DispatchLease (SSOT v3 §15.2). Always
@@ -284,8 +278,7 @@ module Legion
         # requests internally — the executor is format-agnostic.
         def call_responses(stream: false, stream_observer: nil, **, &block)
           @stream_observer = stream_observer
-          set_log_context
-          Thread.current[:legion_llm_in_pipeline] = true
+          previous = set_log_context
           log.debug "[llm][executor] action=call_responses->canonical request_id=#{@request.id} profile=#{@profile} stream=#{stream}"
 
           execute_pre_provider_steps unless @pre_provider_steps_done
@@ -301,24 +294,27 @@ module Legion
           raise
         ensure
           release_preflight_lease
-          Thread.current[:legion_llm_in_pipeline] = nil
           @stream_observer = nil
-          clear_log_context
+          restore_log_context(previous: previous)
         end
 
         private
 
         def set_log_context
-          Thread.current[:legion_log_request_id] = @request.id
-          Thread.current[:legion_log_conv_id] = @request.conversation_id
-          Thread.current[:legion_log_exchange_id] = @exchange_id if @exchange_id
+          # A tool can run a nested inference on this fiber. The next round
+          # still belongs to the caller, including after a rejected attempt.
+          thread = Thread.current
+          fields = %i[legion_llm_in_pipeline legion_log_request_id legion_log_conv_id legion_log_exchange_id legion_log_chain_id]
+          previous = fields.to_h { |key| [key, thread[key]] }
+          thread[:legion_llm_in_pipeline] = true
+          thread[:legion_log_request_id] = @request.id
+          thread[:legion_log_conv_id] = @request.conversation_id
+          thread[:legion_log_exchange_id] = @exchange_id
+          previous
         end
 
-        def clear_log_context
-          Thread.current[:legion_log_request_id] = nil
-          Thread.current[:legion_log_conv_id] = nil
-          Thread.current[:legion_log_exchange_id] = nil
-          Thread.current[:legion_log_chain_id] = nil
+        def restore_log_context(previous:, **)
+          previous&.each { |key, value| Thread.current[key] = value }
         end
 
         def registry_tool_limit

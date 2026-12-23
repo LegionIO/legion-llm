@@ -1,5 +1,10 @@
 # Legion LLM Changelog
 
+## [0.16.88] - 2026-12-23
+
+### Fixed
+- Restore the enclosing request, conversation, exchange and chain IDs after a tool runs its own inference. Preserve the outer pipeline state on completion and on routing failures, including streaming preflight.
+
 ## [0.16.87] - 2026-12-23
 
 ### Fixed
