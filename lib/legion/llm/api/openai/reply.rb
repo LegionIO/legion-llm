@@ -21,7 +21,7 @@ module Legion
           def initialize(request_id:, client_id:, caller:, origin:, **)
             owner = caller[:requested_by]
             @request_id = request_id
-            @eligible = origin.key?(:human_turn) && owner.is_a?(Hash) && owner[:type].to_s == 'human' && !owner[:principal_id].to_s.strip.empty?
+            @eligible = (origin.key?(:human_turn) || origin.key?(:tool_return)) && owner.is_a?(Hash) && owner[:type].to_s == 'human' && !owner[:principal_id].to_s.strip.empty?
             @client_id = client_id
             @responses = caller[:source] == 'openai_responses'
           end
@@ -29,7 +29,7 @@ module Legion
           def wire_id(executor: nil, **)
             return @request_id unless @eligible && @client_id
 
-            @wire_id ||= if executor && !executor.human_reply_reference?
+            @wire_id ||= if executor && !executor.human_reply_reference?(client_id: @client_id)
                            @request_id
                          elsif @responses
                            "resp_#{SecureRandom.hex(16)}"

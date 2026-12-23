@@ -13,8 +13,9 @@ module Legion
         module HumanTurn
           include Legion::Logging::Helper
 
-          Origin = ::Data.define(:digest, :submission, :reply, :conversation, :screened, :plain_text)
-          private_constant :Origin
+          Origin = ::Data.define(:digest, :submission, :reply, :conversation, :screened, :plain_text, :history, :client_request)
+          ToolResults = ::Data.define(:conversation, :ids, :screened, :prompt, :client_request)
+          private_constant :Origin, :ToolResults
 
           NON_HUMAN_HEADERS = %w[HTTP_X_OPENAI_SUBAGENT HTTP_X_CLAUDE_CODE_AGENT_ID HTTP_X_CLAUDE_CODE_PARENT_AGENT_ID
                                  HTTP_X_LEGION_AGENT_ID HTTP_X_LEGION_PARENT_AGENT_ID].freeze
@@ -27,15 +28,44 @@ module Legion
           class << self
             include Legion::Logging::Helper
 
-            # A JSON client cannot supply an Origin. It does not contain the
-            # original text or grant identity, project access or permission.
+            # Only the native adapters can identify DaemonChat's envelope.
+            # A supplied request ID, when present, spans its tool rounds.
+            def native_origin(body:, env:, **)
+              return {} unless body.is_a?(Hash) && body[:messages].is_a?(Array)
+
+              current = body[:messages].last
+              return {} unless current.is_a?(Hash) && %w[user tool].include?(current[:role].to_s)
+
+              screen_origin(body: body, env: env, current: current, conversation: body[:conversation_id], block_separator: '', client_request: chat_request(body: body))
+            end
+
+            # Only a trusted adapter can build an Origin. It holds a digest
+            # of the new text and a request-only lazy view of prior messages.
+            # The executor removes it from metadata and consumes it once.
             def origin(body:, env:, current:, conversation: body.is_a?(Hash) ? body[:conversation_id] : nil, block_separator: '', **)
+              screen_origin(body: body, env: env, current: current, conversation: conversation, block_separator: block_separator)
+            end
+
+            private
+
+            def screen_origin(body:, env:, current:, conversation:, block_separator:, client_request: nil, **)
               return {} unless current && body.is_a?(Hash)
               return {} if NON_HUMAN_HEADERS.any? { |key| env[key] } || env['HTTP_X_APP'] == 'cli-bg'
+
+              # DaemonChat marks its tool round internal. This exact caller
+              # can only return results for a previously admitted CLI turn.
+              if client_request && body[:caller][:source] == 'internal'
+                return {} unless current.is_a?(Hash) && current[:role].to_s == 'tool'
+                return {} if excluded?(fields: body.except(:caller))
+
+                return tool_results(body: body, env: env, current: current, conversation: conversation, block_separator: block_separator, client_request: client_request)
+              end
               return {} if excluded?(fields: body)
 
               text = original_text(current: current, block_separator: block_separator)
-              return {} unless text.is_a?(String) && text.valid_encoding? && !text.strip.empty?
+              unless text.is_a?(String) && text.valid_encoding? && !text.strip.empty?
+                return tool_results(body: body, env: env, current: current, conversation: conversation, block_separator: block_separator)
+              end
 
               occurrence = codex_occurrence(body: body, env: env, conversation: conversation)
               return {} if occurrence == false
@@ -48,12 +78,73 @@ module Legion
               submission = references.compact.find { |id| !sessions.include?(id) }
               return {} unless [conversation, submission, reply].compact.all? { |id| id.is_a?(String) && !id.strip.empty? }
 
+              items = body.values_at(:messages, :input).find { |rows| rows.is_a?(Array) && rows.last.equal?(current) }
               { human_turn: Origin.new(digest: Digest::SHA256.hexdigest(text).freeze, submission: submission&.dup&.freeze,
                                        reply: reply&.dup&.freeze, conversation: conversation&.dup&.freeze,
+                                       history: prior_messages(items: items, block_separator: block_separator), client_request: client_request,
                                        screened: !defined?(Legion::Gaia.excluded_turn?).nil?, plain_text: plain_text_reply?(body: body)) }
             end
 
-            private
+            def chat_request(body:, **)
+              caller = body[:caller]
+              return unless caller.is_a?(Hash) && caller.size == 2 && caller[:client] == 'legion-chat' && %w[cli internal].include?(caller[:source])
+
+              id = body[:request_id]
+              return unless id.nil? || (id.is_a?(String) && !id.strip.empty?)
+
+              [caller[:client].dup.freeze, id&.dup&.freeze].freeze
+            end
+
+            # A pure set of client results is never a human submission. Keep
+            # only the raw IDs so translation cannot hide a mixed user item.
+            def tool_results(body:, env:, current:, conversation:, block_separator:, client_request: nil, **)
+              return {} unless current.is_a?(Hash) && conversation.is_a?(String) && !conversation.strip.empty?
+              return {} unless defined?(Legion::Gaia.excluded_turn?) && plain_text_reply?(body: body)
+
+              items = body.values_at(:messages, :input).find { |rows| rows.is_a?(Array) && rows.last.equal?(current) }
+              return {} unless items
+
+              ids = []
+              items.reverse_each do |item|
+                break unless item.is_a?(Hash)
+
+                parts = item[:content]
+                if item[:role].to_s == 'tool'
+                  ids << item[:tool_call_id]
+                elsif item[:type].to_s == 'function_call_output' && !item[:role]
+                  ids << item[:call_id]
+                elsif item[:role].to_s == 'user' && parts.is_a?(Array) && parts.any? && parts.all? { |part| part.is_a?(Hash) && part[:type].to_s == 'tool_result' }
+                  return {} if parts.any? { |part| excluded?(fields: part) }
+
+                  ids.concat(parts.reverse_each.map { |part| part[:tool_use_id] })
+                else
+                  break
+                end
+                return {} if excluded?(fields: item.except(:role, :tool_call_id))
+              end
+              return {} if ids.empty? || ids.uniq.size != ids.size || ids.any? { |id| !id.is_a?(String) || id.strip.empty? }
+              return {} if codex_occurrence(body: body, env: env, conversation: conversation) == false
+
+              prompt = tool_prompt(items: items, block_separator: block_separator)
+              { tool_return: ToolResults.new(conversation: conversation.dup.freeze, ids: ids.reverse.map { |id| id.dup.freeze }.freeze,
+                                             screened: true, prompt: prompt, client_request: client_request) }
+            end
+
+            def tool_prompt(items:, block_separator:, **)
+              lambda do
+                items.reverse_each do |row|
+                  return nil unless row.is_a?(Hash) && !excluded?(fields: row.except(:role, :tool_call_id, :tool_calls))
+
+                  parts = row[:content]
+                  return nil if parts.is_a?(Array) && parts.any? { |part| excluded?(fields: part) }
+                  next unless row[:role].to_s == 'user'
+                  next if parts.is_a?(Array) && parts.all? { |part| part.is_a?(Hash) && part[:type].to_s == 'tool_result' }
+
+                  return original_text(current: row, block_separator: block_separator)
+                end
+                nil
+              end.freeze
+            end
 
             # Some dialects retain the output constraint only on the wire.
             # Keep this as a veto even if translation omits the format.
@@ -111,17 +202,50 @@ module Legion
               false
             end
 
-            def original_text(current:, block_separator:)
+            # Recheck the original flags only if the host requests context.
+            # A translator can otherwise turn a mixed tool result into a user
+            # message or discard a private flag. Never capture the Rack env.
+            def prior_messages(items:, block_separator:, **)
+              return unless items && items.size > 1
+
+              lambda do
+                items.reverse_each.lazy.drop(1).with_index.filter_map do |item, index|
+                  next unless item.is_a?(Hash) && %w[user assistant].include?(item[:role].to_s)
+                  next if Array(item[:tool_calls]).any?
+                  next :reasoning if item[:role].to_s == 'assistant' && item[:phase].to_s == 'reasoning' && item[:type].to_s == 'message'
+                  next if item[:role].to_s == 'assistant' && items.values_at(-1 - index, -3 - index).any? { |part| part.is_a?(Hash) && part[:type].to_s == 'function_call' }
+
+                  parts = item[:content]
+                  if parts.is_a?(Array)
+                    next if parts.any? { |part| part.is_a?(Hash) && part[:type].to_s == 'tool_use' }
+                    next if parts.any? && parts.all? { |part| part.is_a?(Hash) && part[:type].to_s == 'tool_result' }
+                  end
+
+                  role = item[:role].to_sym
+                  hidden = item.values_at(:name, :refusal, :sidechain).any?
+                  hidden ||= role == :user && item.values_at(:reasoning, :reasoning_content, :thinking, :redacted_thinking).any?
+                  hidden ||= item[:phase] && item[:phase].to_s != 'final_answer'
+                  text = original_text(current: item, block_separator: block_separator, role: role) unless hidden
+                  [role, text]
+                end
+              end.freeze
+            end
+
+            def original_text(current:, block_separator:, role: :user, **)
               return current if current.is_a?(String)
-              return unless current.is_a?(Hash) && current[:role].to_s == 'user' && !excluded?(fields: current)
+              return unless current.is_a?(Hash) && current[:role].to_s == role.to_s
+              return if excluded?(fields: role == :assistant ? current.except(:role) : current)
               return if current[:type] && current[:type].to_s != 'message'
 
               content = current[:content]
               return content if content.is_a?(String)
               return unless content.is_a?(Array)
 
-              content.map do |part|
-                return nil unless part.is_a?(Hash) && %w[text input_text].include?(part[:type].to_s)
+              types = role == :assistant ? %w[text output_text] : %w[text input_text]
+              content.filter_map do |part|
+                next if role == :assistant && part.is_a?(Hash) && %w[thinking redacted_thinking].include?(part[:type].to_s)
+
+                return nil unless part.is_a?(Hash) && types.include?(part[:type].to_s)
                 return nil unless part[:text].is_a?(String) && !excluded?(fields: part)
 
                 part[:text]
@@ -159,10 +283,13 @@ module Legion
             end
           end
 
-          # Resolve wire correlation after admission. A verified caller alone
-          # does not establish that an optional host accepted the turn.
-          def human_reply_reference?(**)
-            !@human_identity.nil? && !@human_exchange_id.nil? && Legion::Settings[:llm][:gaia][:advisory_enabled] == true
+          # Response IDs belong to admitted interactions, independently of
+          # whether GAIA offers advice. A tool leg grants no attribution.
+          def human_reply_reference?(client_id: nil, **)
+            return true if @client_results
+            return false unless @human_identity && @human_exchange_id
+
+            client_id.nil? || client_id == @request.conversation_id || Legion::Settings[:llm][:gaia][:advisory_enabled] == true
           end
 
           def step_human_turn(**)
@@ -174,14 +301,13 @@ module Legion
             return unless defined?(Legion::Gaia.excluded_turn?) && defined?(Legion::Gaia.observe_turn)
             return unless defined?(Legion::Gaia.started?) && Legion::Gaia.started?
 
-            owner = @request.caller[:requested_by]
-            return unless owner.is_a?(Hash) && owner[:type].to_s == 'human'
+            owner = turn_owner
+            return unless owner
+
+            @client_request = origin.client_request
+            return match_tool_results(origin: origin) if origin.is_a?(ToolResults)
 
             identity = owner[:principal_id]
-            return unless identity.is_a?(String) && identity.valid_encoding? && !identity.strip.empty?
-            return if %w[anonymous unknown default system].include?(identity.strip.downcase)
-            return if @request.caller[:agent] || @request.caller[:agent_activity] || sensitive_turn? || metering_capture_privacy_blocked?
-
             message = @request.messages.last
             return unless message && message.role == :user && !message.tool_call_id && Array(message.tool_calls).empty?
             return unless message.text.is_a?(String) && Digest::SHA256.hexdigest(message.text) == origin.digest
@@ -199,9 +325,9 @@ module Legion
               if linked.is_a?(String) && !linked.strip.empty? && (!conversation || linked == conversation)
                 conversation = linked
               else
-                # A foreign reply cannot establish a conversation, prove an
-                # action, or earn credit for an independently submitted turn.
-                return unless conversation && origin.submission
+                # A plain delivery can establish an occurrence in the same
+                # thread. Only GAIA can authorize an attribution reference.
+                return unless conversation && (origin.submission || (linked.nil? && delivered_parent?(origin: origin)))
 
                 reply = nil
               end
@@ -214,7 +340,9 @@ module Legion
             keys = %i[legion_llm_in_pipeline legion_log_request_id legion_log_conv_id legion_log_exchange_id legion_log_chain_id]
             outer = keys.to_h { |field| [field, Thread.current[field]] }
             @human_observation = Legion::Gaia.observe_turn(identity: identity, conversation_id: conversation, exchange_id: exchange,
-                                                           event_key: key, content: message.text, project: project, in_reply_to: reply)
+                                                           event_key: key, content: message.text, project: project, in_reply_to: reply) do |max_messages:, max_bytes:, **|
+              recent_turns(origin: origin, conversation: conversation, linked: linked, max_messages: max_messages, max_bytes: max_bytes)
+            end
             return unless @human_observation.is_a?(Hash)
             return unless @human_observation[:observed] == true || (@human_observation[:reason] == :duplicate && @human_observation[:same_turn] == true)
 
@@ -228,17 +356,94 @@ module Legion
             handle_exception(e, level: :warn, operation: 'llm.pipeline.steps.human_turn')
           ensure
             outer&.each { |field, value| Thread.current[field] = value }
+            if @profile == :human
+              source = case origin
+                       when Origin then :human
+                       when ToolResults then :tool
+                       else :none
+                       end
+              log.debug("[llm][human_turn] action=admission role=#{@request.messages.last&.role} origin=#{source} outcome=#{turn_outcome}",
+                        request_id: @request.id, conv_id: @request.conversation_id, exchange_id: @exchange_id || @human_exchange_id)
+            end
           end
 
           private
 
+          def turn_outcome
+            return :continued if @client_results
+            return :skipped unless @human_observation.is_a?(Hash)
+            return :observed if @human_observation[:observed] == true
+
+            @human_observation[:reason] == :duplicate ? :duplicate : :skipped
+          end
+
           def extract_turn_origin(request:)
             return request unless request.is_a?(Legion::LLM::Inference::Request) && request.metadata.is_a?(Hash)
+
+            if request.metadata[:tool_return].is_a?(ToolResults)
+              @turn_origin = request.metadata[:tool_return]
+              return request.with(metadata: request.metadata.except(:tool_return, :human_turn))
+            end
             return request unless request.metadata.key?(:human_turn)
 
             marker = request.metadata[:human_turn]
             @turn_origin = marker if marker.is_a?(Origin)
             request.with(metadata: request.metadata.except(:human_turn))
+          end
+
+          def turn_owner
+            owner = @request.caller[:requested_by]
+            return unless owner.is_a?(Hash) && owner[:type].to_s == 'human'
+
+            identity = owner[:principal_id]
+            return unless identity.is_a?(String) && identity.valid_encoding? && !identity.strip.empty?
+            return if %w[anonymous unknown default system].include?(identity.strip.downcase)
+            return if @request.caller[:agent] || @request.caller[:agent_activity] || sensitive_turn? || metering_capture_privacy_blocked?
+
+            owner
+          end
+
+          # The assistant call and result IDs are matched to a request that
+          # this executor actually issued, never to the echoed roles alone.
+          def match_tool_results(origin:, **)
+            return unless origin.conversation == @request.conversation_id
+
+            key = Legion::LLM::Inference::Conversation.history_key(request: @request)
+            state = Legion::LLM::Inference::Conversation.replay_state(conversation_id: key)
+            prior = state&.client_handoff
+            return unless prior
+
+            count = origin.ids.size
+            results = @request.messages.last(count)
+            return unless results.all? { |item| item.role == :tool } && results.map(&:tool_call_id) == origin.ids
+
+            action = @request.messages[-count - 1]
+            return unless action&.role == :assistant && Array(action.tool_calls).map(&:id).tally == origin.ids.tally
+            return unless prior[:calls] == client_call_signature(calls: action.tool_calls)
+
+            prompt_index = @request.messages.rindex { |message| message.role == :user }
+            return unless prompt_index && @request.messages[prompt_index].text == origin.prompt.call
+            return if Legion::LLM::Inference::Conversation.tombstoned?(conversation_id: key, item_ids: [prior[:prompt_id]])
+
+            @client_results = { prior: prior, count: count, prompt_index: prompt_index }.freeze
+            nil
+          end
+
+          def pending_client_calls
+            return unless @client_results || (@human_plain_text && @human_message.equal?(@request.messages.last) && @human_conversation_id == @request.conversation_id)
+            return unless successful_provider_response? && @raw_response.stop_reason == :tool_use && @pending_tool_history.empty?
+
+            calls = response_tool_calls
+            return if calls.empty? || calls.map(&:id).uniq.size != calls.size || calls.any? { |call| call.source != :client || call.id.to_s.strip.empty? }
+
+            client_call_signature(calls: calls)
+          end
+
+          def client_call_signature(calls:, **)
+            digest = Legion::LLM::Inference::Conversation::ReplayState.legacy_signature(attributes: { role: :assistant, content: '', tool_calls: calls })
+            return digest unless digest && @client_request
+
+            Digest::SHA256.hexdigest(Legion::JSON.dump([@client_request, digest])).freeze
           end
 
           def sensitive_turn?
@@ -247,6 +452,115 @@ module Legion
 
             scan = @enrichments['classification:scan']
             scan && (scan[:contains_pii] || scan[:contains_phi] || %w[confidential restricted].include?(scan[:effective_level].to_s))
+          end
+
+          def delivered_parent?(origin:, **)
+            return false unless origin.conversation == @request.conversation_id
+
+            key = Legion::LLM::Inference::Conversation.history_key(request: @request)
+            state = Legion::LLM::Inference::Conversation.replay_state(conversation_id: key)
+            return false unless state&.delivered_reply?(response_id: origin.reply)
+
+            ids = state.latest_pair.last.values_at(:delivered_prompt_id, :message_id)
+            !Legion::LLM::Inference::Conversation.tombstoned?(conversation_id: key, item_ids: ids) &&
+              Legion::LLM::Inference::Conversation.replay_state(conversation_id: key).equal?(state)
+          end
+
+          # A rendered answer can clarify a reference only alongside its
+          # exact admitted user prompt. Neither becomes a new observation.
+          def recent_turns(origin:, conversation:, linked:, max_messages:, max_bytes:, **)
+            return [] unless max_messages.is_a?(Integer) && max_messages >= 2 && max_bytes.is_a?(Integer) && max_bytes.positive?
+            return [] if !linked.nil? && linked != conversation
+            return [] unless conversation && conversation == origin.conversation && conversation == @request.conversation_id
+
+            key = Legion::LLM::Inference::Conversation.history_key(request: @request)
+            return [] unless key.is_a?(Legion::LLM::Inference::Conversation::HistoryKey)
+
+            state = Legion::LLM::Inference::Conversation.replay_state(conversation_id: key)
+            return [] unless state&.entries&.any?
+            return [] if origin.reply && !state.delivered_reply?(response_id: origin.reply)
+
+            turns = []
+            ids = []
+            prompt_id = nil
+            recent_messages(origin: origin, state: state).each do |role, content, entry|
+              break unless entry && content.is_a?(String) && content.bytesize <= max_bytes && content.valid_encoding? && !content.strip.empty?
+
+              if role == :assistant
+                break unless !prompt_id && entry[:origin] == :generated && entry[:delivered_prompt_id]
+
+                prompt_id = entry[:delivered_prompt_id]
+              else
+                break unless entry[:origin] == :input && entry[:message_id] == prompt_id
+
+                prompt_id = nil
+              end
+
+              row = { role: role, content: content.dup.freeze }.freeze
+              break unless Legion::LLM::Inference::Conversation::ReplayState.legacy_signature(attributes: row) == entry[:signature]
+
+              ids << entry[:message_id]
+              turns << row
+              max_bytes -= content.bytesize
+              break if turns.size + 1 >= max_messages && !prompt_id
+              break if max_bytes.zero?
+            end
+            return [] if turns.empty? || Legion::LLM::Inference::Conversation.tombstoned?(conversation_id: key, item_ids: ids)
+            return [] unless Legion::LLM::Inference::Conversation.replay_state(conversation_id: key).equal?(state)
+
+            turns.reverse.drop_while { |row| row[:role] == :assistant }.freeze
+          end
+
+          def recent_messages(origin:, state:, **)
+            # A replayed prompt inserts its new answer before the generated
+            # alternatives. Anchor at that exact answer, never an older one.
+            tail = state.entries.size - 1
+            if state.latest_pair
+              answer = state.latest_pair.last
+              tail -= 1 while tail.positive? && state.entries[tail][:origin] == :generated && !state.entries[tail].equal?(answer)
+              return [] unless state.entries[tail].equal?(answer)
+            end
+
+            parent = nil
+            if origin.history
+              messages = @request.messages.reverse_each.lazy.drop(1).with_index.take_while { |_, index| index <= tail }.select do |message, _|
+                %i[user assistant].include?(message.role) && !message.tool_call_id && Array(message.tool_calls).empty?
+              end
+              return messages.zip(origin.history.call).filter_map do |(message, index), original|
+                # Responses may represent reasoning as a separate assistant
+                # item. Skip its canonical slot without reading its content.
+                if original == :reasoning && message.role == :assistant
+                  tail += 1
+                  next
+                end
+                next [] unless original && original == [message.role, message.text] && !message.name
+
+                # Client handoffs can add separate narration rows which
+                # disappear when the client echoes the canonical calls.
+                tail -= 1 while parent && message.role == :user && tail >= index && state.entries[tail - index][:message_id] != parent
+                next [] if tail < index
+
+                entry = state.entries[tail - index]
+                parent = entry[:delivered_prompt_id]
+                [*original, entry]
+              end
+            end
+
+            # Delta requests already have visible history loaded. Do not
+            # re-read the transcript, infer text from summaries or fill gaps.
+            return [] unless @request.messages.one?
+
+            Array(@enrichments['context:conversation_history']).reverse_each.lazy.take(tail + 1).with_index.filter_map do |row, index|
+              next unless row.is_a?(Hash) && %i[user assistant].include?(row[:role])
+              next if row[:tool_call_id] || Array(row[:tool_calls]).any?
+
+              entry = state.binding_for(message_id: row[:id])
+              entry = nil unless entry.equal?(state.entries[tail - index]) && !row[:name] && !row[:sidechain] && !row[:agent_id] && !row[:__deleted__]
+              next if parent && entry && entry[:message_id] != parent
+
+              parent = entry&.fetch(:delivered_prompt_id, nil)
+              [row[:role], row[:content], entry]
+            end
           end
 
           # No text or conversation ID is a submission ID. A replay without a

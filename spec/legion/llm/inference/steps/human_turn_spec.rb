@@ -1,6 +1,9 @@
 # frozen_string_literal: true
 
 require 'spec_helper'
+require 'legion/llm/api/anthropic/reply'
+require 'legion/llm/api/openai/reply'
+require 'legion/llm/api/response_delivery'
 
 RSpec.describe Legion::LLM::Inference::Steps::HumanTurn do
   let(:gaia) { Module.new }
@@ -317,6 +320,380 @@ RSpec.describe Legion::LLM::Inference::Steps::HumanTurn do
     2.times { build_executor(conversation: nil, env: env).step_human_turn }
     expect(observations.map { |entry| entry.values_at(:conversation_id, :exchange_id, :event_key) }.uniq.size).to eq(1)
     expect(observations.first[:exchange_id]).to eq('fresh-submission')
+  end
+
+  it 'performs no extra history lookup when the host ignores the block' do
+    expect(Legion::LLM::Inference::Conversation).not_to receive(:replay_state)
+    history = [message, { role: :assistant, content: 'First answer.' }]
+    build_executor(messages: history + [message], body: { request_id: 'independent' }).step_human_turn
+    expect(observations).to contain_exactly(hash_including(content: message[:content]))
+  end
+
+  it 'summarizes the human step once with native context and no message or tool text' do
+    executor = build_executor(id: 'request', body: { request_id: 'submission' })
+    logger = instance_double(Legion::Logging::TaggedLogger, debug: nil)
+    allow(executor).to receive(:log).and_return(logger)
+    executor.step_human_turn
+    expect(logger).to have_received(:debug).once.with(
+      '[llm][human_turn] action=admission role=user origin=human outcome=observed',
+      request_id: 'request', conv_id: thread_id, exchange_id: 'submission'
+    )
+
+    tool = build_executor(messages: [{ role: :tool, content: 'result', tool_call_id: 'unmatched' }])
+    allow(tool).to receive(:log).and_return(logger)
+    tool.step_human_turn
+    expect(logger).to have_received(:debug).once.with('[llm][human_turn] action=admission role=tool origin=tool outcome=skipped', hash_including(conv_id: thread_id))
+    expect(observations.size).to eq(1)
+  end
+
+  describe 'recent context requested by GAIA' do
+    let(:answer) { { role: :assistant, content: 'The inventory report is ready.' } }
+    let(:follow_up) { { role: :user, content: '¿Y el otro?' } }
+    let(:limits) { { max_messages: 6, max_bytes: 8192 } }
+    let(:contexts) { [] }
+    let(:journal) { Legion::LLM::Inference::Conversation }
+
+    before do
+      allow(gaia).to receive(:observe_turn) do |**turn, &history|
+        observations << turn
+        contexts << history.call(**limits)
+        { observed: true }
+      end
+    end
+
+    def remember(messages: [message], response: answer, rendered: response[:content], status: 200, body: {}, wire_id: 'visible', stream: false, metadata: nil, **)
+      stub_native_provider(content: response[:content])
+      executor = build_executor(messages: messages, body: { request_id: SecureRandom.uuid }.merge(body), metadata: metadata)
+      before = observations.size
+      executor.call
+      expect(observations.size).to eq(before) if messages.last[:role] == :tool
+      delivery = Legion::LLM::API::ResponseDelivery
+      env = { 'rack.response_finished' => [] }
+      json = Legion::JSON.dump({ id: wire_id, text: rendered })
+      record = -> { delivery.rendered!(env: env, executor: executor, response_id: wire_id) { rendered } }
+      if stream
+        wire = Enumerator.new do |output|
+          output << "data: #{json}\n\n"
+          record.call
+        end
+      else
+        record.call
+        wire = [json]
+      end
+      output = delivery.wrap(env: env, body: wire)
+      output.each { |part| expect(part).not_to be_empty }
+      output.close
+      key = journal.history_key(request: executor.request)
+      pending = journal.replay_state(conversation_id: key) if block_given?
+      env.fetch('rack.response_finished').each { |hook| hook.call(env, status, {}, nil) }
+      yield pending, journal.replay_state(conversation_id: key) if block_given?
+      contexts.clear
+      observations.clear
+    end
+
+    [false, true].each do |stream|
+      it "links the latest delivered ID for a replay or a one-message delta without creating an advisory receipt, stream=#{stream}" do
+        allow(gaia).to receive(:response_conversation).and_return(nil)
+        expect(gaia).not_to receive(:record_response_applied)
+        remember(stream: stream, wire_id: 'first')
+        build_executor(messages: [message, answer, follow_up], body: { in_reply_to: 'first', request_id: 'new' }).step_human_turn
+        delta = build_executor(messages: [follow_up], history_mode: :delta, body: { previous_response_id: 'first' })
+        delta.send(:step_context_load)
+        2.times { delta.step_human_turn }
+        expect(contexts).to eq([[message, answer]] * 2)
+        expect(observations.map { |row| row[:in_reply_to] }).to eq([nil, nil])
+      end
+    end
+
+    it 'preserves an earlier targeted reference but never substitutes a newer answer or a foreign thread' do
+      remember(wire_id: 'first')
+      history = [message, answer, follow_up]
+      latest = { role: :assistant, content: 'A different option.' }
+      remember(messages: history, response: latest, wire_id: 'second')
+      allow(gaia).to receive(:response_conversation) { |response_id:, **| thread_id if response_id == 'first' }
+      replay = history + [latest, message]
+      build_executor(messages: replay, body: { in_reply_to: 'first' }).step_human_turn
+      build_executor(messages: replay, body: { in_reply_to: 'wrong', request_id: 'new' }).step_human_turn
+      build_executor(messages: replay, conversation: 'elsewhere', body: { in_reply_to: 'second', request_id: 'new' }).step_human_turn
+      build_executor(messages: replay, body: { previous_response_id: 'wrong' }).step_human_turn
+      build_executor(messages: replay, principal: owner.merge(project: 'other'), body: { previous_response_id: 'second' }).step_human_turn
+      expect(contexts).to eq([[], [], []])
+      expect(observations.map { |row| row[:in_reply_to] }).to eq(['first', nil, nil])
+    end
+
+    it 'requires a live scoped delivery before a response ID alone can establish an occurrence' do
+      allow(gaia).to receive(:response_conversation).and_return(nil)
+      remember(wire_id: 'failed', status: 503)
+      build_executor(messages: [follow_up], body: { previous_response_id: 'failed' }).step_human_turn
+      expect(observations).to be_empty
+      remember(wire_id: 'delivered')
+      executor = build_executor(messages: [follow_up], body: { previous_response_id: 'delivered' })
+      key = journal.history_key(request: executor.request)
+      journal.tombstone_item(conversation_id: key, item_id: journal.replay_state(conversation_id: key).latest_pair.last.fetch(:message_id))
+      executor.step_human_turn
+      expect(observations).to be_empty
+    end
+
+    it 'publishes only the delivered answer while an earlier reader retains its immutable snapshot' do
+      remember
+      remember(messages: [message, answer, follow_up]) do |pending, delivered|
+        expect(delivered).to be_frozen
+        expect(delivered.entries).to be_frozen
+        expect(delivered.latest_pair).to be_frozen
+        expect(pending.latest_pair.last).not_to have_key(:delivered_prompt_id)
+        prompt, reply = delivered.latest_pair
+        expect(reply).to be_frozen
+        expect(reply[:delivered_prompt_id]).to eq(prompt[:message_id])
+        expect(delivered.binding_for(message_id: reply[:message_id])).to equal(reply)
+        expect(pending.binding_for(message_id: reply[:message_id])).to equal(pending.latest_pair.last)
+        pending.entries[0...-1].each_with_index { |entry, index| expect(delivered.entries[index]).to equal(entry) }
+        signatures = pending.entries.map { |entry| entry.fetch(:signature) }
+        expect(delivered.align(signatures: signatures)).to eq([[0, 0], [1, 1], [2, 2], [3, 3]])
+      end
+    end
+
+    def request_tools(messages:, ids:, narration: '', metadata: nil, **)
+      calls = ids.map { |id| { id: id, name: 'fixture_lookup', arguments: { location: id }, source: :client, status: :pending } }
+      stub_native_provider(content: narration, tool_calls: calls)
+      tool = Legion::LLM::Types::ToolDefinition.build(name: 'fixture_lookup', source: { type: :client, executable: true })
+      body = { messages: messages, conversation_id: thread_id, request_id: SecureRandom.uuid }
+      marker = metadata || described_class.origin(body: body, current: messages.last, env: {})
+      executor = build_executor(messages: messages, metadata: marker.merge(client_tool_passthrough: true), tools: [tool])
+      reply = executor.call
+      expect(reply.tools.map(&:id)).to eq(ids)
+      expect(reply.tools).to all(have_attributes(source: :client, status: :pending))
+      action = { role: :assistant, content: narration, tool_calls: reply.tools.map { |call| call.to_h.slice(:name, :arguments, :id) } }
+      returns = ids.reverse.map { |id| { role: :tool, tool_call_id: id, content: "Result for #{id}" } }
+      messages + [action, *returns]
+    end
+
+    def cli_origin(messages:, source:, request_id: nil, **)
+      body = { messages: messages, tools: [{ name: 'fixture_lookup' }], model: 'fixture', provider: 'test',
+               caller: { source: source, client: 'legion-chat' }, conversation_id: thread_id, request_id: request_id }.compact
+      described_class.native_origin(body: body, env: {})
+    end
+
+    [nil, 'turn-id'].each do |id|
+      it "binds only a matching native CLI tool return without another observation, supplied ID=#{!id.nil?}" do
+        Legion::Settings[:llm][:gaia][:advisory_enabled] = false
+        expect(gaia).not_to receive(:advise)
+        expect(gaia).not_to receive(:record_response_applied)
+        opening = cli_origin(messages: [message], source: 'cli', request_id: id)
+        history = request_tools(messages: [message], ids: %w[east west], metadata: opening)
+        marker = cli_origin(messages: history, source: 'internal', request_id: id)
+        expect(marker).not_to have_key(:human_turn)
+        remember(messages: history, metadata: marker)
+        replay = history + [answer, follow_up]
+        build_executor(messages: replay, metadata: cli_origin(messages: replay, source: 'cli')).step_human_turn
+        expect(contexts).to eq([[message, answer]])
+        expect(gaia).to have_received(:observe_turn).twice
+      end
+    end
+
+    it 'rejects internal user text, mismatched native request IDs and non-native claims of the same CLI caller' do
+      expect(cli_origin(messages: [message], source: 'internal')).to be_empty
+      opening = cli_origin(messages: [message], source: 'cli', request_id: 'opening')
+      history = request_tools(messages: [message], ids: ['pending'], metadata: opening)
+      body = { messages: history, conversation_id: thread_id, caller: { source: 'internal', client: 'legion-chat' } }
+      expect(described_class.origin(body: body, current: history.last, env: {})).to be_empty
+      expect(described_class.native_origin(body: body.merge(caller: body[:caller].merge(agent: true)), env: {})).to be_empty
+      remember(messages: history, metadata: cli_origin(messages: history, source: 'internal', request_id: 'changed'))
+      build_executor(messages: history + [answer, follow_up], body: { request_id: 'later' }).step_human_turn
+      expect(contexts).to eq([[]])
+    end
+
+    it 'keeps reply IDs separate from repeated client IDs even with advice disabled and during tool returns' do
+      Legion::Settings[:llm][:gaia][:advisory_enabled] = false
+      previous = request_tools(messages: [message], ids: ['first'])
+      replies = [previous, [follow_up]].map do |messages|
+        body = { messages: messages, request_id: 'new', conversation_id: thread_id }
+        marker = described_class.origin(body: body, current: messages.last, env: {})
+        executor = build_executor(messages: messages, metadata: marker, id: thread_id)
+        executor.step_human_turn
+        caller = { requested_by: owner, source: 'openai_responses' }
+        reply = Legion::LLM::API::OpenAI::Reply.new(request_id: thread_id, client_id: thread_id, caller: caller, origin: marker)
+        first = reply.wire_id(executor: executor)
+        expect(first).to match(/\Aresp_[0-9a-f]{32}\z/)
+        expect(reply.wire_id(executor: executor)).to eq(first)
+        expect(executor.request.id).to eq(thread_id)
+        request = executor.request.with(metadata: marker)
+        expect(Legion::LLM::API::Anthropic::Reply.message_id(request: request, client_id: thread_id, executor: executor)).to match(/\Amsg_[0-9a-f]{24}\z/)
+        first
+      end
+      expect(replies.uniq.size).to eq(2)
+      allow(gaia).to receive(:observe_turn).and_return(observed: false, reason: :learning_paused)
+      rejected = build_executor(body: { request_id: 'paused' })
+      rejected.step_human_turn
+      expect(rejected.human_reply_reference?).to be(false)
+    end
+
+    it 'never uses the conversation label itself as a delivery ID' do
+      allow(gaia).to receive(:response_conversation).and_return(nil)
+      remember(wire_id: thread_id)
+      build_executor(messages: [message, answer, follow_up], body: { previous_response_id: thread_id, request_id: 'fresh' }).step_human_turn
+      expect(contexts).to eq([[]])
+    end
+
+    it 'links two rounds and reversed parallel results to one admitted question and only the final visible text' do
+      remember
+      first = request_tools(messages: [message, answer, follow_up], ids: %w[east west])
+      second = request_tools(messages: first, ids: ['final'], narration: 'Fetching totals.')
+      expect(observations).to contain_exactly(hash_including(content: follow_up[:content]))
+      later = { role: :assistant, content: 'The totals agree.' }
+      remember(messages: second, response: later)
+      expect(gaia).to have_received(:observe_from_pipeline).once
+      build_executor(messages: second + [later, message]).step_human_turn
+      delta = build_executor(messages: [{ role: :user, content: 'Keep that order.' }], history_mode: :delta, body: { request_id: 'delta' })
+      delta.send(:step_context_load)
+      delta.step_human_turn
+      expect(contexts).to eq([[message, answer, follow_up, later]] * 2)
+    end
+
+    it 'does not treat a changed or incomplete tool chain or failed write as delivered context' do
+      %i[partial duplicate modified private failed].each do |fault|
+        history = request_tools(messages: [message], ids: %w[east west])
+        submitted = history.dup
+        case fault
+        when :partial then submitted.pop
+        when :duplicate then submitted[-1] = submitted[-2]
+        when :modified
+          calls = history[1][:tool_calls].dup
+          calls[0] = calls.first.merge(arguments: { location: 'different' })
+          submitted[1] = history[1].merge(tool_calls: calls)
+        when :private then submitted[0] = message.merge(metadata: { private: true })
+        end
+        remember(messages: submitted, status: fault == :failed ? 503 : 200)
+        build_executor(messages: history + [answer, follow_up], body: { request_id: 'follow-up' }).step_human_turn
+        expect(contexts).to eq([[]])
+      end
+    end
+
+    it 'retains a successful retry once and rejects an altered earlier tool result on the next handoff' do
+      first = request_tools(messages: [message], ids: ['first'])
+      second = request_tools(messages: first, ids: ['second'])
+      2.times { remember(messages: second) }
+      build_executor(messages: second + [answer, follow_up], body: { request_id: 'fresh' }).step_human_turn
+      expect(contexts).to eq([[message, answer]])
+      changed = second.dup
+      changed[2] = changed[2].merge(content: 'Changed earlier result')
+      remember(messages: changed)
+      build_executor(messages: second + [answer, follow_up], body: { request_id: 'again' }).step_human_turn
+      expect(contexts).to eq([[]])
+    end
+
+    it 'keeps a verified pair across interleaved tools without admitting prior text or inventing a reply ID' do
+      tools = 8.times.flat_map do |index|
+        call = { name: 'lookup', id: "lookup-#{index}", arguments: {} }
+        [{ role: :assistant, tool_calls: [call], content: 'Calling lookup.' },
+         { role: :tool, tool_call_id: call[:id], content: 'Tool result.' }]
+      end
+      remember
+      later = { role: :assistant, content: 'The second report is ready.' }
+      history = [{ role: :system, content: 'Instructions.' }, message, answer, *tools, follow_up]
+      remember(messages: history, response: later)
+      build_executor(messages: history + [later, message]).step_human_turn
+      expect(contexts).to eq([[message, answer, follow_up, later]])
+      expect(observations).to contain_exactly(hash_including(content: message[:content], in_reply_to: nil))
+      expect(observations.first).not_to have_key(:recent_turns)
+      expect(contexts.first).to be_frozen
+      expect(contexts.first.all? { |row| row.frozen? && row[:content].frozen? }).to be(true)
+    end
+
+    it 'takes whole messages in chronological order and withholds orphan answers at either limit' do
+      remember
+      later = { role: :assistant, content: 'Está listo.' }
+      history = [message, answer, follow_up]
+      remember(messages: history, response: later)
+      replay = history + [later, message]
+      bytes = later[:content].bytesize + follow_up[:content].bytesize
+      [[6, 8192], [3, 8192], [6, bytes], [6, bytes - 1], [0, 8192], [6, 0]].each do |count, budget|
+        limits.merge!(max_messages: count, max_bytes: budget)
+        build_executor(messages: replay, body: { request_id: 'same' }).step_human_turn
+      end
+      expect(contexts).to eq([history + [later], [follow_up, later], [follow_up, later], [], [], []])
+      expect(observations.map { |turn| turn[:event_key] }.uniq.size).to eq(1)
+    end
+
+    it 'requires the server identity, issuer, tenant, project and original conversation even for identical replay' do
+      remember
+      [{ principal_id: 'other' }, { issuer: 'other' }, { tenant_id: 'other' }, { project: 'other' }].each do |scope|
+        build_executor(messages: [message, answer, follow_up], principal: owner.merge(scope), body: { request_id: 'new' }).step_human_turn
+      end
+      build_executor(messages: [message, answer, follow_up], conversation: 'elsewhere', body: { request_id: 'new' }).step_human_turn
+      expect(contexts).to eq([[], [], [], [], []])
+      expect(observations.map { |turn| turn[:content] }.uniq).to eq([follow_up[:content]])
+    end
+
+    it 'preserves wire exclusions before translation and withholds replaced answers' do
+      remember
+      mixed = [{ type: :tool_result, content: 'result' }, { type: :text, text: message[:content] }]
+      hidden = [{ type: :thinking, thinking: answer[:content] }, { type: :text, text: 'Changed.' }]
+      [[message.merge(metadata: { quoted: true }), answer], [message.merge(content: mixed), answer],
+       [message, answer.merge(content: hidden)], [message, answer.merge(content: 'Changed.')]].each do |prior|
+        body = { messages: prior + [follow_up], request_id: 'fresh', conversation_id: thread_id }
+        marker = described_class.origin(body: body, current: follow_up, env: {})
+        build_executor(metadata: marker, messages: [message, answer, follow_up]).step_human_turn
+      end
+      expect(contexts).to eq([[], [], [], []])
+    end
+
+    it 'keeps only the exact delivered text beside reasoning fields, blocks or a separate reasoning phase' do
+      remember
+      visible = { type: :text, text: answer[:content] }
+      phase = answer.merge(type: :message, phase: :reasoning, content: [{ type: :output_text, text: 'hidden' }])
+      mixed = answer.merge(content: [{ type: :thinking, thinking: 'hidden' }, { type: :redacted_thinking, data: 'hidden' }, visible])
+      [[answer.merge(reasoning_content: 'hidden')], [mixed], [phase, answer], [phase]].each do |items|
+        body = { input: [message, *items, follow_up], request_id: 'fresh', conversation_id: thread_id }
+        marker = described_class.origin(body: body, current: follow_up, env: {})
+        canonical = items.map { |item| item.equal?(phase) ? { role: :assistant, content: 'hidden' } : answer }
+        build_executor(metadata: marker, messages: [message, *canonical, follow_up]).step_human_turn
+      end
+      expect(contexts).to eq([[message, answer], [message, answer], [message, answer], []])
+    end
+
+    it 'rejects client-imported assistants even when text matches the journal' do
+      request = build_executor(messages: [message, answer]).request
+      journal.ingest_turn(conversation_id: journal.history_key(request: request), messages: request.messages, generated_messages: [], assistant_message: nil)
+      build_executor(messages: [message, answer, follow_up], body: { request_id: 'fresh' }).step_human_turn
+      expect(contexts).to eq([[]])
+    end
+
+    it 'withholds a failed or differently rendered reply even if a previous identical question succeeded' do
+      remember
+      history = [message, answer, message]
+      [{ status: 503 }, { rendered: 'Partial answer.' }, { body: { generated: true } }].each do |options|
+        remember(messages: history, **options)
+        build_executor(messages: history + [answer, follow_up], body: { request_id: 'fresh' }).step_human_turn
+        expect(contexts).to eq([[]])
+      end
+    end
+
+    it 'preserves the exact latest answer across an identical retry and rejects the superseded alternative' do
+      remember
+      previous = [message, answer, follow_up]
+      latest = { role: :assistant, content: 'The other report needs review.' }
+      remember(messages: previous, response: answer)
+      2.times { remember(messages: previous, response: latest) }
+      [latest, answer].each do |reply|
+        build_executor(messages: previous + [reply, message], body: { request_id: 'new' }).step_human_turn
+      end
+      expect(contexts).to eq([previous + [latest], []])
+    end
+
+    it 'checks visible delta rows by local ID and signature and respects deletion after context load' do
+      remember
+      4.times do |index|
+        executor = build_executor(messages: [follow_up], history_mode: :delta, body: { request_id: 'delta' })
+        executor.send(:step_context_load)
+        rows = executor.enrichments.fetch('context:conversation_history')
+        rows[-1] = rows.last.merge(id: 'foreign') if index == 1
+        rows[-1] = rows.last.merge(content: 'Rewritten summary.') if index == 2
+        journal.tombstone_item(conversation_id: journal.history_key(request: executor.request), item_id: rows.first.fetch(:id)) if index == 3
+        executor.step_human_turn
+      end
+      expect(contexts).to eq([[message, answer], [], [], []])
+      expect(observations.size).to eq(4)
+    end
   end
 
   it 'permits a repeat advisory only when the persisted receipt verifies the same turn' do

@@ -43,8 +43,9 @@ module Legion
 
         # Only the renderer knows the exact assistant text delivered to the
         # client. The target contains identifiers, independent of advice credit.
-        def rendered_reply_target(**)
-          @rendered_reply_target if @rendered_reply_target && completed_human_response?
+        def rendered_reply_target(plain: false, **)
+          target = plain ? @plain_reply_target : @rendered_reply_target
+          target if target && (plain ? completed_plain_response? : completed_human_response?)
         end
 
         # Internal handoff to the Rack response owner. Never serialize the
@@ -1198,16 +1199,24 @@ module Legion
           receipt = Legion::LLM::Inference::Conversation.ingest_turn(
             conversation_id: conv_id, messages: @request.messages, history_mode: @request.history_mode,
             protected_context: @protected_conversation_context,
+            client_calls: pending_client_calls, client_results: @client_results,
             generated_messages: context_store_generated_messages, assistant_message: assistant,
             task_id: @request.respond_to?(:task_id) ? @request.task_id : nil
           )
           # The owner may have deleted the conversation during generation.
           return if receipt.nil? && Legion::LLM::Inference::Conversation.tombstoned?(conversation_id: conv_id)
 
-          if @human_identity && receipt[:assistant_message] && @pending_tool_history.any? { |row| row[:typed_call] }
-            prompt_id = receipt[:request_messages].last&.dig(:id) || receipt[:matched_message_ids].last
-            @rendered_reply_target = { conversation_id: conv_id, generation: receipt.fetch(:generation), prompt_id: prompt_id,
-                                       message_id: receipt[:assistant_message].fetch(:id) }.freeze
+          if (@human_identity || receipt[:client_prompt_id]) && receipt[:assistant_message]
+            prompt_id = receipt[:client_prompt_id] || receipt[:request_messages].last&.dig(:id) || receipt[:matched_message_ids].last
+            target = { conversation_id: conv_id, generation: receipt.fetch(:generation), prompt_id: prompt_id,
+                       message_id: receipt[:assistant_message].fetch(:id) }
+            if receipt[:client_prompt_id]
+              @plain_reply_target = target.merge(plain: true).freeze if @pending_tool_history.empty?
+            elsif @pending_tool_history.any? { |row| row[:typed_call] }
+              @rendered_reply_target = target.freeze
+            elsif @human_plain_text && @human_message.equal?(@request.messages.last) && @human_conversation_id == @request.conversation_id
+              @plain_reply_target = target.merge(plain: true).freeze
+            end
           end
           trigger_async_curation(
             conversation_id: conv_id, turn_messages: receipt[:request_messages] + receipt[:generated_messages],
@@ -1296,10 +1305,18 @@ module Legion
         end
 
         def completed_human_response?
-          return false unless @human_identity && @human_exchange_id && @route_attempts.last&.fetch(:status) == :success
-          return false unless @raw_response.is_a?(Legion::Extensions::Llm::Canonical::Response)
-          return false unless %i[end_turn stop_sequence].include?(@raw_response.stop_reason)
-          return false if @raw_response.text.to_s.strip.empty? || @raw_response.tool_call? || @enrichments.key?('debate:result')
+          return false unless @human_identity && @human_exchange_id
+
+          completed_plain_response?
+        end
+
+        def completed_plain_response?
+          successful_provider_response? && %i[end_turn stop_sequence].include?(@raw_response.stop_reason) && !@raw_response.text.to_s.strip.empty? && !@raw_response.tool_call?
+        end
+
+        def successful_provider_response?
+          return false unless @route_attempts.last&.fetch(:status) == :success && @raw_response.is_a?(Legion::Extensions::Llm::Canonical::Response)
+          return false if @enrichments.key?('debate:result')
 
           # Provider prompt-token reuse is still a fresh answer. Replayed
           # responses and incomplete or synthetic results are not deliveries.

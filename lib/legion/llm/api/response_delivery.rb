@@ -20,14 +20,23 @@ module Legion
         class << self
           # Called only by the renderer of a completed visible assistant reply.
           # JSON is rendered before #each, while SSE is rendered during #each.
-          def rendered!(env:, executor:, response_id:, **, &)
+          def rendered!(env:, executor:, response_id:, **, &render)
             return unless supported?(env: env)
 
-            receipt = executor.delivery_receipt(&)
-            return unless receipt
+            # An ordinary reply can reach the reader without applying an
+            # advisory. Both checks share one rendering and one Rack finish.
+            target = executor.rendered_reply_target(plain: true) if render && response_id.is_a?(String) && !response_id.strip.empty?
+            text = render.call if target
+            receipt = target ? executor.delivery_receipt { text } : executor.delivery_receipt(&render)
+            return unless receipt || (target && text.is_a?(String))
 
             delivery = env[ENV_KEY] ||= new(callbacks: env['rack.response_finished'])
-            delivery.capture!(receipt: receipt, response_id: response_id)
+            delivery.capture!(receipt: receipt, response_id: response_id) if receipt
+            return unless target && text.is_a?(String)
+
+            digest = Legion::LLM::Inference::Conversation::ReplayState.legacy_signature(attributes: { role: :assistant, content: text })
+            reference = Digest::SHA256.hexdigest(response_id).freeze unless response_id == target[:conversation_id].to_s
+            delivery.capture_transcript!(target: target.merge(response_digest: reference), digest: digest) if digest
           end
 
           def rendered_transcript!(env:, executor:, **)

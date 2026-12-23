@@ -79,8 +79,7 @@ module Legion
                 extra = {}
                 extra[:tier] = Legion::LLM::API::ClientTranslators::SharedExtractors.tier_hint(value: tier) unless tier.nil?
                 metadata = { requested_tools: requested_tools }
-                latest = body[:messages].last
-                metadata.merge!(Legion::LLM::Inference::Steps::HumanTurn.origin(body: body, env: env, current: latest)) if latest.is_a?(Hash) && latest[:role].to_s == 'user'
+                metadata.merge!(Legion::LLM::Inference::Steps::HumanTurn.native_origin(body: body, env: env))
                 metadata[:client_tool_passthrough] = client_tool_passthrough unless client_tool_passthrough.nil?
                 metadata[:client_tool_request_count] = tools.size if tools.any?
 

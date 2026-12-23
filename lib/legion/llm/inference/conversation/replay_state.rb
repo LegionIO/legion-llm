@@ -12,7 +12,7 @@ module Legion
         class ReplayState
           include Legion::Logging::Helper
 
-          attr_reader :entries, :latest_pair
+          attr_reader :entries, :latest_pair, :client_handoff
 
           class << self
             def signature(message:, **)
@@ -172,7 +172,7 @@ module Legion
             end
           end
 
-          def initialize(entries: [], latest_pair_ids: nil, **)
+          def initialize(entries: [], latest_pair_ids: nil, client_handoff: nil, **)
             raise ArgumentError, 'journal entries must be an Array' unless entries.is_a?(Array)
 
             @by_id = {}
@@ -185,15 +185,18 @@ module Legion
               raise ArgumentError, 'duplicate replay message ID' if @by_id.key?(entry[:message_id])
 
               binding = { message_id: entry[:message_id].dup.freeze, signature: entry[:signature]&.dup&.freeze, origin: entry[:origin] }
+              binding[:delivered_prompt_id] = entry[:delivered_prompt_id].dup.freeze if entry[:origin] == :generated && entry[:delivered_prompt_id]
               if entry[:rendered_signature] && entry[:origin] == :generated
                 binding[:rendered_signature] = entry[:rendered_signature].dup.freeze
                 (@signature_positions[binding[:rendered_signature]] ||= []) << @by_id.size
                 @has_rendered_replies = true
               end
               (@signature_positions[binding[:signature]] ||= []) << @by_id.size if binding[:signature]
-              @by_id[binding[:message_id]] = binding.freeze
+              @by_id[binding[:message_id]] = @by_id.size
+              binding.freeze
             end.freeze
-            @latest_pair = latest_pair_ids&.map { |id| @by_id.fetch(id) }&.freeze
+            @latest_pair = latest_pair_ids&.map { |id| @entries.fetch(@by_id.fetch(id)) }&.freeze
+            @client_handoff = client_handoff
             @by_id.freeze
             @signature_positions.each_value(&:freeze)
             @signature_positions.freeze
@@ -201,19 +204,37 @@ module Legion
           end
 
           def binding_for(message_id:, **)
-            @by_id[message_id]
+            index = @by_id[message_id]
+            entries[index] if index
+          end
+
+          # The next ingest replaces this snapshot and expires the wire
+          # reference. This link never grants GAIA adjustment credit.
+          def delivered_reply?(response_id:, **)
+            @response_digest && @response_digest == Digest::SHA256.hexdigest(response_id)
           end
 
           # Preserve the canonical message and its signature. A completed
           # server tool transcript has an additional exact wire signature.
-          def with_rendered_reply(message_id:, digest:, **)
-            binding = @by_id[message_id]
-            return self unless binding && binding[:origin] == :generated && !binding[:rendered_signature]
+          def with_rendered_reply(message_id:, digest:, delivered_prompt_id: nil, response_digest: nil, **)
+            binding = binding_for(message_id: message_id)
+            return self unless binding && binding[:origin] == :generated && !binding[:rendered_signature] && !binding[:delivered_prompt_id]
             return self unless digest.is_a?(String) && digest.match?(/\A[0-9a-f]{64}\z/)
 
+            if delivered_prompt_id
+              # Plain text must match the canonical answer exactly. Its
+              # parent link never becomes a second replay signature.
+              prompt, answer = latest_pair
+              return self unless answer.equal?(binding) && binding[:signature] == digest
+
+              parent = client_handoff&.key?(:results) ? client_handoff.fetch(:prompt_id) : prompt[:message_id]
+              return self unless parent == delivered_prompt_id
+
+              return dup.bind_delivery(answer: binding, prompt_id: parent, response_digest: response_digest)
+            end
             replacement = binding.merge(rendered_signature: "wire:#{digest}")
             updated = entries.map { |entry| entry.equal?(binding) ? replacement : entry }
-            self.class.new(entries: updated, latest_pair_ids: latest_pair&.map { |entry| entry[:message_id] })
+            self.class.new(entries: updated, latest_pair_ids: latest_pair&.map { |entry| entry[:message_id] }, client_handoff: client_handoff)
           end
 
           def align(signatures:, messages: nil, **)
@@ -239,7 +260,7 @@ module Legion
             pairs
           end
 
-          def merge(input_bindings:, matches:, generated_bindings:, **)
+          def merge(input_bindings:, matches:, generated_bindings:, client_calls: nil, client_results: nil, **)
             raise ArgumentError, 'merge bindings and matches must be Arrays' unless input_bindings.is_a?(Array) && matches.is_a?(Array) && generated_bindings.is_a?(Array)
 
             input_bindings.each { |binding| validate_binding!(binding: binding) }
@@ -289,10 +310,52 @@ module Legion
               end
             end
             binding = pair_ids(input_bindings: input_bindings, generated_bindings: generated_bindings)
-            self.class.new(entries: merged, latest_pair_ids: binding)
+            handoff = next_handoff(input: input_bindings, calls: client_calls, results: client_results)
+            self.class.new(entries: merged, latest_pair_ids: binding, client_handoff: handoff)
+          end
+
+          protected
+
+          # Plain delivery changes neither IDs nor signatures. The duplicate
+          # shares both frozen indexes and every untouched entry.
+          def bind_delivery(answer:, prompt_id:, response_digest:, **)
+            delivered = answer.merge(delivered_prompt_id: prompt_id).freeze
+            updated = entries.dup
+            updated[@by_id.fetch(answer.fetch(:message_id))] = delivered
+            @entries = updated.freeze
+            @latest_pair = [latest_pair.first, delivered].freeze
+            @response_digest = response_digest&.dup&.freeze
+            freeze
           end
 
           private
+
+          # One outstanding client handoff belongs to this exact replay
+          # generation. Keep signatures only. A retry must return the same
+          # results, and unrelated work ends the chain.
+          def next_handoff(input:, calls:, results:, **)
+            return unless (calls || results) && input.last&.fetch(:origin) == :input
+            return if results && !results[:prior].equal?(client_handoff)
+
+            unless results
+              prefix = Digest::SHA256.hexdigest(input.last.fetch(:signature)).freeze
+              return { prompt_id: input.last.fetch(:message_id).dup.freeze, prefix: prefix, calls: calls }.freeze
+            end
+
+            # Reuse the canonical signatures already computed by ingest.
+            # Replacing any earlier call or result invalidates the chain.
+            action = input.size - results.fetch(:count) - 1
+            digest = Digest::SHA256.new
+            (results.fetch(:prompt_index)...action).each { |index| digest.update(input[index].fetch(:signature)) }
+            return unless digest.hexdigest == client_handoff[:prefix]
+
+            (action...input.size).each { |index| digest.update(input[index].fetch(:signature)) }
+            complete = digest.hexdigest.freeze
+            return if client_handoff[:results] && client_handoff[:results] != complete
+            return client_handoff.merge(results: complete).freeze unless calls
+
+            { prompt_id: client_handoff.fetch(:prompt_id), prefix: complete, calls: calls }.freeze
+          end
 
           # A fully replayed prompt inserts its new answer before the previous
           # answer. Preserve just the IDs of the last unambiguous exchange.
