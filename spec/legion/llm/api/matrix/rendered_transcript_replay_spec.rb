@@ -15,6 +15,9 @@ RSpec.describe 'Exact replay of a delivered server tool transcript' do
   let(:first) { { role: 'user', content: 'Echo this sample.' } }
   let(:second) { { role: 'user', content: 'What comes next?' } }
   let(:observed) { [] }
+  let(:dialogue) { [] }
+  let(:reply_ids) { [] }
+  let(:displayed_pair) { [{ role: :user, content: first[:content] }, { role: :assistant, content: 'tool result observed: ping' }] }
   let(:path) { '/v1/chat/completions' }
   let(:stream) { false }
   let(:registered) { :namespaces }
@@ -45,8 +48,10 @@ RSpec.describe 'Exact replay of a delivered server tool transcript' do
     stub_const('Legion::Gaia', Module.new)
     allow(Legion::Gaia).to receive(:started?).and_return(true)
     allow(Legion::Gaia).to receive(:excluded_turn?).and_return(false)
-    allow(Legion::Gaia).to receive(:observe_turn) do |**turn|
+    allow(Legion::Gaia).to receive(:response_conversation).and_return(nil)
+    allow(Legion::Gaia).to receive(:observe_turn) do |**turn, &history_reader|
       observed << turn.fetch(:content)
+      dialogue << history_reader.call(max_messages: 6, max_bytes: 8192)
       { observed: true, context_key: 'global' }
     end
     expect(Legion::Gaia).not_to receive(:record_response_applied)
@@ -58,10 +63,11 @@ RSpec.describe 'Exact replay of a delivered server tool transcript' do
     MatrixHelper.restore_started_state!
   end
 
-  def render(messages:, owner: person, scenario: :text, **)
+  def render(messages:, owner: person, scenario: :text, in_reply_to: nil, request_id: nil, **)
     caller = double('verified request', to_caller_hash: { requested_by: owner })
     allow(Legion::Identity::Request).to receive(:from_env).and_return(caller)
     payload = { model: MatrixHelper::FAKE_MODEL, messages: messages, conversation_id: thread_id, history_mode: 'replay', stream: stream }
+    payload.merge!(in_reply_to: in_reply_to, request_id: request_id).compact!
     callbacks = []
     env = Rack::MockRequest.env_for(
       path, method: 'POST', input: Legion::JSON.dump(payload), 'CONTENT_TYPE' => 'application/json',
@@ -73,6 +79,12 @@ RSpec.describe 'Exact replay of a delivered server tool transcript' do
       body.each { |part| bytes << part }
       body.close if body.respond_to?(:close)
       expect(status).to eq(200)
+      reply_ids << if stream
+                     MatrixHelper.parse_sse(bytes).filter_map { |_, event| event&.dig(:id) }.first
+                   else
+                     result = Legion::JSON.load(bytes)
+                     result[:id] || result.dig(:data, :response_id)
+                   end
       finish = lambda do |error: nil|
         callbacks.reverse_each { |callback| callback.call(env, status, headers, error) }
       end
@@ -116,8 +128,27 @@ RSpec.describe 'Exact replay of a delivered server tool transcript' do
         2.times { follow_up(text: text) }
 
         expect(observed).to eq([first[:content], second[:content]])
+        expect(dialogue).to eq([[], displayed_pair])
         expect(MatrixHelper::FakeLegionEcho).to have_received(:call).once
         expect(history.messages(history_key).map { |item| item[:content] }).not_to include(text)
+      end
+
+      it 'uses the delivered response ID for a one-message follow-up without another tool call' do
+        exchange.last.call
+        expect(reply_ids.last).not_to be_empty
+        render(messages: [second], in_reply_to: reply_ids.last).last.call
+        expect(observed).to eq([first[:content], second[:content]])
+        expect(dialogue).to eq([[], displayed_pair])
+        expect(MatrixHelper::FakeLegionEcho).to have_received(:call).once
+      end
+
+      it 'omits the pair when the replayed result was edited despite an independent new question' do
+        text, finish = exchange
+        finish.call
+        altered = { role: 'assistant', content: text.sub('echo:ping', 'echo:changed') }
+        render(messages: [first, altered, second], request_id: SecureRandom.uuid).last.call
+        expect(observed).to eq([first[:content], second[:content]])
+        expect(dialogue).to eq([[], []])
       end
 
       it 'rejects an edited server result' do
@@ -150,6 +181,7 @@ RSpec.describe 'Exact replay of a delivered server tool transcript' do
     finish.call
     follow_up(text: history.messages(history_key).last[:content])
     expect(observed).to eq([first[:content], second[:content]])
+    expect(dialogue).to eq([[], displayed_pair])
   end
 
   it 'keeps the reply separate from another same-name person or project' do

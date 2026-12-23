@@ -243,7 +243,7 @@ module Legion
 
               types = role == :assistant ? %w[text output_text] : %w[text input_text]
               content.filter_map do |part|
-                next if role == :assistant && part.is_a?(Hash) && %w[thinking redacted_thinking].include?(part[:type].to_s)
+                next if role == :assistant && part.is_a?(Hash) && %w[thinking redacted_thinking server_tool_use server_tool_result].include?(part[:type].to_s)
 
                 return nil unless part.is_a?(Hash) && types.include?(part[:type].to_s)
                 return nil unless part[:text].is_a?(String) && !excluded?(fields: part)
@@ -357,13 +357,15 @@ module Legion
           ensure
             outer&.each { |field, value| Thread.current[field] = value }
             if @profile == :human
-              source = case origin
-                       when Origin then :human
-                       when ToolResults then :tool
-                       else :none
-                       end
-              log.debug("[llm][human_turn] action=admission role=#{@request.messages.last&.role} origin=#{source} outcome=#{turn_outcome}",
-                        request_id: @request.id, conv_id: @request.conversation_id, exchange_id: @exchange_id || @human_exchange_id)
+              log.debug do
+                source = case origin
+                         when Origin then :human
+                         when ToolResults then :tool
+                         else :none
+                         end
+                "[llm][human_turn] action=admission role=#{@request.messages.last&.role} origin=#{source} outcome=#{turn_outcome} " \
+                  "request_id=#{@request.id} conversation_id=#{@request.conversation_id} exchange_id=#{@exchange_id || @human_exchange_id}"
+              end
             end
           end
 
@@ -423,7 +425,7 @@ module Legion
 
             prompt_index = @request.messages.rindex { |message| message.role == :user }
             return unless prompt_index && @request.messages[prompt_index].text == origin.prompt.call
-            return if Legion::LLM::Inference::Conversation.tombstoned?(conversation_id: key, item_ids: [prior[:prompt_id]])
+            return if Legion::LLM::Inference::Conversation.tombstoned?(conversation_id: key, item_ids: [prior[:prompt_id]], snapshot: state)
 
             @client_results = { prior: prior, count: count, prompt_index: prompt_index }.freeze
             nil
@@ -461,9 +463,8 @@ module Legion
             state = Legion::LLM::Inference::Conversation.replay_state(conversation_id: key)
             return false unless state&.delivered_reply?(response_id: origin.reply)
 
-            ids = state.latest_pair.last.values_at(:delivered_prompt_id, :message_id)
-            !Legion::LLM::Inference::Conversation.tombstoned?(conversation_id: key, item_ids: ids) &&
-              Legion::LLM::Inference::Conversation.replay_state(conversation_id: key).equal?(state)
+            ids = state.delivered_answer.values_at(:delivered_prompt_id, :message_id)
+            !Legion::LLM::Inference::Conversation.tombstoned?(conversation_id: key, item_ids: ids, snapshot: state)
           end
 
           # A rendered answer can clarify a reference only alongside its
@@ -477,13 +478,13 @@ module Legion
             return [] unless key.is_a?(Legion::LLM::Inference::Conversation::HistoryKey)
 
             state = Legion::LLM::Inference::Conversation.replay_state(conversation_id: key)
-            return [] unless state&.entries&.any?
+            return [] unless state&.delivered_answer
             return [] if origin.reply && !state.delivered_reply?(response_id: origin.reply)
 
             turns = []
             ids = []
             prompt_id = nil
-            recent_messages(origin: origin, state: state).each do |role, content, entry|
+            recent_messages(origin: origin, state: state).each do |role, content, entry, copy_id|
               break unless entry && content.is_a?(String) && content.bytesize <= max_bytes && content.valid_encoding? && !content.strip.empty?
 
               if role == :assistant
@@ -500,13 +501,13 @@ module Legion
               break unless Legion::LLM::Inference::Conversation::ReplayState.legacy_signature(attributes: row) == entry[:signature]
 
               ids << entry[:message_id]
+              ids << copy_id if copy_id
               turns << row
               max_bytes -= content.bytesize
               break if turns.size + 1 >= max_messages && !prompt_id
               break if max_bytes.zero?
             end
-            return [] if turns.empty? || Legion::LLM::Inference::Conversation.tombstoned?(conversation_id: key, item_ids: ids)
-            return [] unless Legion::LLM::Inference::Conversation.replay_state(conversation_id: key).equal?(state)
+            return [] if turns.empty? || Legion::LLM::Inference::Conversation.tombstoned?(conversation_id: key, item_ids: ids, snapshot: state)
 
             turns.reverse.drop_while { |row| row[:role] == :assistant }.freeze
           end
@@ -514,16 +515,16 @@ module Legion
           def recent_messages(origin:, state:, **)
             # A replayed prompt inserts its new answer before the generated
             # alternatives. Anchor at that exact answer, never an older one.
-            tail = state.entries.size - 1
-            if state.latest_pair
-              answer = state.latest_pair.last
-              tail -= 1 while tail.positive? && state.entries[tail][:origin] == :generated && !state.entries[tail].equal?(answer)
-              return [] unless state.entries[tail].equal?(answer)
-            end
+            answer = state.delivered_answer
+            tail = state.position_for(message_id: answer[:message_id])
+            return [] unless tail && state.active_answer(entry: answer).equal?(answer)
 
             parent = nil
             if origin.history
-              messages = @request.messages.reverse_each.lazy.drop(1).with_index.take_while { |_, index| index <= tail }.select do |message, _|
+              # A rendered server call can follow its message on the wire
+              # even though the journal stores generated tool rounds first.
+              server_answer = tail unless state.latest_pair
+              messages = @request.messages.reverse_each.lazy.drop(1).with_index.take_while { |_, index| parent || server_answer || index <= tail }.select do |message, _|
                 %i[user assistant].include?(message.role) && !message.tool_call_id && Array(message.tool_calls).empty?
               end
               return messages.zip(origin.history.call).filter_map do |(message, index), original|
@@ -533,16 +534,34 @@ module Legion
                   tail += 1
                   next
                 end
-                next [] unless original && original == [message.role, message.text] && !message.name
+                next [] unless original.is_a?(Array) && original.last.is_a?(String) && original.first == message.role && !message.name
 
-                # Client handoffs can add separate narration rows which
-                # disappear when the client echoes the canonical calls.
-                tail -= 1 while parent && message.role == :user && tail >= index && state.entries[tail - index][:message_id] != parent
+                tail = server_answer + index if server_answer
+                server_answer = nil
+                # The client and the journal can represent the same tool
+                # round with different row counts. Use the exact prompt ID.
+                if parent && message.role == :user
+                  position = state.position_for(message_id: parent)
+                  next [] unless position
+
+                  tail = position + index
+                  # A preceding answer can follow more tool slots in a
+                  # restored full transcript than the delta had stored.
+                  server_answer = position - 1 if position.positive? && state.entries[position - 1][:delivered_prompt_id]
+                end
                 next [] if tail < index
 
+                if adjacent_answer?(entries: state.entries, position: tail - index, message: message, text: original.last)
+                  copy_id = state.entries[tail - index][:message_id]
+                  tail -= 1
+                end
                 entry = state.entries[tail - index]
+                entry = state.active_answer(entry: entry) if message.role == :assistant
+                next [] unless entry
+
                 parent = entry[:delivered_prompt_id]
-                [*original, entry]
+                text = replayed_text(entry: entry, submitted: original.last, canonical: message.text)
+                [message.role, text, entry, copy_id]
               end
             end
 
@@ -550,17 +569,114 @@ module Legion
             # re-read the transcript, infer text from summaries or fill gaps.
             return [] unless @request.messages.one?
 
-            Array(@enrichments['context:conversation_history']).reverse_each.lazy.take(tail + 1).with_index.filter_map do |row, index|
-              next unless row.is_a?(Hash) && %i[user assistant].include?(row[:role])
-              next if row[:tool_call_id] || Array(row[:tool_calls]).any?
+            loaded_dialogue(state: state)
+          end
 
-              entry = state.binding_for(message_id: row[:id])
-              entry = nil unless entry.equal?(state.entries[tail - index]) && !row[:name] && !row[:sidechain] && !row[:agent_id] && !row[:__deleted__]
-              next if parent && entry && entry[:message_id] != parent
+          def loaded_dialogue(state:, **)
+            rows = Array(@enrichments['context:conversation_history'])
+            parent = boundary = copy_id = nil
+            rows.reverse_each.lazy.take(state.entries.size).with_index.filter_map do |row, index|
+              next [] unless row.is_a?(Hash) && !row[:sidechain] && !row[:agent_id] && !row[:__deleted__]
 
-              parent = entry&.fetch(:delivered_prompt_id, nil)
-              [row[:role], row[:content], entry]
+              position = state.position_for(message_id: row[:id])
+              next [] unless position
+
+              entry = state.entries[position]
+              next [] if entry[:origin] == :opaque
+              next if row[:role] == :tool || row[:tool_call_id] || Array(row[:tool_calls]).any?
+
+              next [] if row[:name]
+
+              if parent
+                # Rows appear in completion order here. Skip superseded
+                # sibling generations until the exact bound prompt.
+                next if entry[:origin] == :generated && (!entry[:delivered_prompt_id] || entry[:delivered_prompt_id] == parent)
+                next [] unless row[:role] == :user && row[:id] == parent
+
+                parent = nil
+                boundary = position
+              else
+                next [] unless row[:role] == :assistant && (boundary ? position < boundary : entry.equal?(state.delivered_answer))
+
+                if entry[:origin] == :input
+                  next [] unless loaded_copy?(rows: rows, index: index, entries: state.entries, position: position)
+
+                  copy_id = row[:id]
+                  next
+                end
+                next [] unless state.active_answer(entry: entry).equal?(entry)
+
+                parent = entry[:delivered_prompt_id]
+                # The visible projection already filters deleted echoes.
+                # Keep an adjacent copy in the final tombstone check.
+                copy_id ||= state.entries[position + 1][:message_id] if boundary && position + 1 < boundary && state.entries[position + 1][:origin] == :input
+              end
+              matched = [row[:role], row[:content], entry, copy_id]
+              copy_id = nil
+              matched
             end
+          end
+
+          # Skip only an adjacent echo. The generated row itself must still
+          # be visible and pass the ordinary signature and prompt checks.
+          def loaded_copy?(rows:, index:, entries:, position:, **)
+            return false unless position.positive?
+
+            expected = entries[position - 1]
+            previous = rows[-index - 2]
+            return false unless expected[:delivered_prompt_id] && previous.is_a?(Hash) && previous[:id] == expected[:message_id]
+
+            text = rows[-index - 1][:content]
+            answer = previous[:content]
+            return false unless text.is_a?(String) && answer.is_a?(String)
+            return entries[position][:signature] != expected[:signature] if text == answer
+
+            wire = expected[:displayed_signature]
+            return false unless wire && text.end_with?(answer)
+            return true if wire == "wire:#{Digest::SHA256.hexdigest(text)}"
+
+            # Some stored histories separate the two visible text blocks
+            # with a blank line. Verify both original pieces independently.
+            first = rows[-index - 4]
+            return false unless first.is_a?(Hash) && first[:role] == :assistant && Array(first[:tool_calls]).any?
+            return false unless position >= 3 && first[:id] == entries[position - 3][:message_id] && entries[position - 3][:origin] == :generated
+
+            narration = first[:content]
+            narration.is_a?(String) && text == "#{narration}\n\n#{answer}" && wire == "wire:#{Digest::SHA256.hexdigest(narration + answer)}"
+          end
+
+          # A client can echo narration or annotated text as a distinct
+          # input. Only the immediately preceding delivered answer can
+          # establish its provenance. Both IDs remain subject to deletion.
+          def adjacent_answer?(entries:, position:, message:, text:, **)
+            return false unless position.positive? && message.role == :assistant
+
+            copy = entries[position]
+            answer = entries[position - 1]
+            return false unless copy[:origin] == :input && answer[:origin] == :generated && answer[:delivered_prompt_id]
+            return false unless copy[:signature] == Legion::LLM::Inference::Conversation::ReplayState.signature(message: message)
+
+            return answer[:answer_bytes] && answer[:displayed_signature] == "wire:#{Digest::SHA256.hexdigest(text)}" if answer[:displayed_signature]
+
+            return false unless message.content.is_a?(Array) && message.content.all?(&:text?) && message.text == text
+
+            answer[:signature] == Legion::LLM::Inference::Conversation::ReplayState.legacy_signature(attributes: { role: :assistant, content: text })
+          end
+
+          def replayed_text(entry:, submitted:, canonical:, **)
+            return unless canonical.is_a?(String)
+
+            size = entry[:answer_bytes]
+            return submitted if submitted == canonical && (!size || size == submitted.bytesize)
+            return unless size && submitted.bytesize > size
+
+            # Only the exact recorded wire transcript supplies a candidate.
+            # Its canonical terminal answer must independently match too.
+            wire = "wire:#{Digest::SHA256.hexdigest(submitted)}"
+            return unless wire == (entry[:rendered_signature] || entry[:displayed_signature])
+
+            text = submitted.byteslice(-size, size)
+            text if canonical == submitted || (entry[:displayed_signature] && canonical.end_with?(text))
           end
 
           # No text or conversation ID is a submission ID. A replay without a

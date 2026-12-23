@@ -5,6 +5,7 @@ require 'securerandom'
 require 'legion/logging/helper'
 require 'legion/llm/api/response_delivery'
 require 'legion/llm/api/client_translators/shared_extractors'
+require 'legion/llm/api/translators/openai_response'
 
 module Legion
   module LLM
@@ -42,7 +43,12 @@ module Legion
             json = Legion::JSON.dump(body)
             text = @eligible && terminal?(response: response) ? rendered_answer(body: body) : nil
             unless text.to_s.strip.empty?
-              Legion::LLM::API::ResponseDelivery.rendered!(env: env, executor: executor, response_id: body[:id]) { text }
+              Legion::LLM::API::ResponseDelivery.rendered!(env: env, executor: executor, response_id: body[:id]) do
+                next text unless body[:object] == 'chat.completion' && response.tools&.any?
+
+                answer = extract_content_text(response.message)
+                answer if text == Legion::LLM::API::Translators::OpenAIResponse.with_server_transcript(response: response, content: answer)
+              end
               Legion::LLM::API::ResponseDelivery.rendered_transcript!(env: env, executor: executor) { Digest::SHA256.hexdigest(text) } if body[:object] == 'chat.completion'
             end
             Legion::LLM::API::ResponseDelivery.wrap(env: env, body: json)

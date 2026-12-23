@@ -331,18 +331,18 @@ RSpec.describe Legion::LLM::Inference::Steps::HumanTurn do
 
   it 'summarizes the human step once with native context and no message or tool text' do
     executor = build_executor(id: 'request', body: { request_id: 'submission' })
-    logger = instance_double(Legion::Logging::TaggedLogger, debug: nil)
+    logger = instance_double(Legion::Logging::TaggedLogger)
+    lines = []
+    allow(logger).to receive(:debug).with(no_args) { |&message| lines << message.call }
     allow(executor).to receive(:log).and_return(logger)
     executor.step_human_turn
-    expect(logger).to have_received(:debug).once.with(
-      '[llm][human_turn] action=admission role=user origin=human outcome=observed',
-      request_id: 'request', conv_id: thread_id, exchange_id: 'submission'
-    )
+    expect(lines).to eq(["[llm][human_turn] action=admission role=user origin=human outcome=observed request_id=request conversation_id=#{thread_id} exchange_id=submission"])
 
-    tool = build_executor(messages: [{ role: :tool, content: 'result', tool_call_id: 'unmatched' }])
+    tool = build_executor(messages: [{ role: :tool, content: 'result', tool_call_id: 'unmatched' }], id: 'second')
     allow(tool).to receive(:log).and_return(logger)
     tool.step_human_turn
-    expect(logger).to have_received(:debug).once.with('[llm][human_turn] action=admission role=tool origin=tool outcome=skipped', hash_including(conv_id: thread_id))
+    expect(lines.last).to eq("[llm][human_turn] action=admission role=tool origin=tool outcome=skipped request_id=second conversation_id=#{thread_id} exchange_id=")
+    expect(lines.size).to eq(2)
     expect(observations.size).to eq(1)
   end
 
@@ -434,7 +434,7 @@ RSpec.describe Legion::LLM::Inference::Steps::HumanTurn do
       expect(observations).to be_empty
     end
 
-    it 'publishes only the delivered answer while an earlier reader retains its immutable snapshot' do
+    it 'updates only the delivered pair while an earlier reader retains its immutable snapshot' do
       remember
       remember(messages: [message, answer, follow_up]) do |pending, delivered|
         expect(delivered).to be_frozen
@@ -444,9 +444,11 @@ RSpec.describe Legion::LLM::Inference::Steps::HumanTurn do
         prompt, reply = delivered.latest_pair
         expect(reply).to be_frozen
         expect(reply[:delivered_prompt_id]).to eq(prompt[:message_id])
+        expect(prompt[:delivered_answer_id]).to eq(reply[:message_id])
+        expect(pending.latest_pair.first).not_to have_key(:delivered_answer_id)
         expect(delivered.binding_for(message_id: reply[:message_id])).to equal(reply)
         expect(pending.binding_for(message_id: reply[:message_id])).to equal(pending.latest_pair.last)
-        pending.entries[0...-1].each_with_index { |entry, index| expect(delivered.entries[index]).to equal(entry) }
+        pending.entries[0...-2].each_with_index { |entry, index| expect(delivered.entries[index]).to equal(entry) }
         signatures = pending.entries.map { |entry| entry.fetch(:signature) }
         expect(delivered.align(signatures: signatures)).to eq([[0, 0], [1, 1], [2, 2], [3, 3]])
       end
@@ -658,6 +660,29 @@ RSpec.describe Legion::LLM::Inference::Steps::HumanTurn do
       expect(contexts).to eq([[]])
     end
 
+    [1, 2].each do |deleted|
+      it "requires the exact adjacent delivered answer and annotated replay copy, including deletion at #{deleted}" do
+        remember
+        block = { type: :text, text: answer[:content], metadata: { annotations: [] } }
+        copy = answer.merge(content: [block])
+        history = [message, copy, follow_up]
+        later = { role: :assistant, content: 'A second answer.' }
+        remember(messages: history, response: later)
+        replay = history + [later, message]
+        executor = build_executor(messages: replay, body: { request_id: 'fresh' })
+        key = journal.history_key(request: executor.request)
+        snapshot = journal.replay_state(conversation_id: key)
+        expect(snapshot.entries.map { |entry| entry[:origin] }).to eq(%i[input generated input input generated])
+        executor.step_human_turn
+        altered = copy.merge(content: [block.merge(metadata: { annotations: ['different'] })])
+        build_executor(messages: [message, altered, follow_up, later, message], body: { request_id: 'fresh' }).step_human_turn
+        expect(journal.replay_state(conversation_id: key)).to equal(snapshot)
+        journal.tombstone_item(conversation_id: key, item_id: snapshot.entries[deleted][:message_id])
+        build_executor(messages: replay, body: { request_id: 'fresh' }).step_human_turn
+        expect(contexts).to eq([[message, answer, follow_up, later], [follow_up, later], []])
+      end
+    end
+
     it 'withholds a failed or differently rendered reply even if a previous identical question succeeded' do
       remember
       history = [message, answer, message]
@@ -678,6 +703,65 @@ RSpec.describe Legion::LLM::Inference::Steps::HumanTurn do
         build_executor(messages: previous + [reply, message], body: { request_id: 'new' }).step_human_turn
       end
       expect(contexts).to eq([previous + [latest], []])
+    end
+
+    it 'keeps the delivered replacement after another exchange in both replay and delta' do
+      remember
+      second = [message, answer, follow_up]
+      prior = { role: :assistant, content: 'Original choice.' }
+      replacement = { role: :assistant, content: 'Replacement choice.' }
+      third = { role: :user, content: 'Explain the replacement.' }
+      latest = { role: :assistant, content: 'The new choice is faster.' }
+      fourth = { role: :user, content: 'Keep that approach.' }
+      remember(messages: second, response: prior)
+      remember(messages: second, response: replacement)
+      delta = build_executor(messages: [third], history_mode: :delta, body: { request_id: 'third' })
+      delta.send(:step_context_load)
+      delta.step_human_turn
+      expect(contexts).to eq([second + [replacement]])
+
+      remember(messages: second + [replacement, third], response: latest)
+      [replacement, prior].each do |option|
+        build_executor(messages: second + [option, third, latest, fourth], body: { request_id: 'fourth' }).step_human_turn
+      end
+      delta = build_executor(messages: [fourth], history_mode: :delta, body: { request_id: 'fourth' })
+      delta.send(:step_context_load)
+      delta.step_human_turn
+      active = second + [replacement, third, latest]
+      expect(contexts).to eq([active, [third, latest], active])
+      key = journal.history_key(request: delta.request)
+      actual = journal.replay_state(conversation_id: key).entries[2].fetch(:delivered_answer_id)
+      journal.tombstone_item(conversation_id: key, item_id: actual)
+      [replacement, prior].each do |option|
+        build_executor(messages: second + [option, third, latest, fourth], body: { request_id: 'fourth' }).step_human_turn
+      end
+      expect(contexts.last(2)).to eq([[], [third, latest]])
+    end
+
+    it 'keeps a confirmed binding on a failed retry but rejects it after a fork, deletion or replacement' do
+      remember
+      inputs = [message, answer, follow_up]
+      remember(messages: inputs)
+      key = journal.history_key(request: build_executor.request)
+      before = journal.replay_state(conversation_id: key)
+      prompt, reply = before.latest_pair
+      remember(messages: inputs, response: answer.merge(content: 'Dropped.'), status: 503)
+      failed = journal.replay_state(conversation_id: key)
+      expect(failed.binding_for(message_id: prompt[:message_id])[:delivered_answer_id]).to eq(reply[:message_id])
+      fork_id = journal.branch(key, from_message_id: reply[:message_id])
+      forked = journal.replay_state(conversation_id: fork_id)
+      expect(forked.entries.none? { |row| row[:delivered_answer_id] || row[:delivered_prompt_id] }).to be(true)
+      journal.tombstone_item(conversation_id: key, item_id: reply[:message_id])
+      current = journal.replay_state(conversation_id: key)
+      expect(current).to equal(failed)
+      ids = [prompt[:message_id], reply[:message_id]]
+      expect(journal.tombstoned?(conversation_id: key, item_ids: ids, snapshot: current)).to be(true)
+      expect(before.active_answer(entry: reply)).to equal(reply)
+      journal.create_conversation(key)
+      [key, SecureRandom.uuid].each do |scope|
+        expect(journal.tombstoned?(conversation_id: scope, item_ids: ids)).to be(false)
+        expect(journal.tombstoned?(conversation_id: scope, item_ids: ids, snapshot: current)).to be(true)
+      end
     end
 
     it 'checks visible delta rows by local ID and signature and respects deletion after context load' do

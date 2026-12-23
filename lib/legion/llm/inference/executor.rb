@@ -1212,10 +1212,14 @@ module Legion
                        message_id: receipt[:assistant_message].fetch(:id) }
             if receipt[:client_prompt_id]
               @plain_reply_target = target.merge(plain: true).freeze if @pending_tool_history.empty?
-            elsif @pending_tool_history.any? { |row| row[:typed_call] }
-              @rendered_reply_target = target.freeze
-            elsif @human_plain_text && @human_message.equal?(@request.messages.last) && @human_conversation_id == @request.conversation_id
-              @plain_reply_target = target.merge(plain: true).freeze
+            else
+              @rendered_reply_target = target.freeze if @pending_tool_history.any? { |row| row[:typed_call] }
+              if @human_plain_text && @human_message.equal?(@request.messages.last) && @human_conversation_id == @request.conversation_id &&
+                 @pending_tool_history.all? { |row| row[:typed_call]&.success? }
+                plain = target.merge(plain: true)
+                plain[:terminal_bytes] = response_text.bytesize if @request.stream && @rendered_reply_target
+                @plain_reply_target = plain.freeze
+              end
             end
           end
           trigger_async_curation(

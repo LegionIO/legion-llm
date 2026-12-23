@@ -34,6 +34,16 @@ module Legion
             delivery.capture!(receipt: receipt, response_id: response_id) if receipt
             return unless target && text.is_a?(String)
 
+            # The stream verifier has checked this round's terminal bytes.
+            # Earlier narration can precede them. The replay journal checks
+            # the final candidate against the exact generated answer too.
+            size = target[:terminal_bytes]
+            if size && text.bytesize > size
+              target = target.merge(displayed_signature: "wire:#{Digest::SHA256.hexdigest(text)}".freeze)
+              text = text.byteslice(-size, size)
+            end
+            return unless text.valid_encoding?
+
             digest = Legion::LLM::Inference::Conversation::ReplayState.legacy_signature(attributes: { role: :assistant, content: text })
             reference = Digest::SHA256.hexdigest(response_id).freeze unless response_id == target[:conversation_id].to_s
             delivery.capture_transcript!(target: target.merge(response_digest: reference), digest: digest) if digest
@@ -133,12 +143,20 @@ module Legion
         end
 
         def capture_transcript!(target:, digest:, **)
-          candidate = target.merge(digest: digest.freeze).freeze
+          field = target[:plain] ? :answer_digest : :digest
+          candidate = target.merge(field => digest.freeze).freeze
           @lock.synchronize do
             return unless %i[pending reading].include?(@state)
 
-            @state = :failed if @transcript && @transcript != candidate
-            @transcript ||= candidate
+            # One write can prove both the exact server-tool transcript
+            # and its final answer. All shared identifiers must agree.
+            if @transcript
+              candidate = @transcript.merge(candidate) do |_key, original, value|
+                @state = :failed unless original == value
+                original
+              end.freeze
+            end
+            @transcript = candidate
           end
           nil
         end

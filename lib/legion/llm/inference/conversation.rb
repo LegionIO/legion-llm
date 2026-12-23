@@ -210,14 +210,15 @@ module Legion
 
           # A late Rack callback must not recreate a deleted record or
           # bind a reply to a replacement conversation with the same ID.
-          def record_rendered_reply(conversation_id:, generation:, prompt_id:, message_id:, digest:, plain: false, response_digest: nil, **)
+          def record_rendered_reply(conversation_id:, generation:, prompt_id:, message_id:, digest: nil, answer_digest: nil, response_digest: nil, displayed_signature: nil, **)
             return unless conversation_id.is_a?(Legion::LLM::Inference::Conversation::HistoryKey)
 
             with_record(conversation_id, create: false) do |record|
               next unless record[:generation] == generation
 
               record[:replay_mutex].synchronize do
-                bind_rendered_reply(record: record, prompt_id: prompt_id, message_id: message_id, digest: digest, plain: plain, response_digest: response_digest)
+                bind_rendered_reply(record: record, prompt_id: prompt_id, message_id: message_id, digest: digest, answer_digest: answer_digest,
+                                    response_digest: response_digest, displayed_signature: displayed_signature)
               end
             end
           end
@@ -247,16 +248,22 @@ module Legion
             end
           end
 
-          def tombstoned?(conversation_id:, item_ids: [], **)
+          def tombstoned?(conversation_id:, item_ids: [], snapshot: nil, **)
+            if snapshot
+              # Keep the scoped record pinned through this single check.
+              # An evicted or recreated conversation cannot validate old IDs.
+              rejected = with_record(conversation_id, create: false) do |record|
+                tombstoned_rows?(record: record, item_ids: item_ids, snapshot: snapshot)
+              end
+              return rejected != false
+            end
+
             record = lookup_record(conversation_id)
             return false unless record
             return true if record[:deleted]
             return false if item_ids.empty?
 
-            requested = item_ids.to_set
-            record[:write_monitor].synchronize do
-              record[:messages].any? { |row| row[:__deleted__] && requested.include?(row[:id]) }
-            end
+            tombstoned_rows?(record: record, item_ids: item_ids)
           end
 
           def create_conversation(conversation_id, **metadata)
@@ -422,7 +429,7 @@ module Legion
                   entries = source[:replay_state].entries.filter_map do |binding|
                     next unless id_map.key?(binding[:message_id])
 
-                    binding.except(:rendered_signature, :delivered_prompt_id).merge(message_id: id_map[binding[:message_id]])
+                    binding.except(:rendered_signature, :delivered_prompt_id, :delivered_answer_id, :answer_bytes, :displayed_signature).merge(message_id: id_map[binding[:message_id]])
                   end
                   represented = entries.to_set { |binding| binding[:message_id] }
                   prefix.each do |message|
@@ -598,6 +605,15 @@ module Legion
             }
           end
 
+          def tombstoned_rows?(record:, item_ids:, snapshot: nil, **)
+            requested = item_ids.to_set
+            record[:write_monitor].synchronize do
+              next true if snapshot && (record[:deleted] || !record[:replay_state].equal?(snapshot))
+
+              record[:messages].any? { |row| row[:__deleted__] && requested.include?(row[:id]) }
+            end
+          end
+
           def lookup_record(conversation_id)
             registry.synchronize { conversations[conversation_id] }
           end
@@ -681,7 +697,7 @@ module Legion
             end
           end
 
-          def bind_rendered_reply(record:, prompt_id:, message_id:, digest:, plain:, response_digest:, **)
+          def bind_rendered_reply(record:, prompt_id:, message_id:, digest:, answer_digest:, response_digest:, displayed_signature:, **)
             record[:write_monitor].synchronize do
               latest = record[:messages].reverse_each.find { |row| !internal_role?(row[:role]) }
               next unless latest && latest[:id] == message_id && latest[:role].to_s == 'assistant'
@@ -690,8 +706,13 @@ module Legion
               prompt = record[:messages].reverse_each.find { |row| row[:id] == prompt_id }
               next unless prompt && prompt[:role].to_s == 'user' && !prompt[:__deleted__]
 
-              record[:replay_state] = record[:replay_state].with_rendered_reply(message_id: message_id, digest: digest, response_digest: response_digest,
-                                                                                delivered_prompt_id: (prompt_id if plain))
+              state = record[:replay_state]
+              state = state.with_rendered_reply(message_id: message_id, digest: digest) if digest
+              if answer_digest && latest[:content].is_a?(String)
+                state = state.with_rendered_reply(message_id: message_id, digest: answer_digest, response_digest: response_digest,
+                                                  delivered_prompt_id: prompt_id, answer_bytes: latest[:content].bytesize, displayed_signature: displayed_signature)
+              end
+              record[:replay_state] = state
             end
           end
 

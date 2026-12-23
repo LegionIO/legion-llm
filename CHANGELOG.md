@@ -3,8 +3,8 @@
 ## [0.16.85] - 2026-12-22
 
 ### Fixed
-- Give GAIA bounded context from admitted prompts and their delivered answers, including replies after verified client tool calls. Exclude tool payloads and incomplete replies. Only the current human turn adds an observation.
-- Use distinct reply IDs for verified tool continuations and repeated thread labels. Debug logs show the final role, recognized origin and admission outcome for human requests.
+- Give GAIA bounded context from admitted prompts and their delivered answers after ordinary requests and verified client or server tool calls. Exclude tool payloads, narration and incomplete replies. Only the current human turn adds an observation.
+- Use distinct reply IDs for verified tool continuations and repeated thread labels. Log admission outcomes and request, conversation and exchange IDs lazily for compatibility with older loggers.
 - Treat an exact `*` extension filter as an unfiltered tool inventory. Preserve deferred and substring filters.
 - Use the caller’s input and reserved output for preferred routing ranges. Keep the complete prompt and tool results in hard context checks.
 

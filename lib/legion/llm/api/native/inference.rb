@@ -250,12 +250,12 @@ module Legion
                 exec_ms = ((::Process.clock_gettime(::Process::CLOCK_MONOTONIC) - exec_t0) * 1000).round
                 log.debug("[llm][api][inference] action=executor_call duration_ms=#{exec_ms} request_id=#{request_id}")
                 raw_msg = pipeline_response.message
-                content = extract_text_content(raw_msg.is_a?(Hash) ? (raw_msg[:content] || raw_msg['content']) : raw_msg)
+                answer = extract_text_content(raw_msg.is_a?(Hash) ? (raw_msg[:content] || raw_msg['content']) : raw_msg)
                 routing = pipeline_response.routing || {}
                 tokens = pipeline_response.tokens || {}
                 tool_calls = Legion::LLM::API::Translators::OpenAIResponse.build_tool_calls(pipeline_response, native: true)
                 stop_reason = Legion::LLM::API::Translators::OpenAIResponse.native_stop_reason(response: pipeline_response, tool_calls: tool_calls)
-                content = Legion::LLM::API::Translators::OpenAIResponse.with_server_transcript(response: pipeline_response, content: content)
+                content = Legion::LLM::API::Translators::OpenAIResponse.with_server_transcript(response: pipeline_response, content: answer)
 
                 log.info(
                   "[llm][api][inference] action=completed request_id=#{request_id} " \
@@ -295,7 +295,7 @@ module Legion
                 )
                 json = json_response(payload, status_code: 200)
                 if %w[end_turn stop_sequence stop].include?(stop_reason) && tool_calls.empty? && !content.strip.empty?
-                  Legion::LLM::API::ResponseDelivery.rendered!(env: env, executor: executor, response_id: payload[:response_id]) { content }
+                  Legion::LLM::API::ResponseDelivery.rendered!(env: env, executor: executor, response_id: payload[:response_id]) { answer }
                   Legion::LLM::API::ResponseDelivery.rendered_transcript!(env: env, executor: executor) { Digest::SHA256.hexdigest(content) }
                 end
                 Legion::LLM::API::ResponseDelivery.wrap(env: env, body: json)

@@ -12,7 +12,7 @@ module Legion
         class ReplayState
           include Legion::Logging::Helper
 
-          attr_reader :entries, :latest_pair, :client_handoff
+          attr_reader :entries, :latest_pair, :client_handoff, :delivered_answer
 
           class << self
             def signature(message:, **)
@@ -185,7 +185,12 @@ module Legion
               raise ArgumentError, 'duplicate replay message ID' if @by_id.key?(entry[:message_id])
 
               binding = { message_id: entry[:message_id].dup.freeze, signature: entry[:signature]&.dup&.freeze, origin: entry[:origin] }
+              binding[:delivered_answer_id] = entry[:delivered_answer_id].dup.freeze if entry[:origin] == :input && entry[:delivered_answer_id]
               binding[:delivered_prompt_id] = entry[:delivered_prompt_id].dup.freeze if entry[:origin] == :generated && entry[:delivered_prompt_id]
+              if binding[:delivered_prompt_id] && entry[:answer_bytes]
+                binding[:answer_bytes] = entry[:answer_bytes]
+                binding[:displayed_signature] = entry[:displayed_signature].dup.freeze if entry[:displayed_signature]
+              end
               if entry[:rendered_signature] && entry[:origin] == :generated
                 binding[:rendered_signature] = entry[:rendered_signature].dup.freeze
                 (@signature_positions[binding[:rendered_signature]] ||= []) << @by_id.size
@@ -204,8 +209,20 @@ module Legion
           end
 
           def binding_for(message_id:, **)
-            index = @by_id[message_id]
+            index = position_for(message_id: message_id)
             entries[index] if index
+          end
+
+          def position_for(message_id:, **) = @by_id[message_id]
+
+          # Regeneration can put an older answer after its replacement.
+          # Only a confirmed write updates the prompt's active answer ID.
+          def active_answer(entry:, **)
+            prompt = binding_for(message_id: entry[:delivered_prompt_id])
+            return unless prompt && prompt[:delivered_answer_id]
+
+            answer = binding_for(message_id: prompt[:delivered_answer_id])
+            answer if answer && answer[:delivered_prompt_id] == prompt[:message_id]
           end
 
           # The next ingest replaces this snapshot and expires the wire
@@ -216,22 +233,21 @@ module Legion
 
           # Preserve the canonical message and its signature. A completed
           # server tool transcript has an additional exact wire signature.
-          def with_rendered_reply(message_id:, digest:, delivered_prompt_id: nil, response_digest: nil, **)
+          def with_rendered_reply(message_id:, digest:, delivered_prompt_id: nil, response_digest: nil, answer_bytes: nil, displayed_signature: nil, **)
             binding = binding_for(message_id: message_id)
-            return self unless binding && binding[:origin] == :generated && !binding[:rendered_signature] && !binding[:delivered_prompt_id]
+            return self unless binding && binding[:origin] == :generated && !binding[:delivered_prompt_id]
             return self unless digest.is_a?(String) && digest.match?(/\A[0-9a-f]{64}\z/)
 
             if delivered_prompt_id
               # Plain text must match the canonical answer exactly. Its
               # parent link never becomes a second replay signature.
-              prompt, answer = latest_pair
-              return self unless answer.equal?(binding) && binding[:signature] == digest
+              return self unless binding[:signature] == digest && delivery_pair?(answer: binding, prompt_id: delivered_prompt_id)
 
-              parent = client_handoff&.key?(:results) ? client_handoff.fetch(:prompt_id) : prompt[:message_id]
-              return self unless parent == delivered_prompt_id
-
-              return dup.bind_delivery(answer: binding, prompt_id: parent, response_digest: response_digest)
+              return dup.bind_delivery(answer: binding, prompt_id: delivered_prompt_id, response_digest: response_digest,
+                                       answer_bytes: answer_bytes, displayed_signature: displayed_signature)
             end
+            return self if binding[:rendered_signature]
+
             replacement = binding.merge(rendered_signature: "wire:#{digest}")
             updated = entries.map { |entry| entry.equal?(binding) ? replacement : entry }
             self.class.new(entries: updated, latest_pair_ids: latest_pair&.map { |entry| entry[:message_id] }, client_handoff: client_handoff)
@@ -318,17 +334,41 @@ module Legion
 
           # Plain delivery changes neither IDs nor signatures. The duplicate
           # shares both frozen indexes and every untouched entry.
-          def bind_delivery(answer:, prompt_id:, response_digest:, **)
-            delivered = answer.merge(delivered_prompt_id: prompt_id).freeze
+          def bind_delivery(answer:, prompt_id:, response_digest:, answer_bytes:, displayed_signature:, **)
+            delivered = answer.merge(delivered_prompt_id: prompt_id.dup.freeze)
+            # A narrated stream can confirm its visible suffix for dialogue
+            # without admitting a new signature into replay reconciliation.
+            if answer[:rendered_signature] || displayed_signature
+              delivered[:answer_bytes] = answer_bytes
+              delivered[:displayed_signature] = displayed_signature.dup.freeze if displayed_signature && !answer[:rendered_signature]
+            end
+            @delivered_answer = delivered.freeze
             updated = entries.dup
+            position = @by_id.fetch(prompt_id)
+            updated[position] = entries[position].merge(delivered_answer_id: answer.fetch(:message_id)).freeze
             updated[@by_id.fetch(answer.fetch(:message_id))] = delivered
             @entries = updated.freeze
-            @latest_pair = [latest_pair.first, delivered].freeze
+            @latest_pair = [binding_for(message_id: latest_pair.first[:message_id]), delivered].freeze if latest_pair
             @response_digest = response_digest&.dup&.freeze
             freeze
           end
 
           private
+
+          def delivery_pair?(answer:, prompt_id:, **)
+            if latest_pair
+              parent = client_handoff&.key?(:results) ? client_handoff.fetch(:prompt_id) : latest_pair.first[:message_id]
+              return latest_pair.last.equal?(answer) && parent == prompt_id
+            end
+
+            # Server tool rounds are generated within this one request.
+            # Never bridge across a different input or an opaque replay row.
+            start = @by_id[prompt_id]
+            finish = @by_id.fetch(answer[:message_id])
+            return false unless start && entries[start][:origin] == :input && finish > start + 1
+
+            ((start + 1)...finish).all? { |index| entries[index][:origin] == :generated }
+          end
 
           # One outstanding client handoff belongs to this exact replay
           # generation. Keep signatures only. A retry must return the same
