@@ -12,7 +12,7 @@
 <p align="center">
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg">
   <img alt="Ruby" src="https://img.shields.io/badge/ruby-3.4%2B-CC342D.svg">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.16.88-informational.svg">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.16.89-informational.svg">
   <img alt="Tests" src="https://img.shields.io/badge/tests-3200%2B%20examples%20·%200%20failures-success.svg">
   <img alt="RuboCop" src="https://img.shields.io/badge/rubocop-0%20offenses-success.svg">
 </p>
@@ -130,7 +130,7 @@ The inference pipeline uses these stores in three ways.
 
 - When enabled, `knowledge_capture` evaluates eligible responses for Apollo writeback.
 - `rag_context` (`lib/legion/llm/inference/steps/rag_context.rb`) queries Apollo — via the shared-store runner when available, falling back to `Legion::Apollo.retrieve(scope: :all)`, which merges local and shared results — and injects relevant knowledge into the request before it goes out.
-- `gaia_advisory` asks GAIA for guidance. The executor includes selected guidance in both the input budget and the provider's system instructions.
+- `gaia_advisory` asks GAIA for guidance. The executor budgets both the standing profile in system instructions and the current task guidance on a dispatch copy of the admitted user turn.
 
 RAG merges general and conversation-history results in retrieval order, removes excluded sources and duplicate facts, then applies one combined `llm.rag.full_limit` or `compact_limit`. A smaller GAIA context limit takes precedence. Duplicate identity uses a content hash when available, then a source-scoped entry ID, then content type and text. Failed retrievals contribute no entries; an explicit successful empty response remains distinct from an unavailable or skipped retrieval.
 

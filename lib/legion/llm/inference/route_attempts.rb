@@ -474,7 +474,7 @@ module Legion
           if @gaia_projection
             profile = @gaia_projection[:content]
             block = @gaia_projection[:turn_block]
-            user = folded.reverse_each.find { |row| row.role == :user } if block
+            user = block ? folded.reverse_each.find { |row| row.role == :user } : nil
             @gaia_rendered = (!profile || (folded.first&.role == :system && system_text.include?(profile) && folded.first.text.include?(profile))) &&
                              (!block || (user&.content.is_a?(Array) && user.content.last.equal?(block)))
             # A later tool round can lose permission to use the guidance, but

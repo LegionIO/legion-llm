@@ -9,6 +9,7 @@
 ### Fixed
 - Allow earlier turns to be curated when the configured recent window preserves only the current turn.
 - Preserve each completed server tool call and its result together in conversation history. Streaming and synchronous retries retain one copy, and the next turn can use that result without running the tool again.
+- Checkpoint only complete tool rounds. If a batch stops partway through, keep earlier completed rounds without recording unmatched calls.
 
 ## [0.16.88] - 2026-12-23
 

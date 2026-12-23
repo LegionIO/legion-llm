@@ -188,6 +188,37 @@ RSpec.describe Legion::LLM::Inference::Executor, 'history reconciliation' do
     end
   end
 
+  { execute_native_tool_loop: :dispatch_provider_request, execute_native_streaming_tool_loop: :dispatch_tool_stream }.each do |method, dispatch|
+    it "preserves the original setup error in #{method}" do
+      executor = executor_for(messages: [message(role: :user, content: 'Start a lookup.')])
+      allow(executor).to receive(:native_dispatch_messages).and_raise(IOError, 'unavailable input')
+
+      expect { executor.send(method) { |_chunk| nil } }.to raise_error(IOError, 'unavailable input')
+      expect(executor.send(:context_store_generated_messages)).to be_empty
+    end
+
+    it "keeps the first completed round and discards a partial second round in #{method}" do
+      executor = executor_for(messages: [message(role: :user, content: 'Run two lookups.')])
+      replies = %w[first second].map do |id|
+        call = Legion::Extensions::Llm::Canonical::ToolCall.build(id: id, name: 'lookup', arguments: { query: id })
+        double(text: '', stop_reason: :tool_use, tool_calls: [call])
+      end
+      allow(executor).to receive(dispatch).and_return(*replies)
+      allow(executor).to receive(:client_passthrough_tool_call?).and_return(false)
+      allow(executor).to receive(:dispatch_native_tool_call) do |call, *_|
+        raise IOError, 'interrupted lookup' if call.id == 'second'
+
+        { status: :ok, result: 'first result' }
+      end
+
+      expect { executor.send(method) { |_chunk| nil } }.to raise_error(IOError, 'interrupted lookup')
+      history = executor.send(:context_store_generated_messages)
+      expect(history.map(&:role)).to eq(%i[assistant tool])
+      expect(history.first.tool_calls.map(&:id)).to eq(['first'])
+      expect(history.last.tool_call_id).to eq('first')
+    end
+  end
+
   it 'counts actually persisted generated intermediates when preserving the recent curation boundary' do
     oldest = tool_turn(number: 1, result: "old file line\n" * 50)
     recent = tool_turn(number: 2, result: "recent file line\n" * 50)

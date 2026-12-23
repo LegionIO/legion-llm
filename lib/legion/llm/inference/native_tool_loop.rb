@@ -50,6 +50,9 @@ module Legion
           generated = progress[:generated].filter_map do |provider, message|
             provider == @resolved_provider ? message : transferable_message(message: message)
           end
+          # Retain completed rounds only. A partially assembled batch must
+          # never supply an assistant call without its results to history.
+          @generated_tool_messages = generated
           [input + generated, progress[:round], progress[:executed]]
         end
 
@@ -65,6 +68,7 @@ module Legion
           # per server call. Preserve IDs, failures and per-turn limits.
           completed = messages.last(results.size + 1)
           completed.each { |message| progress[:generated] << [@resolved_provider, message] }
+          @generated_tool_messages.concat(completed)
           @router&.record_tool_round!(messages: completed.filter_map { |message| transferable_message(message: message) })
           progress[:round] = round
           failed = results.all? { |entry| entry[:result][:status] == :error }
@@ -98,7 +102,6 @@ module Legion
 
         def execute_native_tool_loop
           messages, round, executed_calls = start_native_tool_loop
-          input_size = messages.size - @native_tool_progress[:generated].size
           max_rounds = Legion::Settings[:llm][:tools][:max_rounds]
 
           log.debug "[llm][executor] action=native_tool_loop.enter max_rounds=#{max_rounds} messages=#{messages.size}"
@@ -191,13 +194,11 @@ module Legion
             return client_passthrough_tool_loop_result(result, client_calls, round) if client_calls.any?
           end
         ensure
-          @generated_tool_messages = messages.drop(input_size) if input_size
           @native_tool_loop_round = nil
         end
 
         def execute_native_streaming_tool_loop(&)
           messages, round, executed_calls = start_native_tool_loop
-          input_size = messages.size - @native_tool_progress[:generated].size
           max_rounds = Legion::Settings[:llm][:tools][:max_rounds]
 
           log.debug "[llm][executor] action=native_streaming_tool_loop.enter max_rounds=#{max_rounds} messages=#{messages.size}"
@@ -278,7 +279,6 @@ module Legion
             return client_passthrough_tool_loop_result(result, client_calls, round) if client_calls.any?
           end
         ensure
-          @generated_tool_messages = messages.drop(input_size) if input_size
           @native_tool_loop_round = nil
         end
 
