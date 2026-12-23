@@ -72,7 +72,8 @@ module Legion
                     Legion::LLM::API::DebugFormats.emit_echo_request_sse(out, canonical_request) if echo_request
 
                     assembler = Legion::LLM::API::StreamAssembler.new(
-                      emitter: emitter, request_id: reply.wire_id(executor: executor), model: model, initial_lane: preflight_lane || { id: 'unknown:pending' }
+                      emitter: emitter, request_id: reply.wire_id(executor: executor), source_request_id: request_id,
+                      model: model, initial_lane: preflight_lane || { id: 'unknown:pending' }
                     )
                     # N×N: Canonical streaming path — responses body is already
                     # translated to canonical form by the translator above.

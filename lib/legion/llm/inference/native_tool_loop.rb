@@ -1,11 +1,14 @@
 # frozen_string_literal: true
 
+require 'legion/logging/helper'
 require 'legion/json'
 
 module Legion
   module LLM
     module Inference
       module NativeToolLoop
+        include Legion::Logging::Helper
+
         # Tag-based markup some Qwen variants emit when a tool is selected via
         # the chat template instead of being returned through the tool_calls
         # field. Captures one block per tool call:
@@ -159,8 +162,9 @@ module Legion
               execute, deferred = split_tool_calls_by_cap(legion_calls, round)
               round_results = []
 
+              batch = execute.size > 1 ? {} : nil
               execute.each do |tool_call|
-                call_result = dispatch_native_tool_call(tool_call, round)
+                call_result = dispatch_native_tool_call(tool_call, round, batch: batch)
                 round_results << { tool_call: tool_call, result: call_result }
                 messages << native_tool_result_message(tool_call, call_result)
               end
@@ -246,8 +250,9 @@ module Legion
               execute, deferred = split_tool_calls_by_cap(legion_calls, round)
               round_results = []
 
+              batch = execute.size > 1 ? {} : nil
               execute.each do |tool_call|
-                call_result = dispatch_native_tool_call(tool_call, round)
+                call_result = dispatch_native_tool_call(tool_call, round, batch: batch, &)
                 round_results << { tool_call: tool_call, result: call_result }
                 messages << native_tool_result_message(tool_call, call_result)
               end
@@ -671,6 +676,7 @@ module Legion
           consumer = lambda do |chunk|
             next if ambiguous || closed
             next block.call(chunk) unless chunk.is_a?(Legion::Extensions::Llm::Canonical::Chunk)
+            raise Legion::LLM::PipelineError.new('Only server tool execution can report progress', step: :tool_calls) if chunk.tool_progress?
 
             if interrupted
               # Some providers attach the stop to a delta before the final

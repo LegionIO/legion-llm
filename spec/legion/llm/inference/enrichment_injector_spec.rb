@@ -29,6 +29,47 @@ RSpec.describe Legion::LLM::Inference::EnrichmentInjector do
       advice = { advisory_id: 'a', selected: { adjustments: [nil, 'bad'], adjustment_ids: [] }, system_prompt: 'private' }
       expect(described_class.gaia_projection(advisory: advice, identity: 'person-a', conversation_id: 'chat-1')).to be_nil
     end
+
+    context 'with a reviewed learning question' do
+      let(:scope) { { identity: 'owner', conversation_id: 'chat-1', context_key: 'project' } }
+      let(:line) { '¿Cuándo sería útil revisar el inventario?' }
+      let(:item) { { id: 'q', kind: 'clarification', text: line } }
+      let(:selection) do
+        { adjustment_id: 'q', field: 'context', scope: 'project', source: :mind, kind: 'clarification',
+          decision: 'hypothesis', inquiry_digest: 'digest' }
+      end
+      let(:advice) do
+        { advisory_id: 'turn', selected: { context_key: 'project', adjustment_ids: ['q'], adjustments: [selection] },
+          partner_context_items: [item] }
+      end
+
+      before do
+        stub_const('Legion::Gaia', Module.new)
+        stub_const('Legion::Gaia::VisibleGrowth::PROMPTS', { 'clarification' => ['Generic question?'] })
+      end
+
+      it 'requires the exact question on the owner’s current advisory before offering the line' do
+        journal = stub_const('Legion::Gaia::ResponseAttribution', Module.new)
+        expect(journal).to receive(:inquiry_selected?).once.with(**scope, advisory_id: 'turn', selection: selection, text: line).and_return(true)
+        result = described_class.gaia_projection(advisory: advice, plain_text: true, **scope)
+        expect(result[:visible_prompt]).to eq(id: 'q', text: line)
+        expect(result[:content].lines.last).to eq(line)
+        expect(result[:adjustment_ids]).to be_empty
+        expect(described_class.gaia_projection(advisory: advice, **scope)).to be_nil
+      end
+
+      it 'does not accept text from an older host, a stale proposal or an ordinary context item' do
+        expect(described_class.gaia_projection(advisory: advice, plain_text: true, **scope)).to be_nil
+        journal = stub_const('Legion::Gaia::ResponseAttribution', Module.new)
+        expect(journal).to receive(:inquiry_selected?).once.and_return(false)
+        expect(described_class.gaia_projection(advisory: advice, plain_text: true, **scope)).to be_nil
+        selection.delete(:inquiry_digest)
+        expect(described_class.gaia_projection(advisory: advice, plain_text: true, **scope)).to be_nil
+        item[:text] = 'Generic question?'
+        result = described_class.gaia_projection(advisory: advice, plain_text: true, **scope)
+        expect(result[:visible_prompt]).to eq(id: 'q', text: 'Generic question?')
+      end
+    end
   end
 
   describe '.inject' do

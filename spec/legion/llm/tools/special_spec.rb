@@ -76,7 +76,8 @@ RSpec.describe Legion::LLM::Tools::Special do
 
       inventory = described_class.inventory
 
-      expect(inventory[:counts]).to eq(total: 4, special_tools: 3, settings_extensions_tools: 1)
+      expect(inventory[:counts]).to eq(total: 5, special_tools: 4, settings_extensions_tools: 1)
+      expect(inventory[:special_tools].map { |tool| tool[:name] }).to include('legion_list_llm_offerings')
       expect(inventory[:special_tools].first[:name]).to eq(described_class::LIST_SPECIAL_TOOLS_NAME)
       expect(inventory[:runtime][:ruby][:path]).to eq('/usr/bin/ruby')
       expect(inventory[:settings_extensions_tools]).to contain_exactly(

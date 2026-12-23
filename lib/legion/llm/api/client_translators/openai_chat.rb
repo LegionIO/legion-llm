@@ -183,7 +183,7 @@ module Legion
             return nil if canonical_chunk.nil?
 
             case canonical_chunk.type
-            when :text_delta
+            when :text_delta, :tool_progress
               chunk_envelope({ content: canonical_chunk.delta.to_s })
             when :thinking_delta
               chunk_envelope({ reasoning_content: canonical_chunk.delta.to_s })
@@ -234,6 +234,7 @@ module Legion
               @include_reasoning = include_reasoning
               @done_emitted = false
               @server_tool_calls = {}
+              @client_tool_indices = {}
               @rendered = Digest::SHA256.new
             end
 
@@ -289,12 +290,11 @@ module Legion
                 return
               end
 
-              # Send the initial tool_call with name. Index is 0-based across
-              # this streaming response; chat.completion.chunk references it
-              # by index in the delta.
+              # Only client calls occupy positions in delta.tool_calls.
+              @client_tool_indices[block_index] = @client_tool_indices.size
               emit_chunk(delta_envelope({
                                           tool_calls: [{
-                                            index:    block_index,
+                                            index:    @client_tool_indices.fetch(block_index),
                                             id:       tool_call[:id],
                                             type:     'function',
                                             function: {
@@ -315,7 +315,7 @@ module Legion
 
               emit_chunk(delta_envelope({
                                           tool_calls: [{
-                                            index:    block_index,
+                                            index:    @client_tool_indices.fetch(block_index),
                                             function: { arguments: partial_arguments_json }
                                           }]
                                         }))
@@ -330,6 +330,10 @@ module Legion
 
             def on_tool_call_abort(**)
               nil
+            end
+
+            def on_tool_progress(block_index:, chunk:, **)
+              on_text_delta(block_index: block_index, text: chunk.delta)
             end
 
             def on_server_tool_result(block_index:, tool_call_id:, result_text:, **)

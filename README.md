@@ -12,7 +12,7 @@
 <p align="center">
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg">
   <img alt="Ruby" src="https://img.shields.io/badge/ruby-3.4%2B-CC342D.svg">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.16.85-informational.svg">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.16.86-informational.svg">
   <img alt="Tests" src="https://img.shields.io/badge/tests-3200%2B%20examples%20·%200%20failures-success.svg">
   <img alt="RuboCop" src="https://img.shields.io/badge/rubocop-0%20offenses-success.svg">
 </p>
@@ -299,6 +299,10 @@ emit their corresponding lifecycle events before any subsequent model round
 finishes; finalization does not replay already delivered events. Client-owned
 calls never receive fabricated server results.
 
+A server tool can call `Legion::LLM::Tools::Progress.report(message: 'Reviewing findings')`
+while it runs. Messages, Responses and Chat Completions stream updates against
+the current tool call. The final answer and token totals exclude status updates.
+
 Tool-call fragments retain their authoritative IDs, names and incremental JSON
 arguments. Provider-index correlation resets for each completion. An explicit
 named tool choice remains enforced until the matching server call completes,
@@ -540,6 +544,10 @@ framework savings without charging for another provider execution. Missing
 provider usage remains zero; embedding dimensions are not counted as output tokens.
 
 ### Tool Use
+
+To find an exact model or lane for Plexus, call `legion_list_llm_offerings` with
+`chat_eligible: true`. The list reflects policy and availability at lookup time.
+The router checks the actual prompt and tools again at dispatch.
 
 Tool discovery and selection reuse framework registry views within each inference request. MCP client discovery invalidates the view because it can publish new or updated tools, even before reporting a discovery failure. Native injection then reads a fresh view on the same request. New requests also read fresh registry state. Inventory-listing tools and execution-time override lookups query the live registry. Selection order, trigger limits, sticky behavior, and tool execution ownership are preserved.
 
@@ -1379,7 +1387,7 @@ bundle exec rubocop -A
 | `legion-settings` | Configuration defaults and file overrides |
 | `legion-transport` (>= 1.4.31) | Encoded-payload validation and AMQP transport for fleet dispatch, metering, and audit |
 | `lex-knowledge` | Optional knowledge chunking integration when loaded |
-| `lex-llm` (>= 0.8.10) | Shared Canonical types, immutable `Routing::RequestRequirements`, Inventory/Selection contracts, canonical fleet controls, and streaming terminal preservation |
+| `lex-llm` (>= 0.8.14) | Shared Canonical types, immutable `Routing::RequestRequirements`, Inventory/Selection contracts, canonical fleet controls, and streaming terminal preservation |
 | `pdf-reader` | PDF extraction support |
 | `tzinfo` (>= 2.0) | IANA timezone conversion for schedule windows |
 

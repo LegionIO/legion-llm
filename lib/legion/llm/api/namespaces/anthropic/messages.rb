@@ -99,6 +99,8 @@ module Legion
                     Legion::LLM::API::ResponseDelivery.rendered!(env: env, executor: executor, response_id: emitter.completed_response_id) do
                       assembler.safe_replay_snapshot[:emitted_text]
                     end
+                    digest = emitter.progress_digest
+                    Legion::LLM::API::ResponseDelivery.rendered_transcript!(env: env, executor: executor) { digest } if digest
                   end
                 rescue Legion::LLM::API::StreamAssembler::StreamClosed
                   # Client disconnected — assembler logged the disconnect; treat as cancellation (G10).

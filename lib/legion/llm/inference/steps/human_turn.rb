@@ -212,7 +212,7 @@ module Legion
                 items.reverse_each.lazy.drop(1).with_index.filter_map do |item, index|
                   next unless item.is_a?(Hash) && %w[user assistant].include?(item[:role].to_s)
                   next if Array(item[:tool_calls]).any?
-                  next :reasoning if item[:role].to_s == 'assistant' && item[:phase].to_s == 'reasoning' && item[:type].to_s == 'message'
+                  next :non_answer if item[:role].to_s == 'assistant' && %w[reasoning commentary].include?(item[:phase].to_s) && item[:type].to_s == 'message'
                   next if item[:role].to_s == 'assistant' && items.values_at(-1 - index, -3 - index).any? { |part| part.is_a?(Hash) && part[:type].to_s == 'function_call' }
 
                   parts = item[:content]
@@ -528,9 +528,9 @@ module Legion
                 %i[user assistant].include?(message.role) && !message.tool_call_id && Array(message.tool_calls).empty?
               end
               return messages.zip(origin.history.call).filter_map do |(message, index), original|
-                # Responses may represent reasoning as a separate assistant
-                # item. Skip its canonical slot without reading its content.
-                if original == :reasoning && message.role == :assistant
+                # Responses reasoning and tool progress have their own
+                # assistant slots. Neither contributes text to the dialogue.
+                if original == :non_answer && message.role == :assistant
                   tail += 1
                   next
                 end

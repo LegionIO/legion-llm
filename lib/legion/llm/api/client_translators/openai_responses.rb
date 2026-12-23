@@ -261,7 +261,7 @@ module Legion
             return nil if canonical_chunk.nil?
 
             case canonical_chunk.type
-            when :text_delta
+            when :text_delta, :tool_progress
               { type: 'response.output_text.delta', delta: extract_content_text(canonical_chunk.delta),
                 output_index: canonical_chunk.block_index || 0 }
             when :thinking_delta
@@ -329,10 +329,7 @@ module Legion
               @conv_id = conv_id
               @seq = 0
               @output_items = []
-              @msg_id = "msg_#{SecureRandom.hex(12)}"
-              @msg_index = nil
               @msg_opened = false
-              @full_text = +''
               @full_reasoning = +''
               @thinking_state = nil
               @pending_tool_calls = {} # block_index => { id, name, arguments_str, output_index }
@@ -492,6 +489,17 @@ module Legion
               nil
             end
 
+            # Keep status in its own commentary item. The MCP item remains
+            # open and the next model text starts a separate message.
+            def on_tool_progress(block_index:, chunk:, **)
+              # A preamble now closes separately from the final answer.
+              @output_items[@msg_index][:phase] = 'commentary' if @msg_opened
+              finish_message(status: 'completed')
+              open_message(phase: 'commentary')
+              on_text_delta(block_index: block_index, text: chunk.delta)
+              finish_message(status: 'completed')
+            end
+
             def on_server_tool_result(block_index:, tool_call_id:, result_text:, error: nil)
               state = @pending_tool_calls.values.reverse_each.find { |call| call[:server_tool] && call[:id] == tool_call_id }
               if state && state[:server_label]
@@ -540,25 +548,7 @@ module Legion
               close_thinking_item
               terminal_state = response_terminal_state(stop_reason)
 
-              if @msg_opened
-                emit('response.output_text.done', {
-                       type: 'response.output_text.done', sequence_number: next_seq,
-                       output_index: @msg_index, content_index: 0, item_id: @msg_id, text: @full_text
-                     })
-                emit('response.content_part.done', {
-                       type: 'response.content_part.done', sequence_number: next_seq,
-                       output_index: @msg_index, content_index: 0, item_id: @msg_id,
-                       part: { type: 'output_text', text: @full_text, annotations: [] }
-                     })
-                completed_item = { id: @msg_id, type: 'message', role: 'assistant',
-                                   status: terminal_state[:status] == 'completed' ? 'completed' : 'incomplete',
-                                   content: [{ type: 'output_text', text: @full_text, annotations: [] }] }
-                emit('response.output_item.done', {
-                       type: 'response.output_item.done', sequence_number: next_seq,
-                       output_index: @msg_index, item: completed_item
-                     })
-                @output_items[@msg_index] = completed_item
-              end
+              finish_message(status: terminal_state[:status] == 'completed' ? 'completed' : 'incomplete')
 
               # Client function handoffs complete normally. Truncated or failed
               # turns use their documented terminal event and retain any earlier
@@ -591,11 +581,35 @@ module Legion
               @seq += 1
             end
 
-            def open_message
+            def finish_message(status:)
+              return unless @msg_opened
+
+              part = { type: 'output_text', text: @full_text, annotations: [] }
+              emit('response.output_text.done', {
+                     type: 'response.output_text.done', sequence_number: next_seq,
+                     output_index: @msg_index, content_index: 0, item_id: @msg_id, text: @full_text
+                   })
+              emit('response.content_part.done', {
+                     type: 'response.content_part.done', sequence_number: next_seq,
+                     output_index: @msg_index, content_index: 0, item_id: @msg_id, part: part
+                   })
+              completed = @output_items[@msg_index].merge(status: status, content: [part])
+              emit('response.output_item.done', {
+                     type: 'response.output_item.done', sequence_number: next_seq,
+                     output_index: @msg_index, item: completed
+                   })
+              @output_items[@msg_index] = completed
+              @msg_opened = false
+            end
+
+            def open_message(phase: nil)
               return if @msg_opened
 
               @msg_index = @output_items.length
+              @msg_id = "msg_#{SecureRandom.hex(12)}"
+              @full_text = +''
               message_item = { id: @msg_id, type: 'message', role: 'assistant', content: [], status: 'in_progress' }
+              message_item[:phase] = phase if phase
               @output_items << message_item
               emit('response.output_item.added', {
                      type: 'response.output_item.added', sequence_number: next_seq,

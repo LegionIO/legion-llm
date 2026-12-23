@@ -144,6 +144,7 @@ module Legion
         #   on_tool_call_open(block_index:, tool_call:, server_tool:)
         #   on_tool_call_delta(block_index:, partial_arguments_json:)
         #   on_tool_call_close(block_index:)
+        #   on_tool_progress(block_index:, chunk:)
         #   on_server_tool_result(block_index:, tool_call_id:, result_text:)
         #   on_keep_alive
         #   on_message_delta(stop_reason:, output_tokens:)
@@ -168,11 +169,13 @@ module Legion
         # Passing initial_lane: nil raises ArgumentError.
         def initialize(emitter:, request_id:, model:, input_tokens: 0,
                        emit_thinking_blocks: nil, tool_call_buffering: nil,
-                       keep_alive_interval_ms: nil, initial_lane: nil, **)
+                       keep_alive_interval_ms: nil, initial_lane: nil, source_request_id: nil, **)
           raise ArgumentError, 'initial_lane: must be a non-nil lane Hash' if initial_lane.nil?
 
           @emitter = emitter
           @request_id = request_id
+          # A public reply ID can differ from its incoming request ID.
+          @source_request_id = source_request_id || request_id
           @model = model.to_s
           @input_tokens = input_tokens.to_i
 
@@ -249,6 +252,8 @@ module Legion
             return
           end
 
+          return emit_tool_progress(chunk: adapted.tool_progress) if adapted.tool_progress
+
           @delivery_evidence.record!(chunk: chunk, text: adapted.text)
 
           # Tool call deltas may arrive interleaved with text/thinking — the
@@ -306,6 +311,8 @@ module Legion
           close_thinking_block
           emit_terminal_tool_call(tool_call.to_h.merge(server_tool: true))
           raise StreamClosed if @closed
+
+          @open_tool_calls.fetch(tool_call.id)[:active_call] = tool_call
         end
 
         def server_tool_completed(tool_call:, **)
@@ -322,6 +329,7 @@ module Legion
           emit_terminal_tool_call(tool_call.to_h.merge(server_tool: true, result: result))
           raise StreamClosed if @closed
 
+          @open_tool_calls.fetch(tool_call.id).delete(:active_call)
           @completed_server_calls[tool_call] = true
         end
 
@@ -492,6 +500,17 @@ module Legion
         end
 
         private
+
+        def emit_tool_progress(chunk:, **)
+          raise ArgumentError, 'tool progress belongs to another request' unless chunk.request_id == @source_request_id
+
+          call = @open_tool_calls.dig(chunk.item_id, :active_call)
+          raise ArgumentError, 'tool progress requires an executing server tool' unless call
+          raise ArgumentError, 'tool progress belongs to another exchange' unless call.exchange_id == chunk.exchange_id
+
+          @emitter.on_tool_progress(block_index: @next_block_index, chunk: chunk) { @full_text }
+          @next_block_index += 1
+        end
 
         # Returns the exact five-tuple for complete internal lane hashes.
         # Opaque or partial public values retain control behavior but are never
@@ -898,7 +917,7 @@ module Legion
         # chunks only (the legacy .content/.thinking StreamChunk bridge is
         # gone — a non-canonical chunk is a contract fault, not a shape to
         # duck-type).
-        AdaptedChunk = ::Struct.new(:text, :thinking_text, :thinking_signature, :tool_calls, keyword_init: true) do
+        AdaptedChunk = ::Struct.new(:text, :thinking_text, :thinking_signature, :tool_calls, :tool_progress, keyword_init: true) do
           def initialize(**kwargs)
             kwargs[:tool_calls] ||= []
             super
@@ -938,6 +957,8 @@ module Legion
               AdaptedChunk.new(text: delta_text(chunk.delta))
             when :thinking_delta
               AdaptedChunk.new(thinking_text: delta_text(chunk.delta), thinking_signature: chunk.signature)
+            when :tool_progress
+              AdaptedChunk.new(tool_progress: chunk)
             when :tool_call_delta
               tc = chunk.tool_call
               return AdaptedChunk.new if tc.nil?

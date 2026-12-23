@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require 'digest/sha2'
 require 'securerandom'
 require 'legion/logging/helper'
 require 'legion/extensions/llm'
@@ -236,6 +237,7 @@ module Legion
                      index: block_index,
                      delta: { type: 'text_delta', text: text }
                    })
+              @progress_digest&.update(text)
             end
 
             def on_text_close(block_index:)
@@ -304,6 +306,19 @@ module Legion
               # block silently, but terminate a published partial call.
               @waiting_blocks.delete(block_index)
               incomplete_tool_error if @open_tool_index == block_index
+            end
+
+            def progress_digest(**)
+              @progress_digest&.hexdigest
+            end
+
+            def on_tool_progress(block_index:, chunk:, **)
+              # Messages replays plain status blocks together with the answer.
+              # Start from the existing preamble and retain only its digest.
+              @progress_digest ||= Digest::SHA256.new.update(block_given? ? yield : '')
+              on_text_open(block_index: block_index)
+              on_text_delta(block_index: block_index, text: chunk.delta)
+              on_text_close(block_index: block_index)
             end
 
             def on_server_tool_result(block_index:, tool_call_id:, result_text:, error: nil)
@@ -417,7 +432,7 @@ module Legion
             return nil if canonical_chunk.nil?
 
             case canonical_chunk.type
-            when :text_delta
+            when :text_delta, :tool_progress
               {
                 type:  'content_block_delta',
                 index: canonical_chunk.block_index || 0,

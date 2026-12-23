@@ -5,6 +5,7 @@ require 'legion/llm/api/anthropic/reply'
 require 'legion/llm/api/client_translators/openai_responses'
 require 'legion/llm/api/openai/reply'
 require 'legion/llm/api/response_delivery'
+require 'legion/llm/api/stream_assembler'
 
 RSpec.describe Legion::LLM::Inference::Steps::HumanTurn do
   let(:gaia) { Module.new }
@@ -668,6 +669,61 @@ RSpec.describe Legion::LLM::Inference::Steps::HumanTurn do
       )
       expect(journal.replay_state(conversation_id: key).entries.size).to eq(2)
       contexts.clear
+    end
+
+    it 'scopes tool history to the same principal, issuer, tenant, project and conversation as the replay journal' do
+      principal = owner.merge(issuer: 'issuer', tenant_id: 'tenant', project: 'project')
+      scope = build_executor(principal: principal).send(:tool_conversation_scope)
+      expect(scope).to match(/\A[a-f0-9]{64}\z/)
+      expect(build_executor(principal: principal.merge(identity: 'renamed')).send(:tool_conversation_scope)).to eq(scope)
+      %i[principal_id issuer tenant_id project].each do |key|
+        expect(build_executor(principal: principal.merge(key => 'other')).send(:tool_conversation_scope)).not_to eq(scope)
+      end
+      expect(build_executor(principal: principal, conversation: 'another').send(:tool_conversation_scope)).not_to eq(scope)
+    end
+
+    def streamed_tool_reply(narration:, **)
+      stream = +''
+      canonical = Legion::Extensions::Llm::Canonical
+      emitter = Legion::LLM::API::ClientTranslators::OpenAIResponses.new.events_emitter(stream, request_id: 'wire', model: 'fixture')
+      assembler = Legion::LLM::API::StreamAssembler.new(emitter: emitter, request_id: 'wire', model: 'fixture', initial_lane: { id: 'fixture' })
+      call = canonical::ToolCall.build(id: 'lookup', name: 'fixture_lookup', source: :registry, exchange_id: 'exchange', metadata: { mcp_server_label: 'legion' })
+      assembler.provider_round_started(client_tools: [])
+      assembler.push(canonical::Chunk.text_delta(request_id: 'wire', delta: narration)) unless narration.empty?
+      assembler.server_tool_started(tool_call: call)
+      %w[started completed].each do |update|
+        assembler.push(canonical::Chunk.tool_progress(request_id: 'wire', tool_call_id: call.id, exchange_id: call.exchange_id, delta: update))
+      end
+      completed = call.with_result(result: 'internal result', status: :success)
+      assembler.server_tool_completed(tool_call: completed)
+      assembler.provider_round_started(client_tools: [])
+      assembler.push(canonical::Chunk.text_delta(request_id: 'wire', delta: answer[:content]))
+      assembler.push(canonical::Chunk.done(request_id: 'wire', stop_reason: :end_turn))
+      assembler.finalize(Legion::LLM::Inference::Response.build(
+                           request_id: 'wire', conversation_id: thread_id, message: answer, tools: [completed],
+                           stop: { reason: :end_turn }, tokens: { input: 1, output: 2 }, routing: { model: 'fixture' }
+                         ))
+      expect(assembler).to be_reply_rendered
+      expect(assembler.safe_replay_snapshot[:emitted_text]).to eq(narration + answer[:content])
+      Legion::JSON.load(stream.lines.grep(/\Adata: \{/).last.delete_prefix('data: ')).fetch(:response).fetch(:output)
+    end
+
+    ['', 'Checking…'].each do |narration|
+      it "keeps verified turns across MCP progress and excludes tool text, preamble=#{!narration.empty?}" do
+        delivered_stream(narration: narration)
+        output = streamed_tool_reply(narration: narration)
+        expect(output.map { |item| item[:id] }).to all(be_a(String))
+        expect(output.count { |item| item[:phase] == 'commentary' }).to eq(narration.empty? ? 2 : 3)
+        altered = output.last.merge(content: [{ type: 'output_text', text: 'Altered reply' }])
+        [output, [*output[0...-1], altered], output[0...-1]].each do |history|
+          input = [message, *history, follow_up]
+          body = { input: input, request_id: 'next', conversation: thread_id }
+          marker = described_class.origin(body: body, env: {}, current: follow_up, conversation: thread_id)
+          _, translated = Legion::LLM::API::ClientTranslators::OpenAIResponses.new.build_system_and_messages(input: input)
+          build_executor(messages: translated, metadata: marker).step_human_turn
+        end
+        expect(contexts).to eq([[message, answer], [], []])
+      end
     end
 
     it 'locates an exact narrated answer before a completed call when the journal has no tool rows' do

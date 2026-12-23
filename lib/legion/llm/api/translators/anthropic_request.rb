@@ -59,6 +59,8 @@ module Legion
             return [{ role: :assistant, content: content }] if content.is_a?(String)
             return [{ role: :assistant, content: content.to_s }] unless content.is_a?(Array)
 
+            separator = "\n\n"
+            pending = nil
             text_parts = []
             tool_calls = []
 
@@ -66,6 +68,13 @@ module Legion
               bs = block.respond_to?(:transform_keys) ? block.transform_keys(&:to_sym) : block
               type = (bs[:type] || '').to_s
               case type
+              when 'server_tool_use'
+                pending = bs[:id] && [bs[:id], text_parts.size]
+              when 'server_tool_result'
+                # Progress blocks already carry their own whitespace. Keep
+                # the legacy separator for all other assistant histories.
+                separator = '' if pending && pending.first == bs[:id] && text_parts.size > pending.last
+                pending = nil
               when 'text'
                 text_parts << bs[:text].to_s
               when 'tool_use'
@@ -73,7 +82,7 @@ module Legion
               end
             end
 
-            msg = { role: :assistant, content: text_parts.join("\n\n") }
+            msg = { role: :assistant, content: text_parts.join(separator) }
             msg[:tool_calls] = tool_calls if tool_calls.any?
             [msg]
           end

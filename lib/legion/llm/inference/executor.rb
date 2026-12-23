@@ -1,11 +1,13 @@
 # frozen_string_literal: true
 
 require 'concurrent'
+require 'digest'
 require 'faraday'
 
 require_relative '../publisher_identity'
 require_relative '../tools/special'
 require_relative '../tools/mcp_execution'
+require 'legion/llm/tools/progress'
 require 'legion/llm/inference/background'
 require 'legion/llm/inference/executor/failure_accounting'
 require 'legion/llm/inference/steps/human_turn'
@@ -584,18 +586,24 @@ module Legion
           )
         end
 
-        def dispatch_native_tool_call(tool_call, round)
+        def dispatch_native_tool_call(tool_call, round, batch: nil, &stream)
+          previous_scope = ::Thread.current[:legion_current_tool_scope]
+          previous_batch = ::Thread.current[:legion_current_tool_batch]
+          ::Thread.current[:legion_current_tool_scope] = tool_conversation_scope
+          ::Thread.current[:legion_current_tool_batch] = batch
           normalized_call = normalize_native_tool_call(tool_call)
           source = find_tool_source(normalized_call[:name])
           log.debug "[llm][executor] action=dispatch_native_tool_call round=#{round} tool=#{normalized_call[:name]} source_type=#{source[:type]}"
-          emit_tool_call_event(normalized_call, round, source: source, metadata: Tools::MCPExecution.metadata_for(source))
+          started = emit_tool_call_event(normalized_call, round, source: source, metadata: Legion::LLM::Tools::MCPExecution.metadata_for(source))
           tool_exchange_id = Tracing.exchange_id
-          result = Tools::MCPExecution.dispatch(
-            tool_call:   normalized_call,
-            source:      source,
-            definition:  native_dispatch_tools[normalized_call[:name].to_sym],
-            exchange_id: tool_exchange_id
-          )
+          result = Legion::LLM::Tools::Progress.during(request: @request, tool_call: started, stream: stream) do
+            Legion::LLM::Tools::MCPExecution.dispatch(
+              tool_call:   normalized_call,
+              source:      source,
+              definition:  native_dispatch_tools[normalized_call[:name].to_sym],
+              exchange_id: tool_exchange_id
+            )
+          end
           record_tool_execution(tool_call_id: normalized_call[:id], tool_name: normalized_call[:name],
                                 arguments: normalized_call[:arguments], source: source, result: result,
                                 exchange_id: tool_exchange_id)
@@ -618,10 +626,34 @@ module Legion
           )
           result
         ensure
+          ::Thread.current[:legion_current_tool_scope] = previous_scope
+          ::Thread.current[:legion_current_tool_batch] = previous_batch
           Thread.current[:legion_current_tool_call_id] = nil
           Thread.current[:legion_current_tool_name] = nil
           Thread.current[:legion_current_tool_started_at] = nil
           Thread.current[:legion_current_tool_history_index] = nil
+        end
+
+        # A runner can scope short-lived results to this principal and chat.
+        # Never accept the scope from the model or put caller details on the wire.
+        def tool_conversation_scope
+          return if @request.conversation_id.to_s.empty? || metering_capture_privacy_blocked?
+
+          caller = @request.caller
+          return unless caller.is_a?(Hash)
+
+          principal = caller[:requested_by]
+          return unless principal.is_a?(Hash)
+          return if Legion::LLM::PublisherIdentity.generic_requested_by?(principal)
+
+          key = Legion::LLM::Inference::Conversation.history_key(request: @request)
+          return Digest::SHA256.hexdigest(Legion::JSON.dump([key.scope, key.public_id])).freeze if key.is_a?(Legion::LLM::Inference::Conversation::HistoryKey)
+
+          identity = extract_rbac_caller_id
+          return if identity.to_s.empty? || identity.to_s == 'anonymous'
+
+          scope = [caller[:tenant_id], principal[:tenant_id], principal[:type], principal[:principal_id], identity, @request.conversation_id]
+          Digest::SHA256.hexdigest(Legion::JSON.dump(scope)).freeze
         end
 
         # G3: the tool loop carries Canonical::ToolCall — the dispatcher is a
@@ -792,6 +824,7 @@ module Legion
               arguments: tc_args, round: round, started_at: started_at
             )
           end
+          typed_call
         end
 
         def emit_tool_result_event(tool_result)

@@ -1,5 +1,15 @@
 # Legion LLM Changelog
 
+## [0.16.86] - 2026-12-23
+
+### Fixed
+- Carry an owner-scoped GAIA clarification only when it matches the selected question for this conversation and advisory. Keep existing fixed prompts available.
+- Restore the canonical server tool progress stream for Plexus across Messages, Responses and Chat Completions. A progress update is tied to the executing tool and never changes the final reply or usage accounting.
+- Keep verified dialogue available after replaying progress updates. Separate the final answer from reviewer status text and preserve issuer, project and tenant boundaries.
+- Mount transcription, translation and speech at their documented audio routes. Keep the older repeated path segments available.
+- List available inference lanes with the same policy and capability checks as the router. Scope Plexus history by caller and conversation and share comparison state only within one provider reply.
+- Require lex-llm 0.8.14 or newer for canonical progress chunks.
+
 ## [0.16.85] - 2026-12-22
 
 ### Fixed

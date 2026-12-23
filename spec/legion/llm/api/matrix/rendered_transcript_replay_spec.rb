@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative 'matrix_helper'
+require 'legion/llm/api/anthropic/messages'
 require 'legion/llm/api/native/helpers'
 require 'legion/llm/api/native/inference'
 require 'legion/llm/api/namespaces/native/inference'
@@ -67,6 +68,7 @@ RSpec.describe 'Exact replay of a delivered server tool transcript' do
     caller = double('verified request', to_caller_hash: { requested_by: owner })
     allow(Legion::Identity::Request).to receive(:from_env).and_return(caller)
     payload = { model: MatrixHelper::FAKE_MODEL, messages: messages, conversation_id: thread_id, history_mode: 'replay', stream: stream }
+    payload[:max_tokens] = 128 if path == '/v1/messages'
     payload.merge!(in_reply_to: in_reply_to, request_id: request_id).compact!
     callbacks = []
     env = Rack::MockRequest.env_for(
@@ -109,6 +111,55 @@ RSpec.describe 'Exact replay of a delivered server tool transcript' do
   def exchange(**)
     render(messages: [first], scenario: :server_tool_legion).tap do |text, _|
       expect(text).to include('echo:ping', 'tool result observed: ping')
+    end
+  end
+
+  %i[namespaces legacy].each do |tree|
+    context "with #{tree} Messages tool updates" do
+      let(:path) { '/v1/messages' }
+      let(:stream) { true }
+      let(:app) do
+        next MatrixHelper.app_class if tree == :namespaces
+
+        Class.new(Sinatra::Base) do
+          set :host_authorization, permitted: :any
+          register Legion::LLM::API::Native::Helpers
+          register Legion::LLM::API::Anthropic::Messages
+        end
+      end
+
+      before do
+        allow(MatrixHelper::FakeLegionEcho).to receive(:call).and_wrap_original do |original, **args|
+          Legion::LLM::Tools::Progress.report(message: "Checking sources\n")
+          Legion::LLM::Tools::Progress.report(message: "Review complete\n")
+          original.call(**args)
+        end
+      end
+
+      def assistant_text(bytes:, **)
+        blocks = []
+        MatrixHelper.parse_sse(bytes).each do |event, payload|
+          case event
+          when 'content_block_start' then blocks[payload[:index]] = payload.fetch(:content_block).dup
+          when 'content_block_delta'
+            blocks.fetch(payload[:index])[:text] += payload.dig(:delta, :text) if payload.dig(:delta, :type) == 'text_delta'
+          end
+        end
+        blocks
+      end
+
+      [true, false].each do |exact|
+        it "retains only a verified question and answer after progress blocks, exact=#{exact}" do
+          blocks, finish = render(messages: [first], scenario: :server_tool_legion)
+          finish.call
+          expect(blocks.map { |item| item[:type] }).to eq(%w[server_tool_use text text server_tool_result text])
+          blocks[1][:text] = 'Edited status' unless exact
+          follow_up(text: blocks)
+          expect(observed).to eq(exact ? [first[:content], second[:content]] : [first[:content]])
+          expect(dialogue).to eq(exact ? [[], displayed_pair] : [[]])
+          expect(MatrixHelper::FakeLegionEcho).to have_received(:call).once
+        end
+      end
     end
   end
 

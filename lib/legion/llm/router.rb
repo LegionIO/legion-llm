@@ -137,6 +137,12 @@ module Legion
         selection_for(current_inventory)
       end
 
+      # Inspect one live generation with the same checks as lane selection.
+      # No ranking, lease or attempt is needed to list the candidates.
+      def candidate_evaluations(**)
+        evaluate_snapshot(snapshot: current_inventory, model_pin: @model_pin)
+      end
+
       # Read-only eligibility probe: reuse selection's axes and soft-hint fallback
       # without ranking, consuming an attempt, or reporting an expected rejection.
       def lane_available?(**)
