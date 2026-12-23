@@ -523,7 +523,7 @@ module Legion
             if origin.history
               # A rendered server call can follow its message on the wire
               # even though the journal stores generated tool rounds first.
-              server_answer = tail unless state.latest_pair
+              server_answer = tail if !state.latest_pair || answer[:displayed_signature]
               messages = @request.messages.reverse_each.lazy.drop(1).with_index.take_while { |_, index| parent || server_answer || index <= tail }.select do |message, _|
                 %i[user assistant].include?(message.role) && !message.tool_call_id && Array(message.tool_calls).empty?
               end
@@ -635,14 +635,12 @@ module Legion
             return false unless wire && text.end_with?(answer)
             return true if wire == "wire:#{Digest::SHA256.hexdigest(text)}"
 
-            # Some stored histories separate the two visible text blocks
-            # with a blank line. Verify both original pieces independently.
-            first = rows[-index - 4]
-            return false unless first.is_a?(Hash) && first[:role] == :assistant && Array(first[:tool_calls]).any?
-            return false unless position >= 3 && first[:id] == entries[position - 3][:message_id] && entries[position - 3][:origin] == :generated
+            # Remove only the stored block separator at the exact answer
+            # boundary. Every displayed byte still has to match the receipt.
+            boundary = "\n\n#{answer}"
+            return false unless text.end_with?(boundary)
 
-            narration = first[:content]
-            narration.is_a?(String) && text == "#{narration}\n\n#{answer}" && wire == "wire:#{Digest::SHA256.hexdigest(narration + answer)}"
+            wire == "wire:#{Digest::SHA256.hexdigest(text.delete_suffix(boundary) + answer)}"
           end
 
           # A client can echo narration or annotated text as a distinct

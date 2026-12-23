@@ -2,6 +2,7 @@
 
 require 'spec_helper'
 require 'legion/llm/api/anthropic/reply'
+require 'legion/llm/api/client_translators/openai_responses'
 require 'legion/llm/api/openai/reply'
 require 'legion/llm/api/response_delivery'
 
@@ -651,6 +652,53 @@ RSpec.describe Legion::LLM::Inference::Steps::HumanTurn do
         build_executor(metadata: marker, messages: [message, *canonical, follow_up]).step_human_turn
       end
       expect(contexts).to eq([[message, answer], [message, answer], [message, answer], []])
+    end
+
+    def delivered_stream(narration:, **)
+      executor = build_executor
+      executor.step_human_turn
+      key = journal.history_key(request: executor.request)
+      terminal = Legion::Extensions::Llm::Canonical::Message.build(**answer)
+      stored = journal.ingest_turn(conversation_id: key, messages: executor.request.messages, generated_messages: [], assistant_message: terminal)
+      journal.record_rendered_reply(
+        conversation_id: key, generation: stored.fetch(:generation), prompt_id: stored.fetch(:request_messages).last.fetch(:id),
+        message_id: stored.fetch(:assistant_message).fetch(:id),
+        answer_digest: Legion::LLM::Inference::Conversation::ReplayState.signature(message: terminal),
+        displayed_signature: "wire:#{Digest::SHA256.hexdigest(narration + terminal.text)}"
+      )
+      expect(journal.replay_state(conversation_id: key).entries.size).to eq(2)
+      contexts.clear
+    end
+
+    it 'locates an exact narrated answer before a completed call when the journal has no tool rows' do
+      narration = 'Checking…'
+      delivered_stream(narration: narration)
+      call = { type: 'mcp_call', id: 'call-a', name: 'fixture_lookup', server_label: 'legion', arguments: '{}', output: 'internal result', status: 'completed' }
+      [narration, 'Changed…'].each do |prefix|
+        replay = answer.merge(type: 'message', content: [{ type: 'output_text', text: prefix + answer[:content], annotations: [] }])
+        input = [message, replay, call, follow_up]
+        body = { input: input, request_id: 'second', conversation: thread_id }
+        marker = described_class.origin(body: body, env: {}, current: follow_up, conversation: thread_id)
+        _, translated = Legion::LLM::API::ClientTranslators::OpenAIResponses.new.build_system_and_messages(input: input)
+        build_executor(messages: translated, metadata: marker).step_human_turn
+      end
+      expect(contexts).to eq([[message, answer], []])
+    end
+
+    [1, 2, 3].each do |width|
+      it "checks the exact stored separator and prior answer on a delta, separator bytes=#{width}" do
+        separator = "\n" * width
+        narration = 'Checking…'
+        delivered_stream(narration: narration)
+        copy = answer.merge(content: narration + separator + answer[:content])
+        later = { role: :assistant, content: 'Later answer.' }
+        remember(messages: [message, copy, follow_up], response: later)
+        delta = build_executor(messages: [{ role: :user, content: 'Next?' }], history_mode: :delta, body: { request_id: 'third' })
+        delta.send(:step_context_load)
+        delta.step_human_turn
+        expected = separator == "\n\n" ? [message, answer, follow_up, later] : [follow_up, later]
+        expect(contexts).to eq([expected])
+      end
     end
 
     it 'rejects client-imported assistants even when text matches the journal' do

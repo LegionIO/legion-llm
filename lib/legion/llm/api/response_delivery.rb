@@ -26,7 +26,7 @@ module Legion
             # An ordinary reply can reach the reader without applying an
             # advisory. Both checks share one rendering and one Rack finish.
             target = executor.rendered_reply_target(plain: true) if render && response_id.is_a?(String) && !response_id.strip.empty?
-            text = render.call if target
+            text = target ? render.call : nil
             receipt = target ? executor.delivery_receipt { text } : executor.delivery_receipt(&render)
             return unless receipt || (target && text.is_a?(String))
 
