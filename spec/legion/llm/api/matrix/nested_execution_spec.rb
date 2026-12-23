@@ -5,6 +5,15 @@ require_relative 'matrix_helper'
 RSpec.describe Legion::LLM::Inference::Executor, 'nested inference context' do
   let(:keys) { %i[legion_llm_in_pipeline legion_log_request_id legion_log_conv_id legion_log_exchange_id legion_log_chain_id] }
 
+  around do |example|
+    original = execution_context
+    begin
+      example.run
+    ensure
+      original.each { |key, value| Thread.current[key] = value }
+    end
+  end
+
   before do
     MatrixHelper.configure_for_fake!
     MatrixHelper.register_legion_tool!
@@ -55,7 +64,6 @@ RSpec.describe Legion::LLM::Inference::Executor, 'nested inference context' do
   end
 
   it 'keeps the enclosing scope across preflight, both streaming entry points and a non-streaming fallback' do
-    original = execution_context
     Thread.current[:legion_llm_in_pipeline] = true
     Thread.current[:legion_log_request_id] = 'outer'
     Thread.current[:legion_log_chain_id] = 'workflow'
@@ -76,13 +84,10 @@ RSpec.describe Legion::LLM::Inference::Executor, 'nested inference context' do
       described_class.new(tool_request).call_stream
       expect(execution_context).to eq(outer)
     end
-  ensure
-    original.each { |key, value| Thread.current[key] = value }
   end
 
   %i[call call_stream call_responses stream_preflight!].each do |method|
     it "restores the caller after a rejected #{method}" do
-      original = execution_context
       keys.each { |key| Thread.current[key] = key == :legion_llm_in_pipeline ? true : "outer-#{key}" }
       outer = execution_context
       child = described_class.new(tool_request(model: 'missing-fixture', stream: %i[call_stream stream_preflight!].include?(method)))
@@ -91,8 +96,6 @@ RSpec.describe Legion::LLM::Inference::Executor, 'nested inference context' do
       expect { child.public_send(method) { |part| frames << part } }.to raise_error(Legion::LLM::Errors::RoutingRejected)
       expect(frames).to be_empty
       expect(execution_context).to eq(outer)
-    ensure
-      original.each { |key, value| Thread.current[key] = value }
     end
   end
 end
