@@ -83,10 +83,11 @@ module Legion
             # The baseline, history and optional guidance all occupy context.
             # Keep this projection separate from caller-owned input and audit.
             @cached_injected_system = Legion::LLM::Inference::EnrichmentInjector.inject(
-              system: @request.system, enrichments: @enrichments, gaia_prompt: @gaia_projection&.fetch(:content)
+              system: @request.system, enrichments: @enrichments, gaia_prompt: @gaia_projection&.dig(:content) || @gaia_handoff&.profile
             )
             @gaia_injected_system = @cached_injected_system if @gaia_projection
-            routed = @request.with(system: @cached_injected_system, tools: @request.tools_disabled? ? [] : @request.tools)
+            messages = @human_identity || @gaia_handoff ? gaia_turn_messages(messages: @request.messages) : @request.messages
+            routed = @request.with(system: @cached_injected_system, messages: messages, tools: @request.tools_disabled? ? [] : @request.tools)
             @router = Legion::LLM::Router.new(request: routed, operation: operation, body_model: body_model, caller_system: @request.system)
             log.debug "[llm][executor] action=ssot_router_built operation=#{operation} " \
                       "output_tokens=#{@router.required_output_tokens}"

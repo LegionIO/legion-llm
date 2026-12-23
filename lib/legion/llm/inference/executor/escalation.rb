@@ -327,7 +327,6 @@ module Legion
             result = execute_native_tool_loop
             merge_response_offering_metadata(result.metadata) if result.respond_to?(:metadata)
             @raw_response = result
-            @tool_loop_messages = @last_tool_loop_messages if @last_tool_loop_messages
           end
 
           def record_provider_response

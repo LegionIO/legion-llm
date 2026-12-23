@@ -493,6 +493,32 @@ RSpec.describe Legion::LLM::Context::Curator do
   # --- async curation does not block caller ---
 
   describe 'stored curation records' do
+    it 'stores a changed source or projection once and allows the policy to change back' do
+      history = Legion::LLM::Inference::Conversation
+      source = history.append(conversation_id, role: :tool, content: 'a' * 500)
+      generation = history.read_snapshot(conversation_id: conversation_id).generation
+      store = lambda do |row|
+        projection = curator.distill_tool_result(row)
+        curator.send(:store_curated, curated_messages: [projection], generation: generation)
+      end
+      config = Legion::Settings[:llm][:context_curation]
+      [12, 12, 24, 24, 12, 12].each do |limit|
+        config[:tool_preview_chars] = limit
+        expect(store.call(source)).to be(true)
+      end
+      changed = source.merge(content: "#{'a' * 499}b")
+      history.replace(conversation_id, [changed])
+      2.times { expect(store.call(changed)).to be(true) }
+      rows = history.raw_messages(conversation_id)
+      summaries = rows.filter_map { |row| Legion::JSON.load(row[:content]) if row[:source_id] == source[:id] }
+      expect(summaries.size).to eq(4)
+      expect(summaries.first[:content]).not_to eq(summaries[1][:content])
+      expect(summaries[2]).to eq(summaries.first)
+      expect(summaries.last[:content]).to eq(summaries.first[:content])
+      expect(summaries.last[:original_hash]).not_to eq(summaries.first[:original_hash])
+      expect(rows.count { |row| row[:curation_marker] }).to eq(4)
+    end
+
     it 'stores a marker when a curation pass does not modify any messages' do
       snapshot = Legion::LLM::Inference::Conversation.with_history_snapshot(conversation_id: conversation_id, create: true) { |view| view }
       curator.send(:store_curated, curated_messages: [{ role: :user, content: 'short message' }],
@@ -618,6 +644,29 @@ RSpec.describe Legion::LLM::Context::Curator do
     after do
       expect(Legion::LLM::Inference::Background.shutdown).to be true
       Legion::LLM::Inference::Background.start
+    end
+
+    it 'distills all earlier turns when the preserved turn ends with a tool continuation' do
+      Legion::Settings[:llm][:context_curation][:preserve_recent_turns] = 1
+      history = Legion::LLM::Inference::Conversation
+      tools = 3.times.map do |i|
+        history.append(conversation_id, role: :user, content: "question #{i}")
+        history.append(conversation_id, role: :tool, content: "long tool result #{i} " * 30)
+      end
+      history.append(conversation_id, role: :assistant, content: 'complete')
+      generation = history.with_history_snapshot(conversation_id: conversation_id, &:generation)
+      expect(curator.curate_turn(turn_messages: [tools.last], assistant_response: 'complete', generation: generation)).to be(true)
+      expect(Legion::LLM::Inference::Background.shutdown).to be(true)
+      prior = history.raw_messages(conversation_id).filter_map { |row| row[:source_id] }
+      expect(prior).to eq(tools.first(2).map { |row| row[:id] })
+
+      Legion::LLM::Inference::Background.start
+      next_turn = history.append(conversation_id, role: :user, content: 'One more question.')
+      expect(curator.curate_turn(turn_messages: [next_turn], assistant_response: nil, generation: generation)).to be(true)
+      expect(Legion::LLM::Inference::Background.shutdown).to be(true)
+
+      summaries = history.raw_messages(conversation_id).filter_map { |row| row[:source_id] }
+      expect(summaries).to eq(tools.map { |row| row[:id] })
     end
 
     it 'submits work to the async pool without blocking' do

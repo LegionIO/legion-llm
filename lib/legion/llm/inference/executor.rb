@@ -1221,14 +1221,15 @@ module Legion
               role: :assistant, content: response_text,
               provider: @resolved_provider, model: @resolved_model,
               input_tokens: tokens.respond_to?(:input_tokens) ? tokens.input_tokens : nil,
-              output_tokens: tokens.respond_to?(:output_tokens) ? tokens.output_tokens : nil,
-              tool_calls: tool_loop_final_tool_calls
+              output_tokens: tokens.respond_to?(:output_tokens) ? tokens.output_tokens : nil
             )
           end
+          client_calls = pending_client_calls
           receipt = Legion::LLM::Inference::Conversation.ingest_turn(
             conversation_id: conv_id, messages: @request.messages, history_mode: @request.history_mode,
             protected_context: @protected_conversation_context,
-            client_calls: pending_client_calls, client_results: @client_results,
+            turn_context: gaia_context_for_history(pending: !client_calls.nil?),
+            client_calls: client_calls, client_results: @client_results,
             generated_messages: context_store_generated_messages, assistant_message: assistant,
             task_id: @request.respond_to?(:task_id) ? @request.task_id : nil
           )
@@ -1265,24 +1266,10 @@ module Legion
           )
         end
 
-        # Preserve the existing native-loop selection; journal only stored rows.
+        # Both loops append complete call/result pairs to the prepared input.
+        # The final assistant reply is persisted separately by step_context_store.
         def context_store_generated_messages
-          return [] unless @tool_loop_messages
-
-          @tool_loop_messages[@request.messages.size...-1] || []
-        end
-
-        # The owner projects final tool calls to the existing stored Hash shape.
-        def tool_loop_final_tool_calls
-          return nil if @tool_loop_messages.nil? || @tool_loop_messages.empty?
-
-          last = @tool_loop_messages.last
-          return nil unless last.is_a?(Legion::Extensions::Llm::Canonical::Message) && last.role.to_s == 'assistant'
-
-          tool_calls = last.tool_calls
-          return nil unless tool_calls && !tool_calls.empty?
-
-          tool_calls
+          @generated_tool_messages || []
         end
 
         def trigger_async_curation(conversation_id:, turn_messages:, assistant_response:, generation:)
@@ -1359,12 +1346,12 @@ module Legion
         end
 
         def gaia_guidance_dispatched?
-          @gaia_rendered && @gaia_projection && @gaia_injected_system && @cached_injected_system.equal?(@gaia_injected_system)
+          @gaia_rendered && @gaia_projection && @cached_injected_system.equal?(@gaia_injected_system)
         end
 
         def finalize_context_accounting
           tokens = @context_accounting[:tokens]
-          tokens[:request_message_estimated_tokens] = ContextAccounting.estimate_message_tokens(@request.messages)
+          tokens[:request_message_estimated_tokens] = ContextAccounting.estimate_message_tokens(@request.messages) + @gaia_turn_tokens.to_i
 
           final_estimate =
             tokens[:request_message_estimated_tokens].to_i +

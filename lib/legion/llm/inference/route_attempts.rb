@@ -466,13 +466,17 @@ module Legion
           # SSOT dispatch boundary: every SSOT message is canonical before it
           # reaches either dispatch branch (direct callable or fleet wire).
           canonical_messages = Legion::LLM::Inference::Request.canonicalize_messages(messages)
+          canonical_messages = gaia_turn_messages(messages: canonical_messages) if @human_identity || @gaia_handoff
           folded = fold_system_into_messages(messages: canonical_messages, system: system_text)
           enforce_projected_context!(messages: folded, options: options)
-          # Only the final canonical system message can establish that the
-          # selected text reached this attempt, never a budget preview.
+          # A budget preview, echoed user text or historical note cannot
+          # establish that this attempt carried the selected projection.
           if @gaia_projection
-            @gaia_rendered = folded.first&.role == :system && system_text.include?(@gaia_projection[:content]) &&
-                             folded.first.text.include?(@gaia_projection[:content])
+            profile = @gaia_projection[:content]
+            block = @gaia_projection[:turn_block]
+            user = folded.reverse_each.find { |row| row.role == :user } if block
+            @gaia_rendered = (!profile || (folded.first&.role == :system && system_text.include?(profile) && folded.first.text.include?(profile))) &&
+                             (!block || (user&.content.is_a?(Array) && user.content.last.equal?(block)))
             # A later tool round can lose permission to use the guidance, but
             # its input still contains results from this protected round.
             @protected_conversation_context = true if @gaia_rendered

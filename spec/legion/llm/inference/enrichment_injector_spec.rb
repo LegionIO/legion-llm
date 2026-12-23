@@ -30,6 +30,60 @@ RSpec.describe Legion::LLM::Inference::EnrichmentInjector do
       expect(described_class.gaia_projection(advisory: advice, identity: 'person-a', conversation_id: 'chat-1')).to be_nil
     end
 
+    it 'separates the standing profile, scoped turn notes and their attribution before rendering' do
+      selected = {
+        context_key: 'project', adjustment_ids: %w[profile note preference stale wrong],
+        adjustments: [{ adjustment_id: 'profile', field: 'system_prompt', lifetime: :profile },
+                      { adjustment_id: 'note', field: 'context', lifetime: 'turn' },
+                      { adjustment_id: 'preference', field: 'partner_priority', lifetime: :turn },
+                      { adjustment_id: 'stale', field: 'context', lifetime: :turn, scope: 'other' },
+                      { adjustment_id: 'wrong', field: 'context', lifetime: :unsupported }]
+      }
+      advisory = {
+        advisory_id: 'advice', selected: selected, system_prompt: 'General profile.',
+        partner_directives: [{ id: 'preference', text: 'Try the previous reader.' }],
+        partner_context_items: [{ id: 'note', text: 'A new field was added.' }, { id: 'stale', text: 'Old task.' }, { id: 'wrong', text: 'Unsafe assumption.' }]
+      }
+      result = described_class.gaia_projection(advisory: advisory, identity: 'owner', conversation_id: 'thread', context_key: 'project')
+      expect(result[:content]).to eq('General profile.')
+      expect(result[:turn_block]).to be_a(Legion::Extensions::Llm::Canonical::ContentBlock)
+      expect(result[:turn_block].text).to include('GAIA', 'this user turn only', 'Try the previous reader.', 'A new field was added.')
+      expect(result[:turn_block].text).not_to include('General profile.', 'Old task.', 'Unsafe assumption.')
+      expect(result[:replay_block]).to eq(result[:turn_block])
+      expect(result[:turn_adjustment_ids]).to eq(%w[preference note])
+      expect(result[:adjustment_ids]).to eq(%w[profile preference note])
+
+      selected[:adjustments][1][:replayable] = false
+      result = described_class.gaia_projection(advisory: advisory, identity: 'owner', conversation_id: 'thread', context_key: 'project')
+      expect(result[:turn_block].text).to include('A new field was added.')
+      expect(result[:replay_block].text).not_to include('A new field was added.')
+      expect(result[:turn_adjustment_ids]).to eq(['preference'])
+      expect(result[:adjustment_ids]).to eq(%w[profile preference note])
+    end
+
+    it 'credits an active trace only for its exact rendered, selected context item and excludes it from history' do
+      item = { adjustment_id: 'note', trace_id: 'shown', source: :mind, field: 'context', kind: 'trace', scope: 'project', lifetime: :turn, replayable: false }
+      source = { type: :trace, source_id: 'shown', source: :memory, field: :context, adjustment_id: 'note' }
+      selected = {
+        context_key: 'project', adjustment_ids: %w[note blank fact],
+        adjustments: [item, item.merge(adjustment_id: 'blank', trace_id: 'unused'),
+                      { adjustment_id: 'fact', source: :mind, field: 'context', kind: 'fact', scope: 'project', lifetime: :turn }],
+        sources: [source, source.dup, source.merge(source_id: 'other'), source.merge(source_id: 'unused', adjustment_id: 'blank')],
+        trace_ids: %w[shown unused other]
+      }
+      advisory = { advisory_id: 'advice', selected: selected,
+                   partner_context_items: [{ id: 'note', kind: 'trace', text: 'An older reader accepted the field.' },
+                                           { id: 'blank', kind: 'trace', text: ' ' }, { id: 'fact', kind: 'fact', text: 'Version two is current.' }] }
+      result = described_class.gaia_projection(advisory: advisory, identity: 'owner', conversation_id: 'thread', context_key: 'project')
+      expect(result[:trace_ids]).to eq(['shown'])
+      expect(result[:adjustment_ids]).to eq(%w[note fact])
+      expect(result[:turn_block].text).to include('An older reader accepted the field.')
+      expect(result[:replay_block].text).not_to include('An older reader accepted the field.')
+      expect(result[:turn_adjustment_ids]).to eq(['fact'])
+      selected[:trace_ids] = %w[unused other]
+      expect(described_class.gaia_projection(advisory: advisory, identity: 'owner', conversation_id: 'thread', context_key: 'project')[:trace_ids]).to be_empty
+    end
+
     context 'with a reviewed learning question' do
       let(:scope) { { identity: 'owner', conversation_id: 'chat-1', context_key: 'project' } }
       let(:line) { '¿Cuándo sería útil revisar el inventario?' }
@@ -56,6 +110,22 @@ RSpec.describe Legion::LLM::Inference::EnrichmentInjector do
         expect(result[:content].lines.last).to eq(line)
         expect(result[:adjustment_ids]).to be_empty
         expect(described_class.gaia_projection(advisory: advice, **scope)).to be_nil
+      end
+
+      it 'leaves an approved question out of the replayable turn context and its evidence IDs' do
+        selection[:lifetime] = :turn
+        advice[:selected][:adjustments] << { adjustment_id: 'topic', field: :context, lifetime: :turn, scope: 'project' }
+        advice[:selected][:adjustment_ids] << 'topic'
+        advice[:partner_context_items] << { id: 'topic', text: 'This is an inventory review.' }
+        journal = stub_const('Legion::Gaia::ResponseAttribution', Module.new)
+        allow(journal).to receive(:inquiry_selected?).and_return(true)
+        result = described_class.gaia_projection(advisory: advice, plain_text: true, **scope)
+        expect(result[:content]).to be_nil
+        expect(result[:turn_block].text).to include('This is an inventory review.', line)
+        expect(result[:replay_block].text).to include('This is an inventory review.')
+        expect(result[:replay_block].text).not_to include(line, 'exact sentence')
+        expect(result[:turn_adjustment_ids]).to eq(['topic'])
+        expect(result[:adjustment_ids]).to eq(['topic'])
       end
 
       it 'does not accept text from an older host, a stale proposal or an ordinary context item' do

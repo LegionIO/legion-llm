@@ -15,6 +15,7 @@ module Legion
 
           def step_gaia_advisory
             @gaia_advisory_reference = nil
+            @gaia_handoff = nil
             @gaia_projection = nil
             @gaia_injected_system = nil
             @gaia_rendered = false
@@ -28,6 +29,11 @@ module Legion
             unless defined?(Legion::Gaia.started?) && defined?(Legion::Gaia.advise) && Legion::Gaia.started?
               log_step_debug(:gaia_advisory, :skipped, reason: :gaia_unavailable)
               @warnings << 'GAIA unavailable for pre-request shaping'
+              return
+            end
+
+            if @client_results
+              @gaia_handoff = gaia_pending_handoff
               return
             end
 
@@ -85,7 +91,8 @@ module Legion
               :gaia_advisory,
               :complete,
               advisory_types:    classify_advisory_types(advisory).join(','),
-              has_system_prompt: !@gaia_projection.nil?,
+              has_system_prompt: !@gaia_projection&.dig(:content).nil?,
+              has_turn_context:  !@gaia_projection&.dig(:turn_block).nil?,
               has_routing_hint:  advisory.key?(:routing_hint)
             )
           rescue IOError, SystemCallError, RuntimeError, EncodingError => e
@@ -123,6 +130,130 @@ module Legion
           end
 
           private
+
+          # The host matched the returned client call IDs. Require the still
+          # pending prompt, unaltered earlier rounds and the original owner's
+          # current proposal too. A tool return never admits a new observation.
+          def gaia_pending_handoff(**)
+            return unless @client_results && Legion::Settings[:llm][:gaia][:advisory_enabled] == true
+            return unless defined?(Legion::Gaia.advisory_current?) && Legion::Gaia.started?
+
+            conversation = Legion::LLM::Inference::Conversation
+            handoff = conversation.pending_turn_context(conversation_id: conversation.history_key(request: @request),
+                                                        messages: @request.messages, client_results: @client_results)
+            return unless handoff
+
+            reference = handoff.reference
+            return unless reference[:conversation_id] == @request.conversation_id
+            return unless reference[:identity] == @request.caller.dig(:requested_by, :principal_id)
+            return unless Legion::Gaia.advisory_current?(**reference.except(:adjustment_ids)) == true
+
+            handoff
+          rescue IOError, SystemCallError, RuntimeError => e
+            handle_exception(e, level: :warn, operation: 'llm.pipeline.steps.gaia_advisory.handoff')
+            nil
+          end
+
+          # Routing and every submission project the original canonical rows.
+          # The caller, replay signatures and the learning input all keep the
+          # exact human text. Tool rounds append to that same unmodified input.
+          def gaia_turn_messages(messages:, **)
+            @gaia_turn_tokens = 0
+            prompt = @gaia_handoff ? @request.messages.fetch(@client_results.fetch(:prompt_index)) : @human_message
+            return messages unless prompt && (@gaia_handoff || prompt.equal?(@request.messages.last))
+
+            current = @gaia_handoff ? @gaia_handoff.block : @gaia_projection&.dig(:turn_block)
+            prior = gaia_replayed_turns
+            return messages unless current || prior.any?
+
+            anchor = messages.rindex { |message| message.role == :user }
+            return messages unless anchor && same_gaia_input?(row: messages[anchor], original: prompt)
+
+            projected = messages.dup
+            if prior.any?
+              # Dispatch may trim a prefix, drop assistant or tool rows and
+              # add a cache marker. Match the surviving user suffix, checking
+              # the complete canonical row, never just a text or client ID.
+              inputs = @request.messages.each_index.select { |index| @request.messages[index].role == :user }
+              projected.each_index.reverse_each do |index|
+                row = messages[index]
+                next unless row.role == :user
+
+                original_index = inputs.pop
+                block = prior[original_index]
+                next unless block && index < anchor
+
+                original = @request.messages.fetch(original_index)
+                next unless same_gaia_input?(row: row, original: original)
+
+                projected[index] = gaia_annotated_message(message: row, block: block)
+              end
+            end
+            projected[anchor] = gaia_annotated_message(message: messages[anchor], block: current) if current
+            projected
+          end
+
+          def same_gaia_input?(row:, original:, **)
+            row.equal?(original) || (row.cache_control && row.with(cache_control: nil) == original)
+          end
+
+          def gaia_annotated_message(message:, block:, **)
+            content = message.content
+            content = Legion::Extensions::Llm::Canonical::ContentBlock.text(content) if content.is_a?(String)
+            annotated = message.with(content: [*Array(content), block])
+            accounting = Legion::LLM::Inference::ContextAccounting
+            @gaia_turn_tokens += accounting.estimate_text_tokens(annotated.text) - accounting.estimate_text_tokens(message.text)
+            annotated
+          end
+
+          # Historical blocks are optional, owner-authorized and live only on
+          # the original replayed user row. Never flatten one into the system
+          # transcript used by delta clients or count it as a new adjustment.
+          def gaia_replayed_turns(**)
+            return {} unless @request.history_mode == :replay && @request.messages.length > 1
+            return {} unless Legion::Settings[:llm][:gaia][:advisory_enabled] == true
+            # Optional GAIA hosts predating turn-scoped guidance cannot
+            # reauthorize a past projection.
+            return {} unless defined?(Legion::Gaia::Advisory.turn_contexts) && Legion::Gaia.started?
+
+            scope = @gaia_handoff&.reference
+            owner = scope ? scope[:identity] : @human_identity
+            context = scope ? scope[:context_key] : @human_observation[:context_key]
+            exchange = scope ? scope[:exchange_id] : @human_exchange_id
+            return {} unless context && (scope || @human_conversation_id == @request.conversation_id)
+
+            messages = scope ? @request.messages.take(@client_results.fetch(:prompt_index) + 1) : @request.messages
+            current = scope ? scope[:advisory_id] : @gaia_advisory_reference&.dig(:advisory_id)
+            conversation = Legion::LLM::Inference::Conversation
+            key = conversation.history_key(request: @request)
+            # Fetch a single owner view only after an exact delivered pair
+            # matches. The next submission always gets a fresh decision.
+            authorized = nil
+            conversation.turn_contexts(conversation_id: key, messages: messages, history_mode: @request.history_mode) do |reference|
+              next false unless reference[:identity] == owner && reference[:context_key] == context
+              next false unless reference[:conversation_id] == @request.conversation_id && reference[:exchange_id] != exchange
+
+              authorized ||= Legion::Gaia::Advisory.turn_contexts(identity: owner, conversation_id: @request.conversation_id,
+                                                                  context_key: context, current_advisory_id: current)
+              authorized[reference[:advisory_id]] == reference.slice(:exchange_id, :adjustment_ids)
+            end
+          rescue IOError, SystemCallError, RuntimeError => e
+            handle_exception(e, level: :warn, operation: 'llm.pipeline.steps.gaia_advisory.replay')
+            {}
+          end
+
+          def gaia_context_for_history(pending:, **)
+            block = @gaia_projection&.dig(:replay_block)
+            profile = @gaia_projection&.dig(:content) if pending
+            prompt = @gaia_projection&.dig(:visible_prompt)
+            profile = nil if prompt && profile&.include?(prompt[:text])
+            return unless (block || profile) && gaia_guidance_dispatched? && (pending || completed_human_response?)
+            return unless @human_message.equal?(@request.messages.last) && @human_conversation_id == @request.conversation_id
+
+            reference = @gaia_advisory_reference.merge(identity: @human_identity, conversation_id: @human_conversation_id,
+                                                       exchange_id: @human_exchange_id, adjustment_ids: Array(@gaia_projection[:turn_adjustment_ids]))
+            Legion::LLM::Inference::Conversation::TurnContext.new(block: block, reference: reference, profile: profile)
+          end
 
           def request_gaia_advice
             caller = @request.caller

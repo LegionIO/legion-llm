@@ -225,10 +225,77 @@ module Legion
             answer if answer && answer[:delivered_prompt_id] == prompt[:message_id]
           end
 
+          # A trimmed replay can align a repeated question to its first
+          # occurrence. Only the delivered answer identifies the right one.
+          def replayed_prompts(messages:, **)
+            signatures = messages.map { |message| self.class.signature(message: message) }
+            aligned = align(signatures: signatures, messages: messages).to_h
+            answers = {}
+            prompt = nil
+            messages.each_with_index do |message, index|
+              if message.role == :user
+                prompt = index
+              elsif prompt && message.role == :assistant && Array(message.tool_calls).empty?
+                answers[prompt] = aligned[index]
+              end
+            end
+
+            occurrences = {}
+            answers.each do |index, position|
+              next unless position
+
+              answer = entries.fetch(position)
+              next unless active_answer(entry: answer).equal?(answer)
+
+              id = answer.fetch(:delivered_prompt_id)
+              signature = signatures.fetch(index)
+              next unless binding_for(message_id: id)[:signature] == signature
+
+              (occurrences[[signature, answer[:signature]]] ||= {})[id] = index
+            end
+
+            # One copy of an identical pair cannot establish which of
+            # several distinct turns contributed the accompanying guidance.
+            counts = {}
+            occurrences.each_with_object({}) do |((question, answer), matched), result|
+              positions = @signature_positions.fetch(question)
+              if positions.size > 1
+                counts[question] ||= positions.filter_map do |index|
+                  binding_for(message_id: entries[index][:delivered_answer_id])&.fetch(:signature)
+                end.tally
+                next unless counts[question][answer] == matched.size
+              end
+              result.merge!(matched)
+            end
+          end
+
           # The next ingest replaces this snapshot and expires the wire
           # reference. This link never grants GAIA adjustment credit.
           def delivered_reply?(response_id:, **)
             @response_digest && @response_digest == Digest::SHA256.hexdigest(response_id)
+          end
+
+          # HumanTurn verifies the issued action and its result IDs. Before
+          # reusing any context, also verify every earlier round in this turn
+          # with the same signature chain used when committing the handoff.
+          def pending_results?(messages:, client_results:, **)
+            return false unless client_handoff && !client_handoff.key?(:results)
+            return false unless client_results.is_a?(Hash) && client_results[:prior].equal?(client_handoff)
+
+            count = client_results[:count]
+            return false unless count.is_a?(Integer) && count.positive? && count < messages.length
+
+            action = messages[-count - 1]
+            return false unless action.equal?(client_results[:action]) && action.role == :assistant
+
+            results = messages.last(count)
+            return false unless results.all? { |message| message.role == :tool }
+            return false unless Array(action.tool_calls).map(&:id).tally == results.map(&:tool_call_id).tally
+
+            digest = handoff_digest(size: messages.size, results: client_results) do |index|
+              self.class.signature(message: messages.fetch(index))
+            end
+            !digest.nil?
           end
 
           # Preserve the canonical message and its signature. A completed
@@ -382,19 +449,27 @@ module Legion
               return { prompt_id: input.last.fetch(:message_id).dup.freeze, prefix: prefix, calls: calls }.freeze
             end
 
-            # Reuse the canonical signatures already computed by ingest.
-            # Replacing any earlier call or result invalidates the chain.
-            action = input.size - results.fetch(:count) - 1
-            digest = Digest::SHA256.new
-            (results.fetch(:prompt_index)...action).each { |index| digest.update(input[index].fetch(:signature)) }
-            return unless digest.hexdigest == client_handoff[:prefix]
-
-            (action...input.size).each { |index| digest.update(input[index].fetch(:signature)) }
-            complete = digest.hexdigest.freeze
-            return if client_handoff[:results] && client_handoff[:results] != complete
+            complete = handoff_digest(size: input.size, results: results) { |index| input.fetch(index).fetch(:signature) }
+            return unless complete
             return client_handoff.merge(results: complete).freeze unless calls
 
             { prompt_id: client_handoff.fetch(:prompt_id), prefix: complete, calls: calls }.freeze
+          end
+
+          def handoff_digest(size:, results:)
+            action = size - results.fetch(:count) - 1
+            prompt = results[:prompt_index]
+            return unless prompt.is_a?(Integer) && prompt.between?(0, action - 1)
+
+            digest = Digest::SHA256.new
+            (prompt...action).each { |index| digest.update(yield(index)) }
+            return unless digest.hexdigest == client_handoff[:prefix]
+
+            (action...size).each { |index| digest.update(yield(index)) }
+            complete = digest.hexdigest.freeze
+            return if client_handoff[:results] && client_handoff[:results] != complete
+
+            complete
           end
 
           # A fully replayed prompt inserts its new answer before the previous

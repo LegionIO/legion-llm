@@ -427,7 +427,7 @@ module Legion
             return unless prompt_index && @request.messages[prompt_index].text == origin.prompt.call
             return if Legion::LLM::Inference::Conversation.tombstoned?(conversation_id: key, item_ids: [prior[:prompt_id]], snapshot: state)
 
-            @client_results = { prior: prior, count: count, prompt_index: prompt_index }.freeze
+            @client_results = { prior: prior, count: count, prompt_index: prompt_index, action: action }.freeze
             nil
           end
 

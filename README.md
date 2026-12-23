@@ -831,6 +831,40 @@ rechecks the final messages, tool definitions and output reservation against
 the selected context limit. Use `tool_choice: { mode: :none }` to omit optional
 tools. The same setting works on the native inference endpoint.
 
+### Which GAIA guidance belongs to this turn?
+
+GAIA provides two types of context. A standing profile goes into the system
+prompt. When the partner bond qualifies, `|gaia:active|` marks this section.
+It can describe how the person works with GAIA in LegionIO and
+include supported long-term preferences. Current task advice goes into a
+separate canonical text block on a copy of the admitted user message at
+dispatch. The original user text and tool transcript stay unchanged.
+
+For example, a preference for short answers can stay in the profile across
+a conversation. A request to compare rollback options can add a check to
+that one turn. The next question about an unrelated subject does not
+receive a new rollback instruction.
+
+The proxy binds that block to the original prompt and a verified delivery.
+On a full replay, a still-authorized note can appear at the same historical
+position. It receives no second credit. A pending client tool handoff must
+match the corresponding request, tool calls and results before it can
+continue the original work. Replayed notes never create human observations,
+tool calls or replies. A one-time prompt to ask a question is excluded from
+historical replay.
+
+If Curator removes or rewrites the original turn, the proxy drops the linked
+note. An ambiguous replay, deleted turn or withdrawn source cannot supply the
+note. For a delta client that omits the turn, the proxy does not promote its
+note into a system-level conversation summary. Conversation bindings are
+in memory. A restart can restore GAIA's supported facts without restoring
+an old provider transcript.
+
+Keeping variable advice after the stable prefix helps prompt caching.
+Provider, model, prior context, tool definitions and rewritten history still
+affect prefix reuse. The router counts the rendered guidance against the
+input budget before provider dispatch.
+
 ### Provider usage and retries
 
 The client receives the terminal provider's usage. Prompt audits and metering

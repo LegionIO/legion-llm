@@ -16,7 +16,10 @@ module Legion
 
           def native_dispatch_options
             withdrawn = @gaia_advisory_reference && !gaia_guidance_current?
+            withdrawn ||= @gaia_handoff && !gaia_pending_handoff.equal?(@gaia_handoff)
             if withdrawn
+              @gaia_handoff = nil
+              @gaia_turn_tokens = 0
               @gaia_advisory_reference = nil
               @gaia_projection = nil
               @gaia_injected_system = nil

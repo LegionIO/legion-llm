@@ -1,5 +1,15 @@
 # Legion LLM Changelog
 
+## [0.16.89] - 2026-12-23
+
+### Changed
+- Separate the conversation's GAIA profile from guidance for one admitted turn. Carry the turn note on a canonical dispatch copy through retries and correlated tools. Preserve the original request and attribute delivery only for guidance that reached the provider.
+- Link a historical note to its original conversation entry. Withhold it after removal, replacement, loss of authorization or ambiguous replay. Keep notes out of client-authored text, tool records and public history.
+
+### Fixed
+- Allow earlier turns to be curated when the configured recent window preserves only the current turn.
+- Preserve each completed server tool call and its result together in conversation history. Streaming and synchronous retries retain one copy, and the next turn can use that result without running the tool again.
+
 ## [0.16.88] - 2026-12-23
 
 ### Fixed

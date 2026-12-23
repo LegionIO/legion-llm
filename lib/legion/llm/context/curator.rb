@@ -38,27 +38,12 @@ module Legion
               next
             end
 
-            # Determine where the current turn starts in the full message list.
-            current_turn_start = if current_turn_count.positive? && all_messages.size > current_turn_count
-                                   all_messages.size - current_turn_count
-                                 else
-                                   0
-                                 end
-
-            # Respect preserve_recent_turns: don't distill tool results from the
-            # last N turns so the model retains full context of recent work.
-            # The current turn is always excluded (it's the most recent). We need
-            # to additionally preserve (preserve_recent_turns - 1) prior turns.
+            # Count complete user turns in the snapshot seen by this worker.
+            # A replay can append only a tool result or a regenerated answer.
+            # Neither starts another turn or changes the preservation window.
             preserve_turns = Legion::Settings[:llm][:context_curation][:preserve_recent_turns].to_i
             preserve_turns = 1 unless preserve_turns.positive?
-            preserve_prior = [preserve_turns - 1, 0].max
-
-            # Find the split point among messages before the current turn.
-            # Messages from split_idx onward are preserved (no distillation).
-            pre_current = all_messages[0...current_turn_start]
-            split_idx = find_preserve_split(pre_current, preserve_prior)
-
-            older = all_messages[0...split_idx]
+            older = all_messages.take(find_preserve_split(all_messages, preserve_turns))
 
             curated = older.map { |msg| curate_message(msg, assistant_response) }
             next if older.any? && !store_curated(curated_messages: curated, generation: generation)
@@ -81,7 +66,13 @@ module Legion
         def curated_messages(raw_messages:, **)
           return nil unless Legion::Settings[:llm][:context_curation][:enabled]
 
-          load_curated(raw_messages: raw_messages)
+          projection = load_curated(raw_messages: raw_messages)
+          if projection
+            Legion::LLM::Inference::Conversation.prune_turn_contexts!(
+              conversation_id: @conversation_id, source: raw_messages, retained: projection
+            )
+          end
+          projection
         end
 
         # Prepare an exact archive submission before the owner installs its intent.

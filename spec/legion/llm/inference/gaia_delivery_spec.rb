@@ -115,6 +115,284 @@ RSpec.describe Legion::LLM::Inference::Executor, 'GAIA provider handoff', :ssot_
     )
   end
 
+  context 'with a stable profile and real-time guidance' do
+    before do
+      selected[:adjustments].first[:lifetime] = :profile
+      selected[:adjustments][1][:lifetime] = :turn
+      selected[:adjustments][2][:lifetime] = :turn
+    end
+
+    it 'keeps the system stable and appends one canonical note without rewriting the submitted text' do
+      response = executor.call
+      system = provider_messages.first.first
+      user = provider_messages.first.last
+      expect(system.text).to include('Baseline.', 'Partner system guidance.', 'Caller system.', 'Keep the original instruction.')
+      expect(system.text).not_to include('Lead with the highest risk.', 'The current task is a review.')
+      expect(user.role).to eq(:user)
+      expect(user.id).to eq(request.messages.last.id)
+      expect(user.content).to all(be_a(Legion::Extensions::Llm::Canonical::ContentBlock))
+      expect(user.content.map(&:text).size).to eq(2)
+      expect(user.content.first.text).to eq(terminal[:content])
+      expect(user.content.last.text).to include('GAIA', 'this user turn only', 'Lead with the highest risk.', 'The current task is a review.')
+      expect(user.content.last.text).not_to include('Partner system guidance.', 'person-a', 'project-a')
+      expect(request.messages.last.content).to eq(terminal[:content])
+      expect(Legion::Gaia).to have_received(:observe_turn).once.with(hash_including(content: terminal[:content]))
+      expect(executor.delivery_receipt.dig(:applied, :adjustment_ids)).to eq(%w[prompt preference context])
+      expect([response.enrichments, response.audit, response.timeline].inspect).not_to include('Lead with the highest risk.')
+    end
+
+    it 'preserves structured text parts and does not issue turn credit during streaming preflight' do
+      parts = [{ type: 'text', text: 'Please review ' }, { type: 'text', text: 'the proposed change.' }]
+      current = Legion::Extensions::Llm::Canonical::Message.build(role: :user, content: parts)
+      stream = described_class.new(request.with(stream: true, messages: [current]))
+      stream.stream_preflight!
+      expect(provider_messages).to be_empty
+      expect(stream.delivery_receipt).to be_nil
+      stream.call_stream { |_chunk| nil }
+      blocks = provider_messages.first.last.content
+      expect(blocks.first(2)).to eq(current.content)
+      expect(blocks.length).to eq(3)
+      expect(blocks.last.text).to include('Lead with the highest risk.')
+      expect(current.text).to eq(terminal[:content])
+      expect(stream.delivery_receipt.dig(:applied, :adjustment_ids)).to eq(%w[prompt preference context])
+      expect(Legion::Gaia).to have_received(:observe_turn).once
+    end
+
+    it 'can deliver a turn-only recommendation without creating a system message' do
+      Legion::Settings[:llm][:system_baseline] = nil
+      advice.delete(:system_prompt)
+      run = described_class.new(request.with(system: nil, messages: [request.messages.last], conversation_id: SecureRandom.uuid))
+      run.call
+      expect(provider_messages.first.map(&:role)).to eq([:user])
+      expect(provider_messages.first.last.content.last.text).to include('Lead with the highest risk.')
+      expect(run.delivery_receipt.dig(:applied, :adjustment_ids)).to eq(%w[preference context])
+      expect(run.delivery_receipt.dig(:applied, :trace_ids)).to be_empty
+    end
+
+    it 'withholds credit if the active note is lost after selection' do
+      allow(executor).to receive(:fold_system_into_messages).and_wrap_original do |original, **args|
+        folded = original.call(**args)
+        [*folded.take(folded.length - 1), request.messages.last]
+      end
+      executor.call
+      expect(provider_messages.first.last.text).to eq(terminal[:content])
+      expect(executor.delivery_receipt).to be_nil
+    end
+
+    it 'respects withdrawal after preflight and still dispatches the original human request' do
+      stream = described_class.new(request.with(stream: true))
+      stream.stream_preflight!
+      allow(Legion::Gaia).to receive(:advisory_current?).and_return(false)
+      stream.call_stream { |_chunk| nil }
+      expect(provider_messages.first.last.content).to eq(terminal[:content])
+      expect(provider_messages.first.first.text).not_to include('Partner system guidance.')
+      expect(stream.delivery_receipt).to be_nil
+    end
+
+    it 'reserves the projected canonical input before enforcing caller token caps' do
+      advice[:partner_directives].first[:text] = 'Review this change. ' * 100
+      run = described_class.new(request.with(extra: { max_input_tokens: 200 }))
+      expect { run.call }.to raise_error(Legion::LLM::TokenBudgetExceeded, /max_input_tokens/)
+      expect(provider_messages).to be_empty
+    end
+
+    context 'with no offering large enough for the per-turn note' do
+      let(:context_size) { 4096 }
+
+      it 'counts the note during SSoT selection and never dispatches it' do
+        advice[:partner_directives].first[:text] = 'Check the previous reader. ' * 1_000
+        expect { executor.call }.to raise_error(Legion::LLM::Errors::RoutingRejected)
+        expect(provider_messages).to be_empty
+        expect(executor.delivery_receipt).to be_nil
+      end
+    end
+
+    it 'keeps the same user note in a tool follow-up while leaving the call and result adjacent' do
+      tool = Class.new do
+        def self.call(**) = { status: :success, result: 'Tool result' }
+      end
+      definition = { name: 'lookup', description: 'Look up a fixture', parameters: { type: 'object', properties: {} },
+                     source: { type: :registry, tool_class: tool } }
+      first = native_dispatch_result(content: '', tool_calls: [{ id: 'lookup-one', name: 'lookup', arguments: {} }])
+      allow(self).to receive(:provider_response).and_return(first, native_dispatch_result(content: 'Final answer.'))
+      run = described_class.new(request.with(conversation_id: SecureRandom.uuid, tools: [definition], tool_choice: { mode: :auto }))
+      run.call
+      expect(provider_messages.size).to eq(2)
+      expect(provider_messages.last.last(2).map(&:role)).to eq(%i[assistant tool])
+      expect(provider_messages.last.last.tool_call_id).to eq(provider_messages.last[-2].tool_calls.first.id)
+      expect(provider_messages.last.select { |row| row.role == :user }).to eq([provider_messages.first.last])
+      expect(provider_messages.last.map(&:text).join.scan('Lead with the highest risk.').size).to eq(1)
+      expect(Legion::Gaia).to have_received(:observe_turn).once
+      expect(Legion::Gaia).to have_received(:advise).once
+      expect(run.delivery_receipt.dig(:applied, :adjustment_ids)).to eq(%w[prompt preference context])
+    end
+
+    context 'when a client returns results for a pending tool call' do
+      let(:thread) { SecureRandom.uuid }
+      let(:client_tool) { Legion::LLM::Types::ToolDefinition.build(name: 'check_reader', source: { type: :client, executable: true }) }
+
+      def client_round(messages:, call_id: nil, stream: false, **)
+        body = { conversation_id: thread, messages: messages, request_id: 'submitted' }
+        origin = Legion::LLM::Inference::Steps::HumanTurn.origin(body: body, env: {}, current: messages.last)
+        input = Legion::LLM::Inference::Request.build(
+          messages: messages, conversation_id: thread, system: 'Original.', caller: caller_data,
+          metadata: origin.merge(client_tool_passthrough: true), tools: [client_tool], tokens: { max: 64 }, stream: stream
+        )
+        calls = call_id ? [{ id: call_id, name: 'check_reader', arguments: {}, source: :client, status: :pending }] : []
+        allow(self).to receive(:provider_response).and_return(native_dispatch_result(content: call_id ? '' : 'Done.', tool_calls: calls))
+        run = described_class.new(input)
+        if stream
+          run.stream_preflight!
+          yield if block_given?
+          run.call_stream { |_chunk| nil }
+        else
+          run.call
+        end
+        expect(run.delivery_receipt).to be_nil
+        return unless call_id
+
+        [*messages, { role: :assistant, content: '', tool_calls: [calls.first.slice(:id, :name, :arguments)] },
+         { role: :tool, tool_call_id: call_id, content: "Reader result #{call_id}" }]
+      end
+
+      before do
+        selected[:adjustments].first[:conversation_id] = thread
+        allow(Legion::Gaia).to receive(:advisory_current?).with(advisory_id: 'advice-a', identity: 'person-a', conversation_id: thread,
+                                                                exchange_id: 'submitted', context_key: 'project-a').and_return(true)
+      end
+
+      it 'keeps one current profile and turn note through exactly matched tool rounds without observing tool results' do
+        first = client_round(messages: [terminal], call_id: 'one')
+        second = client_round(messages: first, call_id: 'two')
+        client_round(messages: second)
+        expect(provider_messages.map { |rows| rows.take(2).map(&:text) }.uniq.size).to eq(1)
+        expect(provider_messages.last.first.text).to include('Partner system guidance.')
+        expect(provider_messages.last[1].text).to include('Lead with the highest risk.')
+        expect(provider_messages.last.map(&:role)).to eq(%i[system user assistant tool assistant tool])
+        expect(Legion::Gaia).to have_received(:observe_turn).once
+        expect(Legion::Gaia).to have_received(:advise).once
+        expect(Legion::Gaia).not_to have_received(:observe_from_pipeline)
+        client_round(messages: second)
+        expect(provider_messages.last.map(&:text).join).not_to include('Partner system guidance.', 'Lead with the highest risk.')
+      end
+
+      it 'withholds the prior projection when an intermediate result changes' do
+        first = client_round(messages: [terminal], call_id: 'one')
+        second = client_round(messages: first, call_id: 'two')
+        second[2] = second[2].merge(content: 'Edited first result')
+        client_round(messages: second)
+        expect(provider_messages.last.map(&:text).join).not_to include('Partner system guidance.', 'Lead with the highest risk.')
+        expect(Legion::Gaia).to have_received(:observe_turn).once
+      end
+
+      it 'rechecks pending context after streaming preflight' do
+        first = client_round(messages: [terminal], call_id: 'one')
+        client_round(messages: first, stream: true) { allow(Legion::Gaia).to receive(:advisory_current?).and_return(false) }
+        expect(provider_messages.last.map(&:text).join).not_to include('Partner system guidance.', 'Lead with the highest risk.')
+        expect(Legion::Gaia).to have_received(:observe_turn).once
+      end
+    end
+
+    context 'with a later request in the same conversation' do
+      let(:thread) { SecureRandom.uuid }
+      let(:authority) { stub_const('Legion::Gaia::Advisory', Module.new) }
+      let(:approved) { { 'advice-a' => { exchange_id: 'first', adjustment_ids: %w[preference context] } } }
+      let(:request) { message_request(messages: [terminal], id: 'first') }
+      let(:question) { { role: 'user', content: 'How do we confirm that?' } }
+      let(:replay) { [terminal, { role: 'assistant', content: 'A visible answer.' }, question] }
+
+      def message_request(messages:, id:, history_mode: :replay, **)
+        body = { request_id: id, conversation_id: thread, messages: messages }
+        admission = Legion::LLM::Inference::Steps::HumanTurn.origin(body: body, env: {}, current: messages.last)
+        Legion::LLM::Inference::Request.build(messages: messages, conversation_id: thread, history_mode: history_mode, system: 'Caller system.',
+                                              caller: caller_data, metadata: admission, tokens: { max: 64 }, tools: [], tool_choice: { mode: :none })
+      end
+
+      def deliver_answer(run:, **)
+        answer = run.call.message.fetch(:content)
+        target = run.rendered_reply_target(plain: true)
+        signature = Legion::LLM::Inference::Conversation::ReplayState.legacy_signature(attributes: { role: :assistant, content: answer })
+        Legion::LLM::Inference::Conversation.record_rendered_reply(**target, answer_digest: signature)
+      end
+
+      before do
+        selected[:adjustments].first[:conversation_id] = thread
+        allow(Legion::Gaia).to receive(:advisory_current?).with(advisory_id: 'advice-a', identity: 'person-a', conversation_id: thread,
+                                                                exchange_id: 'first', context_key: 'project-a').and_return(true)
+        allow(authority).to receive(:turn_contexts).and_return(approved)
+        deliver_answer(run: executor)
+        allow(Legion::Gaia).to receive(:advise).and_return({})
+      end
+
+      it 'replays the reauthorized note on its exact predecessor without recording another exposure' do
+        later = described_class.new(message_request(messages: replay, id: 'second'))
+        later.call
+        users = provider_messages.last.select { |row| row.role == :user }
+        expect(users.first.content).to eq(provider_messages.first.last.content)
+        expect(users.first.text).to include('Lead with the highest risk.')
+        expect(users.last.content).to eq(question[:content])
+        expect(later.delivery_receipt).to be_nil
+        expect(authority).to have_received(:turn_contexts).with(
+          identity: 'person-a', context_key: 'project-a', conversation_id: thread, current_advisory_id: nil
+        ).twice
+        key = Legion::LLM::Inference::Conversation.history_key(request: later.request)
+        raw = Legion::LLM::Inference::Conversation.raw_messages(key)
+        expect(raw.select { |row| row[:role] == :user }.map { |row| row[:content] }).to eq([terminal[:content], question[:content]])
+        expect(raw.inspect).not_to include('Lead with the highest risk.', 'Partner system guidance.')
+      end
+
+      it 'asks for one scoped view per pass across multiple earlier turns and rejects a replaced adjustment' do
+        allow(Legion::Gaia).to receive(:advise).and_return(advice.merge(advisory_id: 'advice-b'))
+        allow(Legion::Gaia).to receive(:advisory_current?).with(advisory_id: 'advice-b', identity: 'person-a', conversation_id: thread,
+                                                                exchange_id: 'second', context_key: 'project-a').and_return(true)
+        deliver_answer(run: described_class.new(message_request(messages: replay, id: 'second')))
+        allow(Legion::Gaia).to receive(:advise).and_return({})
+        approved['advice-b'] = { exchange_id: 'second', adjustment_ids: %w[preference changed] }
+        current = { role: 'user', content: 'Which tool should we use?' }
+        messages = [*replay, replay.fetch(1), current]
+        described_class.new(message_request(messages: messages, id: 'third')).call
+        users = provider_messages.last.select { |row| row.role == :user }
+        expect(users.first.text).to include('Lead with the highest risk.')
+        expect(users.drop(1).map(&:content)).to eq([question[:content], current[:content]])
+        expect(authority).to have_received(:turn_contexts).with(
+          identity: 'person-a', context_key: 'project-a', conversation_id: thread, current_advisory_id: nil
+        ).twice
+      end
+
+      it 'does not promote a historical block into the system for delta-only input' do
+        later = described_class.new(message_request(messages: [question], id: 'second', history_mode: :delta))
+        later.call
+        expect(provider_messages.last.first.text).to include(terminal[:content])
+        expect(provider_messages.last.map(&:text).join).not_to include('Lead with the highest risk.', 'Partner system guidance.')
+        expect(provider_messages.last.last.content).to eq(question[:content])
+        expect(later.delivery_receipt).to be_nil
+        expect(authority).not_to have_received(:turn_contexts)
+      end
+
+      it 'keeps a cache-marked earlier user occurrence separate from a repeated current question' do
+        Legion::Settings[:llm][:prompt_caching].merge!(enabled: true, cache_conversation: true)
+        prior_answer = replay.fetch(1).merge(cache_control: { type: :ephemeral })
+        later = described_class.new(message_request(messages: [terminal, prior_answer, terminal], id: 'second'))
+        later.call
+        users = provider_messages.last.select { |row| row.role == :user }
+        expect(users.first.cache_control).not_to be_nil
+        expect(users.first.content).to eq(provider_messages.first.last.content)
+        expect(users.last.content).to eq(terminal[:content])
+        expect(later.delivery_receipt).to be_nil
+      end
+
+      it 'respects historical withdrawal even between preflight and submission' do
+        later = described_class.new(message_request(messages: replay, id: 'second').with(stream: true))
+        later.stream_preflight!
+        expect(authority).to have_received(:turn_contexts).once
+        allow(authority).to receive(:turn_contexts).and_return({})
+        later.call_stream { |_chunk| nil }
+        expect(provider_messages.last.select { |row| row.role == :user }.map(&:content)).to eq([terminal[:content], question[:content]])
+        expect(later.delivery_receipt).to be_nil
+      end
+    end
+  end
+
   context 'when a selected notice would need to reach the reader' do
     let(:request) { super().with(conversation_id: SecureRandom.uuid) }
     let(:notice) { 'I can learn your working preferences. You can review or correct what I learn.' }

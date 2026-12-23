@@ -64,7 +64,7 @@ module Legion
               system:      @request.system,
               enrichments: @enrichments || {}
             )
-            ContextAccounting.estimate_message_tokens(@request.messages) +
+            ContextAccounting.estimate_message_tokens(@request.messages) + @gaia_turn_tokens.to_i +
               ContextAccounting.estimate_text_tokens(injected_system)
           end
         end

@@ -98,6 +98,7 @@ module Legion
 
         def execute_native_tool_loop
           messages, round, executed_calls = start_native_tool_loop
+          input_size = messages.size - @native_tool_progress[:generated].size
           max_rounds = Legion::Settings[:llm][:tools][:max_rounds]
 
           log.debug "[llm][executor] action=native_tool_loop.enter max_rounds=#{max_rounds} messages=#{messages.size}"
@@ -105,7 +106,7 @@ module Legion
           while round <= max_rounds
             @native_tool_loop_round = round
             result = dispatch_provider_request(capability: :chat, operation: :chat, messages: messages)
-            return incomplete_tool_result(result, messages) if incomplete_tool_stop?(result.stop_reason)
+            return result.with(tool_calls: []) if incomplete_tool_stop?(result.stop_reason)
 
             tool_calls = extract_tool_calls(result)
             if tool_calls.empty?
@@ -124,7 +125,6 @@ module Legion
             if tool_calls.empty?
               log_native_tool_loop_result(result, round, action: :exit_no_tool_calls)
               log.debug "[llm][executor] action=native_tool_loop.complete rounds=#{round} reason=no_tool_calls"
-              @last_tool_loop_messages = messages
               return result
             end
             # Split tool calls into LegionIO-executable and client-passthrough.
@@ -191,11 +191,13 @@ module Legion
             return client_passthrough_tool_loop_result(result, client_calls, round) if client_calls.any?
           end
         ensure
+          @generated_tool_messages = messages.drop(input_size) if input_size
           @native_tool_loop_round = nil
         end
 
         def execute_native_streaming_tool_loop(&)
           messages, round, executed_calls = start_native_tool_loop
+          input_size = messages.size - @native_tool_progress[:generated].size
           max_rounds = Legion::Settings[:llm][:tools][:max_rounds]
 
           log.debug "[llm][executor] action=native_streaming_tool_loop.enter max_rounds=#{max_rounds} messages=#{messages.size}"
@@ -203,7 +205,7 @@ module Legion
           while round <= max_rounds
             @native_tool_loop_round = round
             result = dispatch_tool_stream(messages: messages, &)
-            return incomplete_tool_result(result, messages) if incomplete_tool_stop?(result.stop_reason)
+            return result.with(tool_calls: []) if incomplete_tool_stop?(result.stop_reason)
 
             tool_calls = extract_tool_calls(result)
             if tool_calls.empty?
@@ -219,7 +221,6 @@ module Legion
             if tool_calls.empty?
               log_native_tool_loop_result(result, round, action: :stream_exit_no_tool_calls)
               log.debug "[llm][executor] action=native_streaming_tool_loop.complete rounds=#{round} reason=no_tool_calls"
-              @last_tool_loop_messages = messages
               return result
             end
             legion_calls, client_calls = tool_calls.partition { |tc| !client_passthrough_tool_call?(tc) }
@@ -277,6 +278,7 @@ module Legion
             return client_passthrough_tool_loop_result(result, client_calls, round) if client_calls.any?
           end
         ensure
+          @generated_tool_messages = messages.drop(input_size) if input_size
           @native_tool_loop_round = nil
         end
 
@@ -658,11 +660,6 @@ module Legion
         # including those synthesized from its text. Keep earlier receipts.
         def incomplete_tool_stop?(reason)
           %i[error max_tokens content_filter].include?(reason)
-        end
-
-        def incomplete_tool_result(result, messages)
-          @last_tool_loop_messages = messages
-          result.with(tool_calls: [])
         end
 
         # The provider accumulator can collapse two declarations under one

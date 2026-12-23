@@ -9,6 +9,7 @@ require 'legion/logging/helper'
 require 'legion/extensions/llm/canonical'
 require 'legion/llm/inference/conversation/history'
 require 'legion/llm/inference/conversation/replay_state'
+require 'legion/llm/inference/conversation/turn_context'
 
 module Legion
   module LLM
@@ -46,6 +47,7 @@ module Legion
                     row = prepared.merge(seq: next_seq(record)).freeze
                     next_messages = (record[:messages] + [row]).freeze
                     ::Thread.handle_interrupt(::Exception => :never) do
+                      record[:turn_contexts] = record[:turn_contexts].except(state.client_handoff[:prompt_id]).freeze if state.client_handoff
                       record[:messages] = next_messages
                       record[:replay_state] = next_state
                     end
@@ -93,11 +95,13 @@ module Legion
           end
 
           def ingest_turn(conversation_id:, messages:, generated_messages:, assistant_message:, task_id: nil, history_mode: :replay, protected_context: false,
-                          client_calls: nil, client_results: nil, **)
+                          client_calls: nil, client_results: nil, turn_context: nil, **)
             raise ArgumentError, 'history_mode must be :delta or :replay' unless %i[delta replay].include?(history_mode)
+            raise ArgumentError, 'Expected a TurnContext' unless turn_context.nil? || turn_context.is_a?(Legion::LLM::Inference::Conversation::TurnContext)
 
             canonical_class = Legion::Extensions::Llm::Canonical::Message
             input = validate_canonical_messages(messages, canonical_class)
+            attach_context = turn_context&.for_prompt?(conversation_id: conversation_id, message: input.last)
             generated = validate_canonical_messages(generated_messages, canonical_class)
             validate_canonical_message(assistant_message, canonical_class) if assistant_message
             input_signatures = input.map { |message| ReplayState.signature(message:) }
@@ -139,6 +143,8 @@ module Legion
                 record[:write_monitor].synchronize do # rubocop:disable Legion/Framework/MutexNestedSync -- fixed replay -> payload lock order
                   rows = assign_rows(record:, rows: new_input + new_generated)
                   next_messages = (record[:messages] + rows).freeze
+                  contexts = next_turn_contexts(record: record, handoff: next_state.client_handoff, input: input_bindings.last,
+                                                fresh: new_input.last, answer_id: prepared_assistant&.fetch(:id), context: attach_context ? turn_context : nil)
                   generated_rows = rows.drop(new_input.length)
                   receipt = {
                     request_messages:    detached(rows.take(new_input.length)),
@@ -150,7 +156,8 @@ module Legion
                   receipt[:client_prompt_id] = next_state.client_handoff[:prompt_id] if next_state.client_handoff&.key?(:results)
                   receipt.freeze
                   ::Thread.handle_interrupt(::Exception => :never) do
-                    record[:protected_context] = true if protected_context
+                    record[:protected_context] = true if protected_context || contexts.any?
+                    record[:turn_contexts] = contexts
                     record[:messages] = next_messages
                     record[:replay_state] = next_state
                   end
@@ -175,7 +182,18 @@ module Legion
               record[:write_monitor].synchronize do
                 next unless record[:generation] == generation
 
-                record[:messages] = (record[:messages] + assign_rows(record:, rows:)).freeze
+                rows = changed_curation_rows(stored: record[:messages], rows: rows)
+                if rows.empty?
+                  result = true
+                  next
+                end
+
+                next_messages = (record[:messages] + assign_rows(record:, rows:)).freeze
+                if record[:turn_contexts].any?
+                  replaced = rows.filter_map { |row| row[:source_id] if row[:role] == Legion::LLM::Inference::Conversation::CURATED_ROLE }
+                  record[:turn_contexts] = without_turn_sources(contexts: record[:turn_contexts], ids: replaced)
+                end
+                record[:messages] = next_messages
                 result = true
               end
             end
@@ -240,12 +258,15 @@ module Legion
           # Unknown IDs can start a new conversation. A user-supplied title
           # cannot tombstone a conversation or undo an actual deletion.
           def tombstone_conversation(conversation_id:, **)
-            registry.synchronize do
+            removed = registry.synchronize do
               record = conversations[conversation_id]
               return false unless record
 
               record[:deleted] = true
+              record
             end
+            removed[:write_monitor].synchronize { removed[:turn_contexts] = {}.freeze }
+            true
           end
 
           def tombstoned?(conversation_id:, item_ids: [], snapshot: nil, **)
@@ -365,6 +386,7 @@ module Legion
 
                 result = message[:__deleted__] ? message : message.merge(__deleted__: true).freeze
               end
+              record[:turn_contexts] = without_turn_sources(contexts: record[:turn_contexts], ids: [item_id]) if result
             end
             detached(result)
           end
@@ -381,7 +403,9 @@ module Legion
               current[:write_monitor].synchronize do
                 internal = current[:messages].select { |message| internal_role?(message[:role]) }
                 replacement = assign_rows(record: current, rows: rows + internal, start_seq: 1).freeze
+                contexts = retained_turn_contexts(contexts: current[:turn_contexts], source: current[:messages], retained: replacement)
                 ::Thread.handle_interrupt(::Exception => :never) do
+                  current[:turn_contexts] = contexts
                   current[:messages] = replacement
                   current[:revision] += 1
                 end
@@ -598,11 +622,38 @@ module Legion
 
           def new_record(conversation_id:, metadata:)
             {
-              conversation_id:, metadata: detached(metadata, immutable: true), messages: [].freeze,
+              conversation_id:, metadata: detached(metadata, immutable: true), messages: [].freeze, turn_contexts: {}.freeze,
               replay_state: ReplayState.new, generation: SecureRandom.uuid.freeze, revision: 0,
               write_monitor: Monitor.new, replay_mutex: Mutex.new, maintenance_mutex: Mutex.new, pending_archive: nil,
               pins: 0, pin_owners: Hash.new(0), lru_tick: next_tick, sticky_state: nil
             }
+          end
+
+          # The curator revisits older turns on each pass. Its encoded payload
+          # contains the source hash and exact summary. Compare only with the
+          # latest projection, so a changed policy can also change back.
+          def changed_curation_rows(stored:, rows:)
+            marker = rows.last
+            return rows unless marker && marker[:role] == Legion::LLM::Inference::Conversation::CURATED_ROLE && marker[:curation_marker]
+
+            pending = rows.filter_map { |row| row[:source_id] }.to_set
+            latest = {}
+            previous_marker = nil
+            stored.reverse_each do |row|
+              next unless row[:role] == Legion::LLM::Inference::Conversation::CURATED_ROLE
+
+              previous_marker ||= row[:content] if row[:curation_marker]
+              id = row[:source_id]
+              latest[id] = row[:content] if pending.delete?(id)
+              break if pending.empty? && previous_marker
+            end
+
+            changed = rows.reject do |row|
+              row[:role] == Legion::LLM::Inference::Conversation::CURATED_ROLE && row[:source_id] && latest[row[:source_id]] == row[:content]
+            end
+            return [] if changed.one? && changed.first.equal?(marker) && previous_marker == marker[:content]
+
+            changed
           end
 
           def tombstoned_rows?(record:, item_ids:, snapshot: nil, **)
@@ -905,7 +956,9 @@ module Legion
                 lease:, revision:, raw_messages: follow_on_rows + original_internals,
                 messages: follow_on_rows, owned_regular_ids: submitted.map { |row| row[:id] }, visible_only: snapshot.visible_only
               )
+              contexts = retained_turn_contexts(contexts: record[:turn_contexts], source: current_regular, retained: result_rows)
               ::Thread.handle_interrupt(::Exception => :never) do
+                record[:turn_contexts] = contexts
                 record[:messages] = result_rows
                 record[:revision] = revision
                 record[:pending_archive] = pending

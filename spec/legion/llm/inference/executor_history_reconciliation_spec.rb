@@ -164,6 +164,30 @@ RSpec.describe Legion::LLM::Inference::Executor, 'history reconciliation' do
     expect(new_tool[:content]).to eq(current.last.content)
   end
 
+  %i[call call_stream].each do |method|
+    it "retains complete server tool pairs once across #{method} and client replay" do
+      MatrixHelper.register_legion_tool!
+      user = message(role: :user, content: 'Use the echo tool.')
+      executor = executor_for(messages: [user])
+      FakeProvider.with_scenario(:server_tool_legion) do
+        method == :call ? executor.call : executor.call_stream { |_chunk| nil }
+      end
+      original = stored_messages
+      expect(original.map { |row| row[:role] }).to eq(%i[user assistant tool assistant])
+      expect(original[1][:tool_calls].map(&:id)).to eq(['call_fake_legion'])
+      expect(original[2]).to include(tool_call_id: 'call_fake_legion', name: 'fake_legion_echo', content: 'echo:ping')
+      replay = original.map do |row|
+        message(**row.slice(:role, :content, :tool_calls, :tool_call_id, :name))
+      end
+      FakeProvider.with_scenario(:text) do
+        executor_for(messages: [*replay, message(role: :user, content: 'Explain that result.')]).call
+      end
+      expect(stored_messages.first(4).map { |row| row[:id] }).to eq(original.map { |row| row[:id] })
+      expect(stored_messages.map { |row| row[:role] }).to eq(%i[user assistant tool assistant user assistant])
+      expect(stored_messages.count { |row| row[:tool_call_id] == 'call_fake_legion' }).to eq(1)
+    end
+  end
+
   it 'counts actually persisted generated intermediates when preserving the recent curation boundary' do
     oldest = tool_turn(number: 1, result: "old file line\n" * 50)
     recent = tool_turn(number: 2, result: "recent file line\n" * 50)
@@ -178,9 +202,10 @@ RSpec.describe Legion::LLM::Inference::Executor, 'history reconciliation' do
       executor_for(messages: [message(role: :user, content: 'question-3')]).call
     end
     expect(Legion::LLM::Inference::Background.shutdown).to be true
-    expect(stored_messages.size).to eq(11)
-    expect(stored_messages.last(3).map { |row| row[:role] }).to eq(%i[user assistant assistant])
-    expect(stored_messages[-2][:tool_calls].map(&:id)).to eq(['call_fake_legion'])
+    expect(stored_messages.size).to eq(12)
+    expect(stored_messages.last(4).map { |row| row[:role] }).to eq(%i[user assistant tool assistant])
+    expect(stored_messages[-3][:tool_calls].map(&:id)).to eq(['call_fake_legion'])
+    expect(stored_messages[-2]).to include(tool_call_id: 'call_fake_legion', content: 'echo:ping')
     expect(stored_messages.last[:content]).to eq('tool result observed: ping')
     expect(summarized_source_ids).to include(old_tool[:id])
     expect(summarized_source_ids).not_to include(recent_tool[:id])

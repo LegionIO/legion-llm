@@ -153,7 +153,10 @@ RSpec.describe 'Canonical server-tool continuation on provider retry', type: :re
     end
 
     it "continues with one completed tool and the newly selected output cap, stream=#{stream}" do
-      request_rounds(stream: stream)
+      conversation_id = SecureRandom.uuid
+      owner = { type: :human, identity: 'reader', principal_id: 'reader-id' }
+      allow(Legion::LLM::PublisherIdentity).to receive(:requested_by).and_return(owner)
+      request_rounds(stream: stream, headers: { 'HTTP_X_LEGION_CONVERSATION_ID' => conversation_id })
       expect(last_response.status).to eq(200)
       expect(MatrixHelper::FakeLegionEcho).to have_received(:call).once
       expect(rounds.map { |row| row.first(2) }).to eq([['primary', 64], ['primary', 64], ['secondary', 128]])
@@ -168,6 +171,23 @@ RSpec.describe 'Canonical server-tool continuation on provider retry', type: :re
       expect(replay[2].tool_calls.first.metadata).to eq(label: 'echo')
       expect(replay.last.tool_call_id).to eq(replay[2].tool_calls.first.id)
       expect(replay.last.text).to eq('echo:ping')
+
+      # The next user may send only the new question. Keep the exact pair
+      # delivered to the replacement lane, without its predecessor's signature.
+      follow_up = Legion::LLM::Inference::Request.build(
+        messages: [{ role: :user, content: 'What result did the tool return?' }], history_mode: :delta,
+        conversation_id: conversation_id, caller: { requested_by: owner }, client_model: MatrixHelper::FAKE_MODEL,
+        tokens: { max: 64 }, tool_choice: { mode: :none }
+      )
+      key = Legion::LLM::Inference::Conversation.history_key(request: follow_up)
+      stored = Legion::LLM::Inference::Conversation.messages(key)
+      expect(stored.map { |row| row[:role] }).to eq(%i[user assistant tool assistant])
+      expect(stored[1][:tool_calls].first.metadata).to eq(label: 'echo')
+      expect(stored[2]).to include(tool_call_id: replay.last.tool_call_id, content: 'echo:ping')
+
+      FakeProvider.with_scenario(:text) { Legion::LLM::Inference::Executor.new(follow_up).call }
+      expect(rounds.last.last.first.text.scan('[tool] echo:ping').size).to eq(1)
+      expect(MatrixHelper::FakeLegionEcho).to have_received(:call).once
     end
 
     context "when another lane requests the same completed call, stream=#{stream}" do
