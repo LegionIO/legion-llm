@@ -37,6 +37,7 @@ RSpec.describe 'Canonical server tool progress across client streams', type: :re
     env = Rack::MockRequest.env_for(path, method: 'POST', input: Legion::JSON.dump(payload), 'CONTENT_TYPE' => 'application/json')
     env['HTTP_X_CLIENT_REQUEST_ID'] = client_id if client_id
     env['HTTP_X_LEGION_FORMAT'] = 'canonical' if canonical
+    body = nil
     FakeProvider.with_scenario(:server_tool_legion) do
       status, _, body = MatrixHelper.app_class.call(env)
       expect(status).to eq(200)
