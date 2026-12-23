@@ -1,8 +1,10 @@
 # frozen_string_literal: true
 
 require 'net/http'
+require 'openssl'
+require 'timeout'
 require 'uri'
-require 'json'
+require 'legion/json'
 require 'securerandom'
 
 require 'legion/logging/helper'
@@ -111,10 +113,11 @@ module Legion
         end
 
         # POSTs a conversation-level inference request to the daemon REST API.
-        # Accepts a full messages array and optional tool schemas.
-        # Returns a status hash with structured inference fields on success.
+        # Pass only the declared turn fields. The bearer credential belongs to
+        # this HTTP request and must stay out of the JSON body and caller data.
         def inference(messages:, tools: [], model: nil, provider: nil, caller: nil, conversation_id: nil,
-                      request_id: nil, in_reply_to: nil, timeout: Legion::Settings[:llm][:daemon][:inference_timeout], **controls)
+                      request_id: nil, in_reply_to: nil, bearer_token: nil,
+                      timeout: Legion::Settings[:llm][:daemon][:inference_timeout], **controls)
           body = { messages: messages, tools: tools }
           body[:model]           = model           if model
           body[:provider]        = provider        if provider
@@ -126,14 +129,13 @@ module Legion
           body.merge!(fields)
           options = { timeout: timeout }
           options[:maximum_attempts] = limit if limit
-          begin
-            response = http_post('/api/llm/inference', body, **options)
-            interpret_inference_response(response)
-          rescue StandardError => e
-            handle_exception(e, level: :warn, operation: 'llm.daemon_client.inference', conversation_id: conversation_id)
-            mark_unhealthy
-            { status: :unavailable, error: e.message }
-          end
+          options[:bearer_token] = bearer_token unless bearer_token.nil?
+          response = http_post('/api/llm/inference', body, **options)
+          interpret_inference_response(response)
+        rescue IOError, SystemCallError, SocketError, Timeout::Error, OpenSSL::SSL::SSLError, Net::ProtocolError, Net::HTTPBadResponse => e
+          handle_exception(e, level: :warn, operation: 'llm.daemon_client.inference', conversation_id: conversation_id)
+          mark_unhealthy
+          { status: :unavailable, error: e.message }
         end
 
         # Translate the documented native options into wire fields only.
@@ -172,15 +174,20 @@ module Legion
         # Builds and sends a POST request with a JSON body.
         # Returns Net::HTTPResponse.
         # The optional timeout: keyword overrides the default read timeout.
-        def http_post(path, body, timeout: Legion::Settings[:llm][:daemon][:read_timeout], maximum_attempts: nil, **)
-          uri     = URI.parse("#{daemon_url}#{path}")
-          http    = Net::HTTP.new(uri.host, uri.port)
+        def http_post(path, body, timeout: Legion::Settings[:llm][:daemon][:read_timeout], bearer_token: nil, maximum_attempts: nil, **)
+          uri = URI.parse("#{daemon_url}#{path}")
+          http = if bearer_token.nil?
+                   Net::HTTP.new(uri.host, uri.port)
+                 else
+                   authenticated_http(uri: uri, bearer_token: bearer_token)
+                 end
           http.use_ssl = (uri.scheme == 'https')
           http.open_timeout = Legion::Settings[:llm][:daemon][:open_timeout]
           http.read_timeout = timeout
           request = Net::HTTP::Post.new(uri.request_uri)
           request['Content-Type'] = 'application/json'
           request['X-Legion-Max-Attempts'] = maximum_attempts.to_s if maximum_attempts
+          request['Authorization'] = "Bearer #{bearer_token}" unless bearer_token.nil?
           request.body = Legion::JSON.dump(body)
           http.request(request)
         end
@@ -216,13 +223,24 @@ module Legion
 
         # ── private helpers ────────────────────────────────────────────────
 
+        def authenticated_http(uri:, bearer_token:, **)
+          raise ArgumentError, 'Invalid daemon bearer token' unless bearer_token.is_a?(String) && bearer_token.ascii_only? && bearer_token.match?(/\A[!-~]+\z/)
+
+          host = uri.hostname
+          host = '127.0.0.1' if uri.scheme == 'http' && host == 'localhost'
+          local = uri.scheme == 'http' && %w[127.0.0.1 ::1].include?(host)
+          raise ArgumentError, 'Use HTTPS for remote daemon credentials' unless uri.scheme == 'https' || local
+
+          Net::HTTP.new(host, uri.port, nil)
+        end
+
         def fetch_daemon_url
           daemon = Legion::Settings[:llm]&.[](:daemon) || {}
           return nil if daemon[:enabled] == false
 
           daemon[:url]
         rescue StandardError => e
-          handle_exception(e, level: :warn)
+          handle_exception(e, level: :warn, operation: 'llm.daemon_client.fetch_daemon_url')
           nil
         end
 
@@ -236,9 +254,9 @@ module Legion
         def safe_parse(body)
           return {} if body.nil? || body.strip.empty?
 
-          Legion::JSON.parse(body)
+          Legion::JSON.load(body)
         rescue Legion::JSON::ParseError => e
-          handle_exception(e, level: :warn)
+          handle_exception(e, level: :warn, operation: 'llm.daemon_client.parse_response')
           {}
         end
 
@@ -290,7 +308,7 @@ module Legion
           end
         end
 
-        private_class_method :state_mutex, :fetch_daemon_url, :record_health, :safe_parse, :extract_retry_after,
+        private_class_method :state_mutex, :authenticated_http, :fetch_daemon_url, :record_health, :safe_parse, :extract_retry_after,
                              :interpret_inference_response
       end
     end

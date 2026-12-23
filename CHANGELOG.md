@@ -1,5 +1,11 @@
 # Legion LLM Changelog
 
+## [0.16.87] - 2026-12-23
+
+### Fixed
+- Send an explicitly supplied daemon inference credential in the HTTP Authorization header. Keep the credential out of the request body and conversation history. Calls without a credential continue to use the existing connection.
+- Preserve the request ID and reply reference through authenticated CLI turns. Continue to omit the optional response ID when an older daemon returns none.
+
 ## [0.16.86] - 2026-12-23
 
 ### Fixed

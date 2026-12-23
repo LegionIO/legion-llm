@@ -12,7 +12,7 @@
 <p align="center">
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg">
   <img alt="Ruby" src="https://img.shields.io/badge/ruby-3.4%2B-CC342D.svg">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.16.86-informational.svg">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.16.87-informational.svg">
   <img alt="Tests" src="https://img.shields.io/badge/tests-3200%2B%20examples%20·%200%20failures-success.svg">
   <img alt="RuboCop" src="https://img.shields.io/badge/rubocop-0%20offenses-success.svg">
 </p>
@@ -965,6 +965,12 @@ forwards `history_mode:`, `schema:` and `json_schema:`. An `idempotency_key:`
 can identify a repeated human observation. Each request still runs through
 normal dispatch and accounting. Conflicting instance or attempt options,
 raw routing overrides and stream requests raise `ArgumentError`.
+
+If the configured daemon requires a human credential, pass `bearer_token:`
+to `DaemonClient.inference`. It goes directly to that daemon in the HTTP
+Authorization header. Use HTTPS outside loopback. The option is unnecessary
+for a local daemon with authentication disabled. Use the final
+`response_id` as `in_reply_to:` on the next related human turn.
 
 ### Pending tool calls
 
