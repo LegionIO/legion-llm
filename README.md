@@ -997,9 +997,11 @@ Ruby `embed` and `embed_batch` return their usual hash or ordered array. Both
 methods and their `llm_embed` and `llm_embed_batch` helpers accept a block
 that receives the measured total, or `nil` when the count is unknown.
 
-For a tool-free request, use `tool_choice: { mode: :none }`. A provider
-that still requests an action cannot trigger a tool, a retry or a follow-up
-submission. An explicit named tool remains distinct from a requirement to
+For a tool-free request, use `tool_choice: { mode: :none }`. The request skips
+trigger matching and sticky runner selection. It emits no names for those
+steps and leaves prior runner selections on their existing expiry schedule.
+A provider that still requests an action cannot trigger a tool, a retry or
+a follow-up submission. An explicit named tool remains distinct from a requirement to
 use any tool. Ruby `schema:` requests keep their public shape and use the
 same provider payload and input budget as an HTTP JSON schema.
 

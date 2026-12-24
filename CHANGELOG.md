@@ -1,5 +1,10 @@
 # Legion LLM Changelog
 
+## [0.16.101] - 2026-12-24
+
+### Fixed
+- Skip tool triggers and sticky runner selection when a request explicitly disables tools. A disabled turn no longer advertises matching names or makes those matches available on a later turn. A prior eligible selection retains its original lifetime.
+
 ## [0.16.100] - 2026-12-24
 
 ### Fixed

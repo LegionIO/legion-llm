@@ -15,6 +15,8 @@ module Legion
           include Steps::StickyHelpers
 
           def step_sticky_runners
+            return if @request.tools_disabled?
+
             unless sticky_enabled?
               log_step_debug(:sticky_runners, :skipped, reason: :disabled)
               return

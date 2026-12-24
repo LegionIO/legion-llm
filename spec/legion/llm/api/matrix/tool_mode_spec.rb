@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative 'matrix_helper'
+require_relative '../../../../support/tool_registry'
 require 'legion/llm/api/native/helpers'
 require 'legion/llm/api/native/inference'
 require 'legion/llm/api/namespaces/native/inference'
@@ -13,6 +14,10 @@ require 'legion/llm/helper'
 RSpec.describe 'Tool choices before routing and at provider dispatch', type: :request do
   before { MatrixHelper.configure_for_fake! }
   after { MatrixHelper.restore_started_state! }
+
+  before(:each, tool_registry: true) do
+    register_tool_entries([{ name: 'probe_catalog', extension: 'probe', runner: 'catalog', trigger_words: %w[review], deferred: true }])
+  end
 
   def examples_for(path:, **)
     function = { name: 'lookup', parameters: { type: 'object', properties: {} } }
@@ -64,7 +69,7 @@ RSpec.describe 'Tool choices before routing and at provider dispatch', type: :re
       end
 
       %w[/v1/chat/completions /v1/responses /v1/messages /api/llm/inference].product([false, true]).each do |path, stream|
-        it "preserves the choice at #{path}, stream=#{stream}" do
+        it "preserves the choice at #{path}, stream=#{stream}", tool_registry: true do
           tool, required, named = examples_for(path: path)
           [[required, 'required'], [named, 'lookup'], ['none', nil], %w[auto auto], [nil, nil]].each do |choice, expected|
             response = submit(path: path, stream: stream, tool: tool, choice: choice)
@@ -76,8 +81,9 @@ RSpec.describe 'Tool choices before routing and at provider dispatch', type: :re
             if choice == 'none'
               expect(names).to be_empty
               expect(preference).to be_nil
+              expect(response.body).not_to match(/probe_catalog|tool:trigger_match|tool:sticky_runners/)
             else
-              expect(names).to include('lookup')
+              expect(names).to include('lookup', 'probe_catalog')
               expect(preference&.to_s).to eq(expected) if choice
               expect([nil, 'auto']).to include(preference&.to_s) unless choice
             end
@@ -90,6 +96,40 @@ RSpec.describe 'Tool choices before routing and at provider dispatch', type: :re
           expect(FakeProvider.calls).to be_empty
         end
       end
+    end
+  end
+
+  context 'with sticky runners', tool_registry: true do
+    let(:conversation_id) { SecureRandom.uuid }
+
+    before { Legion::Settings[:llm][:tools][:sticky].merge!(enabled: true, trigger_turns: 3) }
+
+    def turn(text, choice: :auto)
+      FakeProvider.reset!
+      request = Legion::LLM::Inference::Request.build(
+        messages: [text], client_model: MatrixHelper::FAKE_MODEL, conversation_id: conversation_id, tool_choice: choice,
+        caller: { path: '/api/llm/inference', requested_by: { type: :human, principal_id: 'fixture' } }
+      )
+      response = FakeProvider.with_scenario(:text) { Legion::LLM::Inference::Executor.new(request).call }
+      expect(FakeProvider.calls.length).to eq(1)
+      if request.tools_disabled?
+        expect(response.enrichments.keys).not_to include('tool:trigger_match')
+        expect(response.enrichments.keys).not_to include('tool:sticky_runners')
+      end
+      FakeProvider.calls.first[:tools].to_h.values.map(&:name)
+    end
+
+    it 'keeps a disabled match out of the next enabled turn' do
+      expect(turn('Begin.')).not_to include('probe_catalog')
+      expect(turn('Review this.', choice: :none)).to be_empty
+      expect(turn('Continue.')).not_to include('probe_catalog')
+    end
+
+    it 'keeps a previous eligible selection private until tools are enabled again' do
+      turn('Begin.')
+      expect(turn('Review this.')).to include('probe_catalog')
+      expect(turn('Continue.', choice: { mode: :none })).to be_empty
+      expect(turn('Continue again.')).to include('probe_catalog')
     end
   end
 
