@@ -77,6 +77,16 @@ RSpec.describe Legion::LLM::Context::Curator do
       end
     end
 
+    it 'recognizes search counts without matching an unnumbered comment' do
+      rows = "lib/item.rb\n" * 15
+      ['1 match', '15 matches'].each do |count|
+        result = curator.distill_tool_result({ role: :tool, content: "#{count}\n#{rows}" })
+        expect(result[:content]).to start_with('Search returned')
+      end
+      note = curator.distill_tool_result({ role: :tool, content: "No match\n#{rows}" })
+      expect(note[:content]).to start_with('Tool result')
+    end
+
     context 'bash/run_command result exceeding threshold' do
       let(:content) { "#{"line\n" * 30}exit code: 0\n" }
       let(:msg) { { role: :tool, content: content, tool_name: :bash } }

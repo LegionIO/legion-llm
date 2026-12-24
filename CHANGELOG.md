@@ -1,5 +1,10 @@
 # Legion LLM Changelog
 
+## [0.16.99] - 2026-12-24
+
+### Fixed
+- Recognize search counts in tool previews by checking the last digit before the label. Preserve both single and multiple matches in unnamed search results.
+
 ## [0.16.98] - 2026-12-24
 
 ### Fixed
