@@ -216,6 +216,9 @@ module Legion
             # message or discard a private flag. Never capture the Rack env.
             def prior_messages(items:, block_separator:, **)
               return unless items && items.size > 1
+              # Chat and Responses lift inline instructions into the system
+              # prompt. A single question still uses the verified local dialogue.
+              return if items[...-1].all? { |item| instruction_message?(item: item) }
 
               lambda do |cold_human: false, verified_progress: nil, **|
                 # A cold request must never search through tool or hidden
@@ -242,6 +245,13 @@ module Legion
                   [role, original_text(current: item, block_separator: block_separator, role: role)]
                 end
               end.freeze
+            end
+
+            def instruction_message?(item:, **)
+              return false unless item.is_a?(Hash) && %w[system developer].include?(item[:role].to_s)
+              return false if item[:phase] || (item[:type] && item[:type].to_s != 'message')
+
+              !excluded?(fields: item.except(:role))
             end
 
             def original_text(current:, block_separator:, role: :user, **)

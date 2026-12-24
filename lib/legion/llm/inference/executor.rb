@@ -1036,12 +1036,13 @@ module Legion
           tracing         = @tracing
 
           Concurrent::Promises.future do
-            audits.each do |audit|
+            audits.each_with_index do |audit, position|
               event = {
                 **references,
                 tool_name:      audit[:tc_name],
                 tool_call:      {
                   id:          audit[:tc_id],
+                  index:       position + 1,
                   name:        audit[:tc_name],
                   source:      audit[:source],
                   status:      audit[:status] || (audit[:is_error] ? :error : :success),

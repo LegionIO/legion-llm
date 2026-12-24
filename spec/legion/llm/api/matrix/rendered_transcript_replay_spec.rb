@@ -230,6 +230,23 @@ RSpec.describe 'Exact replay of a delivered server tool transcript' do
         frames.find { |row| row[:type] == 'response.completed' }.dig(:response, :output)
       end
 
+      it 'keeps the delivered pair for a Responses delta with an inline developer instruction' do
+        render(messages: [first], scenario: :server_tool_legion).last.call
+        rule = { type: 'message', role: 'developer', content: 'Use the report.' }
+        render(messages: [rule, second], previous_response_id: reply_ids.last, request_id: 'next').last.call
+        expect(dialogue).to eq([[], displayed_pair])
+        expect(FakeProvider.calls.last.fetch(:messages).first.text).to include(rule[:content])
+        verify_replay
+      end
+
+      it 'withholds loaded dialogue for a Responses delta containing a non-message item' do
+        render(messages: [first], scenario: :server_tool_legion).last.call
+        items = [{ role: 'system', content: 'Use the report.' }, { type: 'reasoning', id: 'reason', summary: [] }, second]
+        render(messages: items, previous_response_id: reply_ids.last, request_id: 'next').last.call
+        expect(observed).to eq([first[:content], second[:content]])
+        expect(dialogue).to eq([[], []])
+      end
+
       it 'keeps an actual new multi-message delta when only the last user wording repeats' do
         render(messages: [first], request_id: 'first').last.call
         new_pair = [{ role: 'user', content: 'Added context' }, { role: 'assistant', content: 'Added answer' }]
@@ -372,6 +389,18 @@ RSpec.describe 'Exact replay of a delivered server tool transcript' do
         expect(dialogue).to eq([[], displayed_pair])
         expect(MatrixHelper::FakeLegionEcho).to have_received(:call).once
         expect(history.messages(history_key).map { |item| item[:content] }).not_to include(text)
+      end
+
+      if route == '/v1/chat/completions'
+        it 'keeps the delivered pair when a Chat follow-up has only instructions before the new question' do
+          exchange.last.call
+          items = [{ role: 'system', content: 'Use the report.' }, { role: 'developer', content: 'Answer briefly.' }, second]
+          render(messages: items, in_reply_to: reply_ids.last).last.call
+          expect(observed).to eq([first[:content], second[:content]])
+          expect(dialogue).to eq([[], displayed_pair])
+          expect(FakeProvider.calls.last.fetch(:messages).first.text).to include('Use the report.', 'Answer briefly.')
+          verify_replay
+        end
       end
 
       it 'uses the delivered response ID for a one-message follow-up without another tool call' do

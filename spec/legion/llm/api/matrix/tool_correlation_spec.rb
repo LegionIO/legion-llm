@@ -63,6 +63,21 @@ RSpec.describe 'Tool call identity and execution receipts', type: :request do
     parts.filter_map { |part| part[:content] }.join
   end
 
+  it 'distinguishes reused IDs across rounds when tool audits arrive in reverse order' do
+    events = Queue.new
+    allow(Legion::LLM::Audit).to receive(:emit_tools) { |event| events << event }
+    rounds([server('shared', 'first')], [server('shared', 'second')], [], stop: :end_turn)
+    expect(submit(stream: false).status).to eq(200)
+    expect(FakeProvider.calls.size).to eq(3)
+
+    deliveries = Array.new(2) { events.pop(timeout: 5) }.reverse
+    expect(deliveries.map { |event| event.fetch(:exchange_id) }.uniq.size).to eq(1)
+    expect(deliveries).to match([
+                                  include(tool_call: include(id: 'shared', index: 2), result: 'echo:second'),
+                                  include(tool_call: include(id: 'shared', index: 1), result: 'echo:first')
+                                ])
+  end
+
   [false, true].each do |stream|
     it "shares the server call budget across rounds and still hands off a client action, stream=#{stream}" do
       rounds([server('first', 'one')], [server('second', 'two'), server('skipped', 'three'), client])

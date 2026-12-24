@@ -1,5 +1,11 @@
 # Legion LLM Changelog
 
+## [0.16.97] - 2026-12-24
+
+### Fixed
+- Preserve server tool order in Ledger when separate provider rounds reuse the same call ID. Re-delivery of the same audit keeps its original position.
+- Keep verified recent dialogue available to GAIA when a Chat or Responses follow-up begins with system or developer instructions. Preserve caller messages and the existing tool and delivery checks.
+
 ## [0.16.96] - 2026-12-24
 
 ### Fixed
