@@ -45,6 +45,10 @@ module Legion
             runner:     entry[:runner],
             function:   entry[:function]
           }.compact
+          if entry[:dispatch_type] == :mcp_remote
+            server = entry[:mcp_server] || entry[:extension].to_s.delete_prefix('mcp:')
+            source.merge!(type: :mcp, server: server, registry_name: entry[:name])
+          end
 
           build(
             name:        entry[:name],

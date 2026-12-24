@@ -569,6 +569,14 @@ The router checks the actual prompt and tools again at dispatch.
 
 Tool discovery and selection reuse framework registry views within each inference request. MCP client discovery invalidates the view because it can publish new or updated tools, even before reporting a discovery failure. Native injection then reads a fresh view on the same request. New requests also read fresh registry state. Inventory-listing tools and execution-time override lookups query the live registry. Selection order, trigger limits, sticky behavior, and tool execution ownership are preserved.
 
+For registry tools, use Legion MCP 0.9.9 or later. The executor reserves short
+literal names and assigns a distinct provider name to each longer or conflicting
+registration before selecting tools. Deferred requests accept the registered
+name or its advertised alias. Use the exact tool name from the current request.
+Remote tools retain their original name and server through dispatch. Removing or
+reassigning the registration stops the stale call.
+
+
 Define tools as native tool definitions or registered Legion tool classes. The inference executor forwards tool definitions to native providers and dispatches tool calls through `Inference::ToolDispatcher`:
 
 ```ruby

@@ -1641,7 +1641,10 @@ module Legion
 
           metadata = @request.metadata || {}
           requested = metadata[:requested_tools] || metadata['requested_tools'] || []
-          Array(requested).map { |name| name.to_s.tr('.', '_') }.reject(&:empty?)
+          return [] if Array(requested).empty?
+
+          names = registry_tool_snapshot.fetch(:names)
+          Array(requested).map { |name| names.fetch(name.to_s) { name.to_s.tr('.', '_') } }.reject(&:empty?)
         end
 
         def build_response_routing

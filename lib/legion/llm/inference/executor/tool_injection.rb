@@ -374,6 +374,7 @@ module Legion
             inject_limit = registry_tool_limit
             registry_added = 0
 
+            names = registry_tool_snapshot.fetch(:names)
             always_entries = registry_tool_snapshot[:always_loaded]
             gaia_entries = gaia_advisory_tool_entries
             triggered_entries = @triggered_tools.any? ? Array(@triggered_tools) : []
@@ -387,7 +388,8 @@ module Legion
               break if inject_limit && registry_added >= inject_limit
 
               definition = if entry.is_a?(Hash) && entry[:name]
-                             Types::ToolDefinition.from_registry_entry(entry)
+                             registered = Legion::LLM::Types::ToolDefinition.from_registry_entry(entry)
+                             registered.with(name: names.fetch(entry[:name].to_s, registered.name))
                            else
                              Types::ToolDefinition.from_tool_class(entry)
                            end
@@ -411,8 +413,10 @@ module Legion
 
             deferred_entries = registry_tool_snapshot[:deferred]
             deferred_entries.each do |entry|
-              definition = Types::ToolDefinition.from_registry_entry(entry)
-              next unless requested.include?(definition.name) || requested.include?(entry[:name].to_s.tr('.', '_'))
+              name = registry_tool_snapshot.fetch(:names).fetch(entry.fetch(:name).to_s)
+              next unless requested.include?(name)
+
+              definition = Legion::LLM::Types::ToolDefinition.from_registry_entry(entry).with(name: name)
               next if gaia_tool_suppressed?(definition.name)
               next if injected_names.include?(definition.name)
 

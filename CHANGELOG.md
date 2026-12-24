@@ -1,5 +1,11 @@
 # Legion LLM Changelog
 
+## [0.16.100] - 2026-12-24
+
+### Fixed
+- Use the complete request registry to assign the same tool names as Legion MCP 0.9.9. Keep distinct long and normalized names through deferred selection, named choices and provider rendering.
+- Dispatch a registered remote tool to its original server and name. Reject a removed or reassigned registration before calling the remote client.
+
 ## [0.16.99] - 2026-12-24
 
 ### Fixed

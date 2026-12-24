@@ -7,7 +7,8 @@ gemspec
 legion_settings_path = File.expand_path('../legion-settings', __dir__)
 gem 'legion-settings', path: legion_settings_path if Dir.exist?(legion_settings_path)
 
-legion_mcp_path = File.expand_path('../legion-mcp', __dir__)
+legion_mcp_path = File.expand_path('.ci-dependencies/legion-mcp', __dir__)
+legion_mcp_path = File.expand_path('../legion-mcp', __dir__) unless File.file?(File.join(legion_mcp_path, 'legion-mcp.gemspec'))
 gem 'legion-mcp', path: legion_mcp_path if Dir.exist?(legion_mcp_path)
 
 group :test do

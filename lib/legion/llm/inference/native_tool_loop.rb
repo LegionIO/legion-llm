@@ -406,6 +406,10 @@ module Legion
         end
 
         def normalize_native_tool_choice(choice)
+          if choice.is_a?(String) && !@request.tools_disabled?
+            assigned = registry_tool_snapshot.fetch(:names)[choice]
+            return assigned if assigned
+          end
           if choice.to_s.length > Legion::LLM::Types::TOOL_NAME_MAX_LENGTH
             name = Legion::LLM::Types::ToolDefinition.sanitize_tool_name(choice)
             return name if native_dispatch_tools.key?(name.to_sym)
