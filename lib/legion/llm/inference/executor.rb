@@ -70,7 +70,7 @@ module Legion
           # The response body owner checks the write separately. No answer
           # text or renderer block is kept on the receipt.
           applied = @delivery_receipt.fetch(:applied)
-          rendered = yield if block_given?
+          rendered = block_given? ? yield : nil
           if artifact
             # A stream can include narration from earlier tool rounds.
             size = @plain_reply_target&.dig(:terminal_bytes)
