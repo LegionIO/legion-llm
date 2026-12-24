@@ -53,7 +53,7 @@ module Legion
 
         # Internal handoff to the Rack response owner. Never serialize the
         # principal, scoped selection or its source IDs in an inference response.
-        def delivery_receipt(**)
+        def delivery_receipt(on_artifact: nil, **)
           return unless @delivery_receipt
           return if @gaia_handoff && !block_given?
 
@@ -71,7 +71,16 @@ module Legion
           # text or renderer block is kept on the receipt.
           applied = @delivery_receipt.fetch(:applied)
           rendered = yield if block_given?
-          applied = applied.merge(adjustment_ids: (applied[:adjustment_ids] - [artifact.fetch(:id)]).freeze) if artifact && !gaia_artifact_visible?(artifact: artifact, rendered: rendered)
+          if artifact
+            # A stream can include narration from earlier tool rounds.
+            size = @plain_reply_target&.dig(:terminal_bytes)
+            rendered = rendered.byteslice(-size, size) if size && rendered.is_a?(String) && rendered.bytesize > size
+            if gaia_artifact_visible?(artifact: artifact, rendered: rendered)
+              on_artifact&.call(rendered)
+            else
+              applied = applied.merge(adjustment_ids: (applied[:adjustment_ids] - [artifact.fetch(:id)]).freeze)
+            end
+          end
           if prompt && final_line?(text: @raw_response.text, line: prompt[:text]) && final_line?(text: rendered, line: prompt[:text])
             visible = [prompt.fetch(:id)].freeze
             applied = applied.merge(adjustment_ids: (applied[:adjustment_ids] | visible).freeze, visible_adjustment_ids: visible)

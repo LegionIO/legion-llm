@@ -15,6 +15,7 @@ RSpec.describe 'Visible GAIA questions through the client renderers' do
   let(:stream_text) { answer }
   let(:stream_reason) { :end_turn }
   let(:receipts) { [] }
+  let(:artifact_replies) { [] }
   let(:caller_data) { { requested_by: { type: :human, principal_id: 'reader', identity: 'display' } } }
   let(:advisory) do
     {
@@ -39,7 +40,10 @@ RSpec.describe 'Visible GAIA questions through the client renderers' do
     allow(Legion::Gaia).to receive(:observe_turn).and_return(observed: true, context_key: 'global')
     allow(Legion::Gaia).to receive(:advise).and_return(advisory)
     allow(Legion::Gaia).to receive(:advisory_current?).and_return(true)
-    allow(Legion::Gaia).to receive(:record_response_applied) { |**kwargs| receipts << kwargs }
+    allow(Legion::Gaia).to receive(:record_response_applied) do |**kwargs, &reply|
+      receipts << kwargs
+      artifact_replies << [reply.call, reply] if reply
+    end
     result = FakeProvider::Fixtures.text_response(MatrixHelper::FAKE_MODEL).with(text: answer)
     allow(FakeProvider::Fixtures).to receive(:chat_response).and_return(result)
     allow(FakeProvider::Fixtures).to receive(:stream_response) do |*, &emit|
@@ -69,6 +73,7 @@ RSpec.describe 'Visible GAIA questions through the client renderers' do
     body.close if body.respond_to?(:close)
     expect(status).to eq(200), bytes
     expect(receipts).to be_empty
+    expect(artifact_replies).to be_empty
     expect(FakeProvider.calls.size).to eq(expected_calls)
     callbacks.reverse_each { |callback| callback.call(env, status, headers, error) }
     expect(bytes).not_to include('private-proposal', 'private-choice', 'visible_adjustment_ids')
@@ -149,11 +154,12 @@ RSpec.describe 'Visible GAIA questions through the client renderers' do
             expect(receipts.size).to eq(1)
             expect(receipts.first[:applied]).to include(adjustment_ids: ['private-choice'], visible_adjustment_ids: ['private-choice'], delivery_status: :sent)
             expect(receipts.first.inspect).not_to include(question)
+            expect(artifact_replies).to be_empty
           end
 
           context "when a requested draft is the only adjustment for #{path}, stream=#{stream}" do
             let(:draft) { "Reader checks\n- Read the previous format.\n- Try the rollback." }
-            let(:answer) { "## Reader checks\n\n* Read the previous format.\n* Try the rollback." }
+            let(:answer) { "## Reader checks\n\n* Read the previous format.\n* Try the rollback.\n\nThe checklist helped." }
             let(:advisory) do
               {
                 advisory_id:           'private-proposal',
@@ -173,6 +179,17 @@ RSpec.describe 'Visible GAIA questions through the client renderers' do
               expect(receipts.size).to eq(1)
               expect(receipts.first[:applied]).to include(adjustment_ids: ['private-choice'], delivery_status: :sent)
               expect(receipts.first.inspect).not_to include('Reader checks', 'visible_adjustment_ids')
+              expect(artifact_replies.size).to eq(1)
+              text, expired = artifact_replies.first
+              expect(text).to eq(answer)
+              expect(text).to be_frozen
+              expect(expired.call).to be_nil
+            end
+
+            it 'withholds the reply after a failed final write' do
+              deliver(path: path, stream: stream, error: Errno::EPIPE.new)
+              expect(receipts).to be_empty
+              expect(artifact_replies).to be_empty
             end
 
             context 'when the answer omits one check' do
@@ -183,6 +200,7 @@ RSpec.describe 'Visible GAIA questions through the client renderers' do
                 expect(visible_text(path: path, stream: stream, bytes: bytes)).to eq(answer)
                 expect(FakeProvider.calls.first[:messages].last.text).to include(draft)
                 expect(receipts).to be_empty
+                expect(artifact_replies).to be_empty
               end
             end
           end

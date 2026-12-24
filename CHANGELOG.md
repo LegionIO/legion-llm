@@ -1,5 +1,10 @@
 # Legion LLM Changelog
 
+## [0.16.92] - 2026-12-24
+
+### Fixed
+- Let GAIA check the text of a confirmed, requested draft during delivery. This lets the receiving extension distinguish a later quotation of the answer from an independent reaction after a restart. Text stays out of the receipt. Incomplete, failed or omitted drafts provide no callback.
+
 ## [0.16.91] - 2026-12-24
 
 ### Fixed

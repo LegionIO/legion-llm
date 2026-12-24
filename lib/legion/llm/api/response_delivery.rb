@@ -27,11 +27,16 @@ module Legion
             # advisory. Both checks share one rendering and one Rack finish.
             target = executor.rendered_reply_target(plain: true) if render && response_id.is_a?(String) && !response_id.strip.empty?
             text = target ? render.call : nil
-            receipt = target ? executor.delivery_receipt { text } : executor.delivery_receipt(&render)
+            artifact_reply = nil
+            receipt = if render
+                        executor.delivery_receipt(on_artifact: ->(reply) { artifact_reply = reply }) { target ? text : render.call }
+                      else
+                        executor.delivery_receipt
+                      end
             return unless receipt || (target && text.is_a?(String))
 
             delivery = env[ENV_KEY] ||= new(callbacks: env['rack.response_finished'])
-            delivery.capture!(receipt: receipt, response_id: response_id) if receipt
+            delivery.capture!(receipt: receipt, response_id: response_id, artifact_reply: artifact_reply) if receipt
             return unless target && text.is_a?(String)
 
             # The stream verifier has checked this round's terminal bytes.
@@ -104,7 +109,7 @@ module Legion
           self
         end
 
-        def capture!(receipt:, response_id:, **)
+        def capture!(receipt:, response_id:, artifact_reply: nil, **)
           return unless receipt.is_a?(Hash)
 
           applied = receipt[:applied]
@@ -140,8 +145,9 @@ module Legion
           @lock.synchronize do
             return unless %i[pending reading].include?(@state)
 
-            @state = :failed if @receipt && @receipt != candidate
+            @state = :failed if @receipt && (@receipt != candidate || @artifact_reply != artifact_reply)
             @receipt ||= candidate
+            @artifact_reply ||= artifact_reply.dup.freeze if artifact_reply
           end
           nil
         end
@@ -212,9 +218,9 @@ module Legion
         end
 
         def finish!(env:, status:, headers:, error:)
-          receipt, transcript = @lock.synchronize do
-            pending = @state == :closed ? [@receipt, @transcript] : nil
-            @receipt = @transcript = nil
+          receipt, transcript, artifact_reply = @lock.synchronize do
+            pending = @state == :closed ? [@receipt, @transcript, @artifact_reply] : nil
+            @receipt = @transcript = @artifact_reply = nil
             @state = :finished
             pending
           end
@@ -227,13 +233,14 @@ module Legion
           # Standalone hosts may omit GAIA or load a version without receipts.
           return unless defined?(Legion::Gaia) && Legion::Gaia.respond_to?(:record_response_applied)
 
-          Legion::Gaia.record_response_applied(
-            advisory_id: receipt[:advisory_id],
-            identity:    receipt[:identity],
-            applied:     receipt[:applied]
-          )
+          # Only a confirmed draft may supply an echo check. The text
+          # stays outside the receipt and expires when this call returns.
+          reader = artifact_reply ? -> { artifact_reply } : nil
+          Legion::Gaia.record_response_applied(**receipt, &reader)
         rescue IOError, SystemCallError => e
           handle_exception(e, level: :warn, operation: :record_response_delivery)
+        ensure
+          artifact_reply = nil
         end
       end
     end
