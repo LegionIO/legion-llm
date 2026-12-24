@@ -165,6 +165,37 @@ RSpec.describe Legion::LLM::Inference::Executor, 'history reconciliation' do
   end
 
   %i[call call_stream].each do |method|
+    %i[delta replay full].each do |mode|
+      it "bounds the next #{mode} request after a large tool via #{method} while retaining the complete result" do
+        MatrixHelper.register_legion_tool!
+        Legion::Settings[:llm][:tools][:result_max_dispatch_chars] = 64
+        result = "#{'界🌎' * 40_000}original-tail"
+        allow(MatrixHelper::FakeLegionEcho).to receive(:call).and_return(result)
+        first = executor_for(messages: [message(role: :user, content: 'Use the echo tool.')])
+        reply = FakeProvider.with_scenario(:server_tool_legion) do
+          method == :call ? first.call : first.call_stream { |_chunk| nil }
+        end
+        expect(reply.tools.first.result).to eq(result)
+        original = stored_messages
+        expect(original[2]).to include(role: :tool, tool_call_id: 'call_fake_legion', content: result)
+
+        messages = mode == :full ? original.map { |row| message(**row.slice(:role, :content, :tool_calls, :tool_call_id, :name)) } : []
+        messages << message(role: :user, content: 'Explain that result.')
+        later = executor_for(messages: messages, history_mode: mode == :delta ? :delta : :replay)
+        answer = FakeProvider.with_scenario(:text) do
+          method == :call ? later.call : later.call_stream { |_chunk| nil }
+        end
+        expect(answer.stop[:reason]).to eq(:end_turn)
+        dispatched = FakeProvider.calls.last.fetch(:messages)
+        projected = dispatched.find { |row| row.role == (mode == :full ? :tool : :system) }
+        expect(projected.text).to include("#{result[0, 64]}\n\n[TRUNCATED:")
+        expect(dispatched.map(&:text).join).not_to include('original-tail')
+        expect(later.request.messages[2].text).to eq(result) if mode == :full
+        expect(stored_messages.first(4)).to eq(original)
+        expect(MatrixHelper::FakeLegionEcho).to have_received(:call).once
+      end
+    end
+
     it "retains complete server tool pairs once across #{method} and client replay" do
       MatrixHelper.register_legion_tool!
       user = message(role: :user, content: 'Use the echo tool.')

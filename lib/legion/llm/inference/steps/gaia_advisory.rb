@@ -223,6 +223,7 @@ module Legion
           # the original replayed user row. Never flatten one into the system
           # transcript used by delta clients or count it as a new adjustment.
           def gaia_replayed_turns(**)
+            return {} if @incomplete_server_history
             return {} unless @request.history_mode == :replay && @request.messages.length > 1
             return {} unless Legion::Settings[:llm][:gaia][:advisory_enabled] == true
             # Optional GAIA hosts predating turn-scoped guidance cannot

@@ -13,6 +13,8 @@
 - Separate prepared work requested for this turn from prior context, keeping its content and provenance distinct.
 - Apply the configured server call budget across all tool rounds. Check for a client disconnect before continuing when the server supplies that signal.
 - Include turn guidance in the actual context size while keeping the original client workload for preferred model ranges.
+- Bound earlier tool results on the next dispatch, including a full client replay. Reuse completed server actions only when the original question, calls, results and answer match. Avoid duplicating results in the system prompt.
+- Preserve active structured results when the complete continuation fits the lane. Use marked previews on overflow and keep the existing character limit available for strict dispatch.
 
 ## [0.16.89] - 2026-12-23
 

@@ -47,7 +47,7 @@ module Legion
               tc = @injected_tool_map[entry[:tool_name]] || tool_snapshot[entry[:tool_name]]
               next unless tool_entry_deferred?(tc)
 
-              key = entry[:runner_key] || tool_entry_runner_key(tc)
+              key = entry[:runner_key] || tool_entry_runner_key(tc, name: entry[:tool_name])
               executed_runner_keys << key
               deferred_call_count  += 1
             end
@@ -89,7 +89,7 @@ module Legion
                 next unless entry[:result]
 
                 tc         = @injected_tool_map[entry[:tool_name]] || tool_snapshot[entry[:tool_name]]
-                runner_key = entry[:runner_key] || (tc ? tool_entry_runner_key(tc) : 'unknown')
+                runner_key = entry[:runner_key] || (tc ? tool_entry_runner_key(tc, name: entry[:tool_name]) : 'unknown')
 
                 history << {
                   tool:   entry[:tool_name],
@@ -99,6 +99,12 @@ module Legion
                   result: entry[:result].to_s[0, max_result_length],
                   error:  entry[:error] || false
                 }
+                next unless entry[:tool_call_id] && conv_id.is_a?(Legion::LLM::Inference::Conversation::HistoryKey)
+
+                # Bind to the complete generated result, never its shortened summary.
+                history.last[:result_signature] = Legion::LLM::Inference::Conversation::ReplayState.legacy_signature(
+                  attributes: { role: :tool, name: entry[:tool_name], tool_call_id: entry[:tool_call_id], content: entry[:result].to_s }
+                )
               end
 
               state[:tool_call_history] = history.last(max_history_entries)
@@ -149,7 +155,12 @@ module Legion
             end
           end
 
-          def tool_entry_runner_key(entry)
+          def tool_entry_runner_key(entry, name: nil, **)
+            # The selected registry record owns these fields. Its callable
+            # may be an ordinary class that only implements call.
+            source = @native_tool_source_map&.[](name)
+            entry = source if source && source[:tool_class].equal?(entry) && source[:extension] && source[:runner]
+
             if entry.is_a?(Hash)
               "#{entry[:extension]}_#{entry[:runner]}"
             else

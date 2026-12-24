@@ -682,6 +682,7 @@ module Legion
               {
                 role:         m[:role] || m['role'],
                 content:      m[:content] || m['content'],
+                name:         m[:name] || m['name'],
                 tool_calls:   m[:tool_calls] || m['tool_calls'],
                 tool_call_id: m[:tool_call_id] || m['tool_call_id']
               }.compact
@@ -748,7 +749,17 @@ module Legion
                   next
                 end
 
-                content = canonicalize_content_parts(item[:content])
+                parts = item[:content]
+                if role == 'assistant' && item[:type].to_s == 'message' && parts.is_a?(Array)
+                  # The SSE renderer emits annotations: [] on plain output
+                  # text. It carries no citation and must match the JSON form.
+                  parts = parts.map do |part|
+                    next part unless part.is_a?(Hash) && (part[:type] || part['type']).to_s == 'output_text'
+
+                    (part[:annotations] || part['annotations']) == [] ? part.except(:annotations, 'annotations') : part
+                  end
+                end
+                content = canonicalize_content_parts(parts)
                 content = content.to_s if content && !content.is_a?(Array)
                 messages << { role: role, content: content }.compact
               end
@@ -809,7 +820,7 @@ module Legion
                      status: item[:error] ? :error : :success, result: output, error: item[:error],
                      metadata: { mcp_server_label: item[:server_label] } }
             messages << { role: 'assistant', content: '', tool_calls: [call] }
-            messages << { role: 'tool', tool_call_id: item[:id], content: output }
+            messages << { role: 'tool', tool_call_id: item[:id], name: item[:name], content: output }
           end
 
           def safe_parse_json(str)

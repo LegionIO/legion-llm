@@ -7,6 +7,7 @@ require 'legion/llm/api/native/inference'
 require 'legion/llm/api/namespaces/native/inference'
 require 'legion/llm/api/translators/openai_request'
 require 'legion/llm/api/openai/chat_completions'
+require 'legion/llm/api/openai/responses'
 
 RSpec.describe 'Exact replay of a delivered server tool transcript' do
   let(:person) { { type: :human, identity: 'reader', principal_id: 'reader-id', project: 'sample' } }
@@ -64,17 +65,23 @@ RSpec.describe 'Exact replay of a delivered server tool transcript' do
     MatrixHelper.restore_started_state!
   end
 
-  def render(messages:, owner: person, scenario: :text, in_reply_to: nil, request_id: nil, **)
+  def render(messages:, owner: person, scenario: :text, in_reply_to: nil, request_id: nil, tools: nil, **)
     caller = double('verified request', to_caller_hash: { requested_by: owner })
     allow(Legion::Identity::Request).to receive(:from_env).and_return(caller)
     payload = { model: MatrixHelper::FAKE_MODEL, messages: messages, conversation_id: thread_id, history_mode: 'replay', stream: stream }
+    payload[:tools] = tools if tools
     payload[:max_tokens] = 128 if path == '/v1/messages'
+    if path == '/v1/responses'
+      payload[:input] = payload.delete(:messages)
+      payload.delete(:conversation_id)
+    end
     payload.merge!(in_reply_to: in_reply_to, request_id: request_id).compact!
     callbacks = []
     env = Rack::MockRequest.env_for(
       path, method: 'POST', input: Legion::JSON.dump(payload), 'CONTENT_TYPE' => 'application/json',
       'HTTP_ACCEPT' => stream ? 'text/event-stream' : 'application/json', 'rack.response_finished' => callbacks
     )
+    env['HTTP_THREAD_ID'] = thread_id if path == '/v1/responses'
     bytes = +''
     FakeProvider.with_scenario(scenario) do
       status, headers, body = app.call(env)
@@ -114,6 +121,14 @@ RSpec.describe 'Exact replay of a delivered server tool transcript' do
     end
   end
 
+  def verify_replay
+    sent = FakeProvider.calls.last.fetch(:messages)
+    expect(sent.reject { |row| row.role == :system }.map(&:role)).to eq(%i[user assistant tool assistant user])
+    expect(sent.select { |row| row.role == :system }.map(&:text).join).not_to include('echo:ping', 'tool result observed: ping', 'Tools used in this conversation')
+    expect(sent.find { |row| row.role == :tool }).to have_attributes(name: 'fake_legion_echo', tool_call_id: 'call_fake_legion', text: 'echo:ping')
+    expect(history.messages(history_key).count { |row| row[:role] == :tool }).to eq(1)
+  end
+
   %i[namespaces legacy].each do |tree|
     context "with #{tree} Messages tool updates" do
       let(:path) { '/v1/messages' }
@@ -138,11 +153,16 @@ RSpec.describe 'Exact replay of a delivered server tool transcript' do
 
       def assistant_text(bytes:, **)
         blocks = []
+        inputs = Hash.new { |hash, index| hash[index] = +'' }
         MatrixHelper.parse_sse(bytes).each do |event, payload|
           case event
           when 'content_block_start' then blocks[payload[:index]] = payload.fetch(:content_block).dup
           when 'content_block_delta'
             blocks.fetch(payload[:index])[:text] += payload.dig(:delta, :text) if payload.dig(:delta, :type) == 'text_delta'
+            inputs[payload[:index]] << payload.dig(:delta, :partial_json) if payload.dig(:delta, :type) == 'input_json_delta'
+          when 'content_block_stop'
+            index = payload[:index]
+            blocks.fetch(index)[:input] = Legion::JSON.load(inputs.delete(index)) if inputs.key?(index)
           end
         end
         blocks
@@ -157,6 +177,70 @@ RSpec.describe 'Exact replay of a delivered server tool transcript' do
           follow_up(text: blocks)
           expect(observed).to eq(exact ? [first[:content], second[:content]] : [first[:content]])
           expect(dialogue).to eq(exact ? [[], displayed_pair] : [[]])
+          verify_replay if exact
+          expect(MatrixHelper::FakeLegionEcho).to have_received(:call).once
+        end
+      end
+
+      %i[arguments name result id missing_action missing_result].each do |change|
+        it "withholds a partial or changed server transcript, change=#{change}" do
+          blocks, finish = render(messages: [first], scenario: :server_tool_legion)
+          finish.call
+          action = blocks.find { |row| row[:type] == 'server_tool_use' }
+          result = blocks.find { |row| row[:type] == 'server_tool_result' }
+          case change
+          when :arguments then action[:input] = { value: 'other' }
+          when :name then action[:name] = 'other'
+          when :result then result[:content].first[:text] = 'edited result'
+          when :id then result[:id] = 'other'
+          when :missing_action then blocks.delete(action)
+          when :missing_result then blocks.delete(result)
+          end
+          follow_up(text: blocks)
+          expect(observed).to eq([first[:content]])
+          expect(MatrixHelper::FakeLegionEcho).to have_received(:call).once
+        end
+      end
+    end
+  end
+
+  %i[namespaces legacy].product([false, true]).each do |tree, streaming|
+    context "with #{tree} Responses MCP replay, stream=#{streaming}" do
+      let(:path) { '/v1/responses' }
+      let(:stream) { streaming }
+      let(:app) do
+        next MatrixHelper.app_class if tree == :namespaces
+
+        Class.new(Sinatra::Base) do
+          set :host_authorization, permitted: :any
+          register Legion::LLM::API::Native::Helpers
+          register Legion::LLM::API::OpenAI::Responses
+        end
+      end
+
+      def assistant_text(bytes:, **)
+        return Legion::JSON.load(bytes).fetch(:output) unless stream
+
+        frames = MatrixHelper.parse_sse(bytes).filter_map(&:last)
+        frames.find { |row| row[:type] == 'response.completed' }.dig(:response, :output)
+      end
+
+      %i[exact arguments question result].each do |change|
+        it "checks the whole generated exchange, change=#{change}" do
+          items, finish = render(messages: [first], scenario: :server_tool_legion)
+          finish.call
+          action = items.find { |item| item[:type] == 'mcp_call' }
+          expect(action).to include(name: 'fake_legion_echo')
+          question = first.dup
+          case change
+          when :question then question[:content] = 'Different prompt.'
+          when :arguments then action[:arguments] = Legion::JSON.dump({ value: 'different' })
+          when :result then action[:output] = 'different'
+          end
+          render(messages: [question, *items, second]).last.call
+          expect(observed).to eq(change == :exact ? [first[:content], second[:content]] : [first[:content]])
+          expect(dialogue).to eq(change == :exact ? [[], displayed_pair] : [[]])
+          verify_replay if change == :exact
           expect(MatrixHelper::FakeLegionEcho).to have_received(:call).once
         end
       end
@@ -176,7 +260,9 @@ RSpec.describe 'Exact replay of a delivered server tool transcript' do
         expect(stored.last[:content]).to eq('tool result observed: ping')
         2.times { finish.call }
         expect(history.messages(history_key)).to eq(stored)
-        2.times { follow_up(text: text) }
+        follow_up(text: text)
+        verify_replay
+        follow_up(text: text)
 
         expect(observed).to eq([first[:content], second[:content]])
         expect(dialogue).to eq([[], displayed_pair])
@@ -225,6 +311,43 @@ RSpec.describe 'Exact replay of a delivered server tool transcript' do
     blocks = [text[0...10], text[10..]].map { |part| { type: 'text', text: part } }
     follow_up(text: blocks)
     expect(observed).to eq([first[:content], second[:content]])
+  end
+
+  it 'omits a duplicate sticky summary after a verified replay while leaving stored summaries intact' do
+    history.create_conversation(history_key)
+    text, finish = exchange
+    finish.call
+    saved = history.read_sticky_state(history_key).fetch(:tool_call_history)
+    expect(saved.size).to eq(1)
+    expect(saved.first).to include(runner: 'lex-fake_FakeRunner', result_signature: match(/\A[0-9a-f]{64}\z/))
+    follow_up(text: text)
+    verify_replay
+    expect(history.read_sticky_state(history_key).fetch(:tool_call_history)).to eq(saved)
+  end
+
+  it 'continues a client tool turn after a large delivered server result without sending the original payload twice' do
+    output = "#{'界' * 80_000}end-of-original"
+    allow(MatrixHelper::FakeLegionEcho).to receive(:call).and_return(output)
+    text, finish = render(messages: [first], scenario: :server_tool_legion)
+    finish.call
+    expect(text).to include(output)
+    supplied = [first, { role: 'assistant', content: text }, second]
+    tools = [{ type: 'function', function: { name: 'fixture_probe', parameters: { type: 'object', properties: {} } } }]
+    action = FakeProvider::Fixtures.tool_call(name: 'fixture_probe', args: {}, id: 'client-1')
+    allow(FakeProvider::Fixtures).to receive(:tool_single_response).and_wrap_original do |original, model|
+      original.call(model).with(tool_calls: [action])
+    end
+    render(messages: supplied, tools: tools, scenario: :tool_single).last.call
+    supplied << { role: 'assistant', tool_calls: [{ type: 'function', id: action.id, function: { name: action.name, arguments: '{}' } }] }
+    supplied << { role: 'tool', tool_call_id: action.id, content: 'Client result.' }
+    render(messages: supplied, tools: tools).last.call
+    sent = FakeProvider.calls.last.fetch(:messages).reject { |row| row.role == :system }
+    expect(sent.map(&:role)).to eq(%i[user assistant tool assistant user assistant tool])
+    expect(sent[2].text).to include('[TRUNCATED:')
+    expect(sent.last.text).to eq('Client result.')
+    expect(observed).to eq([first[:content], second[:content]])
+    expect(history.messages(history_key)[2][:content]).to eq(output)
+    expect(MatrixHelper::FakeLegionEcho).to have_received(:call).once
   end
 
   it 'retains exact canonical replay' do

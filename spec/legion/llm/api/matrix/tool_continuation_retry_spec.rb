@@ -141,6 +141,25 @@ RSpec.describe 'Canonical server-tool continuation on provider retry', type: :re
       end
     end
 
+    context "when the completed JSON result fits only the replacement, stream=#{stream}" do
+      let(:primary_context) { 40_000 }
+
+      it 'checks each folded continuation and reuses the original receipt without another tool execution' do
+        result = Legion::JSON.dump({ run_id: 'lookup-id', findings: 'z' * 80_000, completed: true })
+        allow(MatrixHelper::FakeLegionEcho).to receive(:call).and_return(result)
+        request_rounds(stream: stream)
+        expect(last_response.status).to eq(200)
+        expect(rounds.map(&:first)).to eq(%w[primary primary secondary])
+        first = rounds[1].last.last
+        second = rounds.last.last.last
+        expect(first.text.length).to be <= 5_000
+        expect(Legion::JSON.load(first.text)).to start_with('[TRUNCATED:')
+        expect(second.text).to eq(result)
+        expect(second.tool_call_id).to eq(first.tool_call_id)
+        expect(MatrixHelper::FakeLegionEcho).to have_received(:call).once
+      end
+    end
+
     context "with a second instance of the originating provider, stream=#{stream}" do
       let(:second_provider) { 'fake' }
 

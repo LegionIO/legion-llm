@@ -429,6 +429,7 @@ module Legion
               entry = { role: role, content: canonicalize_content_parts(message[:content]) }
               entry[:tool_calls] = normalize_assistant_tool_calls(message[:tool_calls]) if role == :assistant && message[:tool_calls]
               entry[:tool_call_id] = message[:tool_call_id] if role == :tool
+              entry[:name] = message[:name] if role == :tool
               role == :tool ? entry.compact : entry
             end
           end

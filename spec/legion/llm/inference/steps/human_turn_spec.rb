@@ -463,6 +463,14 @@ RSpec.describe Legion::LLM::Inference::Steps::HumanTurn do
         build_executor(messages: replay, body: fresh).step_human_turn
         expect(contexts).to eq([[], []])
       end
+
+      it 'requires a completed assistant boundary without adopting any of its content' do
+        %w[incomplete in_progress failed cancelled completed].each do |status|
+          build_executor(messages: [message, answer.merge(status: status), follow_up], body: fresh).step_human_turn
+          expect(contexts.last).to eq(status == 'completed' ? [message] : [])
+        end
+        expect(observations.size).to eq(5)
+      end
     end
 
     def remember(messages: [message], response: answer, rendered: response[:content], status: 200, body: {}, wire_id: 'visible', stream: false, metadata: nil, **)
@@ -493,6 +501,20 @@ RSpec.describe Legion::LLM::Inference::Steps::HumanTurn do
       yield pending, journal.replay_state(conversation_id: key) if block_given?
       contexts.clear
       observations.clear
+    end
+
+    it 'withholds earlier dialogue when the echoed answer or its text block has an explicit nonterminal status' do
+      remember
+      rows = [message, answer, follow_up]
+      %w[incomplete in_progress failed cancelled completed].each do |status|
+        [answer.merge(status: status), answer.merge(content: [{ type: 'output_text', text: answer[:content], status: status }])].each do |item|
+          body = { messages: [message, item, follow_up], conversation_id: thread_id, request_id: SecureRandom.uuid }
+          marker = described_class.origin(body: body, current: follow_up, env: {})
+          build_executor(messages: rows, metadata: marker).step_human_turn
+          expect(contexts.last).to eq(status == 'completed' ? [message, answer] : [])
+        end
+      end
+      expect(observations.size).to eq(10)
     end
 
     [false, true].each do |stream|

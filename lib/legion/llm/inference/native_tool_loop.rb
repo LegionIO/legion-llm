@@ -53,7 +53,16 @@ module Legion
           # Retain completed rounds only. A partially assembled batch must
           # never supply an assistant call without its results to history.
           @generated_tool_messages = generated
-          [input + trim_oversized_tool_results(generated), progress[:round], progress[:executed]]
+          @active_json_results = {}.compare_by_identity
+          [input + native_result_previews(messages: generated), progress[:round], progress[:executed]]
+        end
+
+        # Only previews from the current execution can expand. Identical
+        # results in a caller transcript or a previous turn stay bounded.
+        def native_result_previews(messages:, **)
+          trim_oversized_tool_results(messages) do |preview, original|
+            @active_json_results[preview] = original if Legion::Settings[:llm][:tools][:preserve_active_json]
+          end
         end
 
         def complete_native_tool_round!(messages:, results:, round:, **)
@@ -70,8 +79,9 @@ module Legion
           completed.each { |message| progress[:generated] << [@resolved_provider, message] }
           @generated_tool_messages.concat(completed)
           # The client, journal and retry checkpoint retain complete results.
-          # Only the provider continuation and its routing bound use previews.
-          projected = trim_oversized_tool_results(completed)
+          # The routing floor uses the smallest transferable continuation.
+          # Check full results after folding the actual lane's instructions.
+          projected = native_result_previews(messages: completed)
           messages[-completed.length, completed.length] = projected
           @router&.record_tool_round!(messages: projected.filter_map { |message| transferable_message(message: message) })
           progress[:round] = round

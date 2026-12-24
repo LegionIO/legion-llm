@@ -475,14 +475,22 @@ module Legion
           }
         end
 
-        def enforce_projected_context!(messages:, options:, **)
-          return unless @router
-
+        def dispatch_context_fits?(messages:, options:, **)
           # At this point the system text has already been folded, and the
           # effective tool catalogue reflects this exact selection.
           projected = @request.with(system: nil, messages: messages, tools: options.fetch(:tools, {}).values)
           state = @router.check_dispatch_context!(lane: @current_attempt_context.lane, request: projected)
-          return if %i[fits not_applicable].include?(state)
+          %i[fits not_applicable].include?(state)
+        end
+
+        def enforce_projected_context!(messages:, options:, **)
+          return messages unless @router
+
+          if @active_json_results&.any?
+            complete = messages.map { |row| @active_json_results.fetch(row, row) }
+            return complete if dispatch_context_fits?(messages: complete, options: options)
+          end
+          return messages if dispatch_context_fits?(messages: messages, options: options)
 
           outcome = Legion::Extensions::Llm::Routing::ProviderOutcome.new(
             kind: :context_rejected, reason: 'projected request and reserved output exceed the selected context'
@@ -497,7 +505,7 @@ module Legion
           canonical_messages = Legion::LLM::Inference::Request.canonicalize_messages(messages)
           canonical_messages = gaia_turn_messages(messages: canonical_messages) if @human_identity || @gaia_handoff
           folded = fold_system_into_messages(messages: canonical_messages, system: system_text)
-          enforce_projected_context!(messages: folded, options: options)
+          folded = enforce_projected_context!(messages: folded, options: options)
           # A budget preview, echoed user text or historical note cannot
           # establish that this attempt carried the selected projection.
           if @gaia_projection || @gaia_handoff

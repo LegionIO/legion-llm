@@ -437,13 +437,28 @@ module Legion
             )
           end
           record_history_archive(accounting: projection[:archive]) if projection[:archive]
+          restore_delivered_tools(conversation_id: conv_id, history: projection[:messages])
           history = reject_client_resent_history(projection[:messages], conversation_id: conv_id)
-          @enrichments['context:conversation_history'] = history
+          @enrichments['context:conversation_history'] = projected_history_results(history: history)
           @timeline.record(
             category: :internal, key: 'context:loaded',
             direction: :internal, detail: "loaded #{history.size} prior messages",
             from: 'conversation_store', to: 'pipeline'
           )
+        end
+
+        def restore_delivered_tools(conversation_id:, history:, **)
+          return unless @turn_origin && !@incomplete_server_history && @request.history_mode == :replay
+          return unless conversation_id.is_a?(Legion::LLM::Inference::Conversation::HistoryKey)
+          return unless @request.messages.size >= 3
+
+          state = Legion::LLM::Inference::Conversation.replay_state(conversation_id: conversation_id)
+          restored = state&.restored_tool_messages(messages: @request.messages, history: history) do |signature, id|
+            @replayed_tool_results ||= Hash.new(0)
+            @replayed_tool_results[signature] += 1
+            (@replayed_result_ids ||= Set.new) << id
+          end
+          @request = @request.with(messages: restored) if restored && !restored.equal?(@request.messages)
         end
 
         def context_history_projection(snapshot:, curator:, conversation_id:, maintenance: true)
@@ -545,6 +560,8 @@ module Legion
             prefix = client[...-1].to_set { |message| history_dedup_key(message) }
           end
           Array(history).reject do |row|
+            next true if @replayed_result_ids && row.is_a?(Hash) && @replayed_result_ids.include?(row[:id])
+
             submission = state&.binding_for(message_id: row[:id])&.dig(:submission) if row.is_a?(Hash)
             next resent.include?(history_dedup_key(row)) unless submission
             next true if submission == @history_submission

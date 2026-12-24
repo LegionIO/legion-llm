@@ -227,11 +227,62 @@ module Legion
               text_length = cw_text(msg).length
               next msg unless text_length > max_chars
 
-              cw_with_content(msg, trim_tool_result_content(content: content, max_chars: max_chars, original_length: text_length))
+              structured = structured_tool_result?(content: content)
+              text = trim_tool_result_content(content: content, max_chars: max_chars, original_length: text_length, structured: structured)
+              preview = cw_with_content(msg, text)
+              yield preview, msg if structured && block_given?
+              preview
             end
           end
 
-          def trim_tool_result_content(content:, max_chars:, original_length:)
+          # Stored results reach the provider as prior conversation text.
+          # Limit the projection after ID matching, leaving source rows and
+          # the completed MCP transcript intact for clients and curation.
+          def projected_history_results(history:, **)
+            max_chars = Legion::Settings[:llm][:tools][:result_max_dispatch_chars]
+            return history unless max_chars.positive?
+
+            history.map do |row|
+              next row unless row.is_a?(Hash) && row[:role].to_s == 'tool'
+
+              content = Legion::LLM::Inference::ContextAccounting.content_text(row[:content])
+              next row unless content.length > max_chars
+
+              row.merge(content: trim_tool_result_content(content: content, max_chars: max_chars, original_length: content.length))
+            end
+          end
+          private :projected_history_results
+
+          def structured_tool_result?(content:, **)
+            return false unless content.is_a?(String) && content.match?(/\A\s*[\[{]/)
+
+            value = Legion::JSON.parse(content, symbolize_names: false)
+            value.is_a?(Hash) || value.is_a?(Array)
+          rescue Legion::JSON::ParseError => e
+            handle_exception(e, level: :debug, operation: :parse_tool_result)
+            false
+          end
+
+          # A partial object could look authoritative after fields are dropped.
+          # Send labelled excerpts as a JSON string instead. Measure the encoded
+          # value so that escaped quotes, controls and Unicode fit the limit.
+          def json_tool_preview(content:, max_chars:, original_length:, **)
+            notice = "[TRUNCATED: excerpts of #{original_length} chars]"
+            head = content[0, max_chars]
+            tail = content[-max_chars, max_chars]
+            encode = lambda do |width|
+              ending = width / 2
+              Legion::JSON.dump("#{notice}\n#{head[0, width - ending]} … #{tail[-ending, ending]}")
+            end
+            return Legion::JSON.dump('…') if encode.call(0).length > max_chars
+
+            overflow = (0..max_chars).bsearch { |width| encode.call(width).length > max_chars }
+            encode.call(overflow - 1)
+          end
+
+          def trim_tool_result_content(content:, max_chars:, original_length:, structured: structured_tool_result?(content: content), **)
+            return json_tool_preview(content: content, max_chars: max_chars, original_length: original_length) if structured
+
             suffix = "\n\n[TRUNCATED: showing first #{max_chars} of #{original_length} chars. " \
                      'If you need more content, make multiple smaller targeted requests ' \
                      '(e.g. read specific line ranges, grep for specific patterns, or request smaller sections).]'
@@ -253,8 +304,8 @@ module Legion
             content.is_a?(Array) ? trimmed : trimmed.first
           end
 
-          def trim_oversized_tool_results(messages)
-            result = trim_oversized_tool_results_pure(messages)
+          def trim_oversized_tool_results(messages, &)
+            result = trim_oversized_tool_results_pure(messages, &)
             trimmed_count = messages.zip(result).count { |before, after| before != after }
             if trimmed_count.positive?
               log.info do

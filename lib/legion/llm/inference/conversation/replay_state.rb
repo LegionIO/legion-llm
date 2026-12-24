@@ -188,6 +188,7 @@ module Legion
               binding[:submission] = entry[:submission].dup.freeze if entry[:submission]
               binding[:delivered_answer_id] = entry[:delivered_answer_id].dup.freeze if entry[:origin] == :input && entry[:delivered_answer_id]
               binding[:delivered_prompt_id] = entry[:delivered_prompt_id].dup.freeze if entry[:origin] == :generated && entry[:delivered_prompt_id]
+              @has_server_replies = true if binding[:delivered_prompt_id] && entries[@by_id.size - 1]&.dig(:origin) == :generated
               if binding[:delivered_prompt_id] && entry[:answer_bytes]
                 binding[:answer_bytes] = entry[:answer_bytes]
                 binding[:displayed_signature] = entry[:displayed_signature].dup.freeze if entry[:displayed_signature]
@@ -230,6 +231,13 @@ module Legion
           # occurrence. Only the delivered answer identifies the right one.
           def replayed_prompts(messages:, **)
             signatures = messages.map { |message| self.class.signature(message: message) }
+            confirmed_exchanges(messages: messages, signatures: signatures).each_with_object({}) do |(id, (index, reply_index)), result|
+              answer = binding_for(message_id: binding_for(message_id: id)[:delivered_answer_id])
+              result[id] = index if matching_server_turn?(messages: messages, answer: answer, reply_index: reply_index, signatures: signatures)
+            end
+          end
+
+          def confirmed_exchanges(messages:, signatures:, **)
             aligned = align(signatures: signatures, messages: messages).to_h
             answers = {}
             prompt = nil
@@ -237,12 +245,12 @@ module Legion
               if message.role == :user
                 prompt = index
               elsif prompt && message.role == :assistant && Array(message.tool_calls).empty?
-                answers[prompt] = aligned[index]
+                answers[prompt] = [aligned[index], index]
               end
             end
 
             occurrences = {}
-            answers.each do |index, position|
+            answers.each do |index, (position, reply_index)|
               next unless position
 
               answer = entries.fetch(position)
@@ -252,7 +260,7 @@ module Legion
               signature = signatures.fetch(index)
               next unless binding_for(message_id: id)[:signature] == signature
 
-              (occurrences[[signature, answer[:signature]]] ||= {})[id] = index
+              (occurrences[[signature, answer[:signature]]] ||= {})[id] = [index, reply_index]
             end
 
             # One copy of an identical pair cannot establish which of
@@ -269,6 +277,115 @@ module Legion
               result.merge!(matched)
             end
           end
+          private :confirmed_exchanges
+
+          # A generated tool exchange belongs to its exact original prompt.
+          # Checking just the result and final answer misses changes to the
+          # question, action name or arguments. Client handoffs have their
+          # own pending-result checks and are not generated server rounds.
+          def matching_server_turn?(messages:, answer:, reply_index:, signatures: nil, **)
+            start = @by_id[answer[:delivered_prompt_id]]
+            finish = @by_id[answer[:message_id]]
+            return true unless start && finish && finish > start + 1
+            return true unless ((start + 1)...finish).all? { |slot| @entries[slot][:origin] == :generated }
+            return false unless reply_index.positive?
+
+            # A verified text-only rendering can omit the typed tool rows.
+            width = messages[reply_index - 1].role == :user ? 1 : finish - start
+            return false if reply_index < width
+
+            width.times.all? do |offset|
+              index = reply_index - width + offset
+              digest = signatures ? signatures[index] : self.class.signature(message: messages[index])
+              @entries[start + offset][:signature] == digest
+            end
+          end
+
+          # Restore confirmed runs only when the original prompt, answer and
+          # every generated row still exist in the visible scoped history.
+          # A rendered Chat transcript can cover many rows in a single string.
+          # A native stream can return only its exact terminal answer.
+          def restored_tool_messages(messages:, history:, **)
+            return messages unless @has_server_replies && messages.size >= 3
+
+            indexed = nil
+            restored = nil
+            signatures = messages.map { |message| self.class.signature(message: message) }
+            pairs = confirmed_exchanges(messages: messages, signatures: signatures)
+            pairs.sort_by { |_, range| range.first }.reverse_each do |id, (index, reply_index)|
+              prompt = binding_for(message_id: id)
+              answer = binding_for(message_id: prompt[:delivered_answer_id])
+              first = @by_id.fetch(id)
+              last = @by_id.fetch(answer[:message_id])
+              next unless last > first + 1 && @entries[(first + 1)..last].all? { |row| row[:origin] == :generated }
+
+              indexed ||= history.to_h { |row| [row[:id], row] }
+              supplied = reply_index > index + 1 || (answer[:rendered_signature] && self.class.rendered_signature(message: messages[reply_index]) == answer[:rendered_signature])
+              rows = visible_exchange(bindings: @entries[first..last], indexed: indexed, supplied: supplied)
+              next unless rows&.any? { |row| row[:role] == :tool }
+
+              if !matching_server_turn?(messages: messages, answer: answer, reply_index: reply_index,
+                                        signatures: signatures) && !parallel_tool_replay?(actions: rows[1...-1], submitted: signatures[(index + 1)...reply_index])
+                next
+              end
+
+              restored ||= messages.dup
+              if block_given?
+                rows.each_with_index do |row, offset|
+                  yield(@entries[first + offset][:signature], row[:id]) if row[:role] == :tool
+                end
+              end
+              restored[index + 1, reply_index - index] = rows.drop(1).map do |row|
+                Legion::Extensions::Llm::Canonical::Message.build(**row.slice(:role, :content, :tool_calls, :tool_call_id, :name))
+              end
+            end
+            restored || messages
+          end
+
+          # A full caller replay can overlap a summary of the same result.
+          # Verify the original bytes before replacing that supplied payload
+          # with a bounded typed projection. Never revive an omitted tool.
+          def visible_exchange(bindings:, indexed:, supplied:, **)
+            bindings.map do |binding|
+              row = indexed[binding[:message_id]]
+              break if !row || row[:sidechain] || row[:agent_id] || row[:__deleted__]
+
+              if row[:curated]
+                break unless supplied && row[:role] == :tool && row[:original_content].is_a?(String)
+
+                row = row.merge(content: row[:original_content])
+              end
+              break unless self.class.legacy_signature(attributes: row) == binding[:signature]
+
+              row
+            end
+          end
+          private :visible_exchange
+
+          # A single assistant action can issue several calls. Both MCP
+          # history and Messages represent these as one receipt per call.
+          # Verify every individual action and result before regrouping.
+          def parallel_tool_replay?(actions:, submitted:, **)
+            return false unless actions.any? { |row| Array(row[:tool_calls]).size > 1 }
+
+            pending = []
+            expected = []
+            actions.each do |row|
+              if row[:role] == :assistant
+                return false unless pending.empty? && row[:content].to_s.empty?
+
+                pending = Array(row[:tool_calls]).dup
+              else
+                call = pending.shift
+                return false unless call && row[:role] == :tool && row[:tool_call_id] == call.id && row[:name] == call.name
+
+                expected << self.class.legacy_signature(attributes: { role: :assistant, content: '', tool_calls: [call] })
+                expected << self.class.legacy_signature(attributes: row)
+              end
+            end
+            pending.empty? && submitted == expected
+          end
+          private :parallel_tool_replay?
 
           # The next ingest replaces this snapshot and expires the wire
           # reference. This link never grants GAIA adjustment credit.
@@ -410,6 +527,7 @@ module Legion
               delivered[:answer_bytes] = answer_bytes
               delivered[:displayed_signature] = displayed_signature.dup.freeze if displayed_signature && !answer[:rendered_signature]
             end
+            @has_server_replies = true unless latest_pair
             @delivered_answer = delivered.freeze
             updated = entries.dup
             position = @by_id.fetch(prompt_id)

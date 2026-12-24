@@ -91,6 +91,64 @@ RSpec.describe 'Tool inventory through the execution proxy', type: :request do
     expect(special.all_tools_inventory(extension: ' * ')).to include(total: 0)
   end
 
+  context 'with a structured server result' do
+    let(:output) do
+      record = { history_available: true, run_id: 'live-lookup', transcript: '', answer: 'Check the second result.' }
+      record[:transcript] = 'x' * (8_912 - Legion::JSON.dump(record).length)
+      Legion::JSON.dump(record)
+    end
+
+    before { allow(special).to receive(:dispatch).and_return(status: :success, result: output) }
+
+    def continuation(stream:, **)
+      reply = send_request(messages: false, stream: stream)
+      expect(tool_payload(reply: reply, messages: false, stream: stream)).to eq(output)
+      expect(special).to have_received(:dispatch).once
+      expect(FakeProvider.calls.size).to eq(2)
+      FakeProvider.calls.last.fetch(:messages).last.text
+    end
+
+    [false, true].each do |stream|
+      it "keeps the complete active JSON when the folded request fits, stream=#{stream}" do
+        expect(output.length).to eq(8_912)
+        expect(continuation(stream: stream)).to eq(output)
+      end
+
+      it "honors strict clipping at the explicit 5,000-character limit, stream=#{stream}" do
+        Legion::Settings[:llm][:tools].merge!(result_max_dispatch_chars: 5_000, preserve_active_json: false)
+        preview = continuation(stream: stream)
+        expect(preview.length).to be <= 5_000
+        text = Legion::JSON.load(preview)
+        expect(text).to start_with('[TRUNCATED:')
+        expect(text).to include('live-lookup', 'Check the second result.')
+      end
+    end
+
+    context 'with a JSON array containing escaped and multibyte text' do
+      let(:output) { Legion::JSON.dump(["🌒\n\"\\界" * 1_500, 'complete-array']) }
+
+      it 'preserves exact bytes on an active request with an explicitly configured preview length' do
+        Legion::Settings[:llm][:tools][:result_max_dispatch_chars] = 5_000
+        expect(continuation(stream: true)).to eq(output)
+      end
+
+      it 'measures the encoded length of the incomplete preview' do
+        Legion::Settings[:llm][:tools].merge!(result_max_dispatch_chars: 256, preserve_active_json: false)
+        preview = continuation(stream: false)
+        expect(preview.length).to be <= 256
+        expect(Legion::JSON.load(preview)).to include('[TRUNCATED:', '🌒', 'complete-array')
+      end
+    end
+
+    context 'with malformed JSON' do
+      let(:output) { "{\"incomplete\":\"#{'x' * 9_000}" }
+
+      it 'keeps the existing text cap' do
+        expect(continuation(stream: false)).to start_with("#{output[0, 5_000]}\n\n[TRUNCATED:")
+      end
+    end
+  end
+
   context 'with a large special inventory' do
     let(:tool) { 'legion_list_special_tools' }
     let(:arguments) { {} }
@@ -131,7 +189,11 @@ RSpec.describe 'Tool inventory through the execution proxy', type: :request do
           expect(FakeProvider.calls.size).to eq(2)
           call, result = FakeProvider.calls.last.fetch(:messages).last(2)
           expect(result.tool_call_id).to eq(call.tool_calls.first.id)
-          expect(result.text).to start_with("#{payload[0, limit]}\n\n[TRUNCATED:")
+          expect(result.text.length).to be <= limit
+          preview = Legion::JSON.load(result.text)
+          expect(preview).to start_with('[TRUNCATED:')
+          expect(preview).to include(payload[0, 80])
+          expect(preview).not_to include(entries[200][:name])
           expect(result.text).not_to include(entries.last[:name])
           expect(result.text).to be_valid_encoding
         end

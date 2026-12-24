@@ -33,6 +33,7 @@ RSpec.describe Legion::LLM::Settings do
         max_calls_per_turn:        100,
         consecutive_failure_limit: 2,
         result_max_dispatch_chars: 5_000,
+        preserve_active_json:      true,
         python_venv_dir:           '~/.legionio/python'
       )
       expect(described_class.default.dig(:tools, :timeouts)).to eq(

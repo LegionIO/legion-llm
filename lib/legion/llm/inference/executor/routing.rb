@@ -87,6 +87,9 @@ module Legion
             )
             @gaia_injected_system = @cached_injected_system if @gaia_projection
             messages = @human_identity || @gaia_handoff ? gaia_turn_messages(messages: @request.messages) : @request.messages
+            # A full client replay already trims older tool results at
+            # dispatch. Select a lane for the same canonical projection.
+            messages = trim_oversized_tool_results_pure(messages) if messages.any? { |row| tool_result_message?(row) }
             routed = @request.with(system: @cached_injected_system, messages: messages, tools: @request.tools_disabled? ? [] : @request.tools)
             @router = Legion::LLM::Router.new(request: routed, operation: operation, body_model: body_model,
                                               caller_system: @request.system, injected_turn_bytes: @gaia_turn_bytes.to_i)

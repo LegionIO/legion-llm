@@ -26,6 +26,25 @@ RSpec.describe Legion::LLM::Inference::Steps::ToolHistory do
   end
 
   describe '#step_tool_history_inject' do
+    it 'keeps old and ambiguous summaries and removes only results verified in the current replay' do
+      history = [
+        { tool: 'old', result: 'legacy' },
+        { tool: 'covered', result: 'already present', result_signature: 'known' },
+        { tool: 'ambiguous', result: 'other occurrence', result_signature: 'reused' },
+        { tool: 'ambiguous', result: 'different occurrence', result_signature: 'reused' }
+      ]
+      allow(Legion::LLM::Inference::Conversation).to receive(:read_sticky_state).and_return(tool_call_history: history)
+      instance.request = fake_request('thread')
+      instance.instance_variable_set(:@replayed_tool_results, { 'known' => 1, 'reused' => 1 })
+      instance.step_tool_history_inject
+
+      content = instance.enrichments.fetch('tool:call_history')
+      expect(content.dig(:data, :entry_count)).to eq(3)
+      expect(content[:content]).to include('legacy', 'other occurrence', 'different occurrence')
+      expect(content[:content]).not_to include('already present')
+      expect(history.size).to eq(4)
+    end
+
     it 'does nothing when history is empty' do
       allow(Legion::LLM::Inference::Conversation).to receive(:read_sticky_state).and_return({})
       instance.instance_variable_set(:@request, fake_request('c1'))

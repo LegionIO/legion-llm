@@ -13,7 +13,7 @@ module Legion
         module HumanTurn
           include Legion::Logging::Helper
 
-          Origin = ::Data.define(:digest, :submission, :reply, :conversation, :screened, :plain_text, :history, :client_request)
+          Origin = ::Data.define(:digest, :submission, :reply, :conversation, :screened, :plain_text, :history, :client_request, :server_blocks)
           ToolResults = ::Data.define(:conversation, :ids, :screened, :prompt, :client_request)
           private_constant :Origin, :ToolResults
 
@@ -81,8 +81,17 @@ module Legion
               items = body.values_at(:messages, :input).find { |rows| rows.is_a?(Array) && rows.last.equal?(current) }
               { human_turn: Origin.new(digest: Digest::SHA256.hexdigest(text).freeze, submission: submission&.dup&.freeze,
                                        reply: reply&.dup&.freeze, conversation: conversation&.dup&.freeze,
+                                       server_blocks: server_blocks?(message: items&.at(-2)),
                                        history: prior_messages(items: items, block_separator: block_separator), client_request: client_request,
                                        screened: !defined?(Legion::Gaia.excluded_turn?).nil?, plain_text: plain_text_reply?(body: body)) }
+            end
+
+            # An incomplete Messages exchange must not look like a plain
+            # assistant answer after a translator omits unmatched blocks.
+            def server_blocks?(message:, **)
+              return false unless message.is_a?(Hash) && message[:role].to_s == 'assistant' && message[:content].is_a?(Array)
+
+              message[:content].any? { |block| block.is_a?(Hash) && %w[server_tool_use server_tool_result].include?(block[:type].to_s) }
             end
 
             def chat_request(body:, **)
@@ -258,6 +267,7 @@ module Legion
             def non_dialogue?(fields:, role:, **)
               return true if fields.values_at(:name, :refusal).any?
               return true if fields[:phase] && fields[:phase].to_s != 'final_answer'
+              return true if role == :assistant && fields[:status] && fields[:status].to_s != 'completed'
 
               role == :user && fields.values_at(:reasoning, :reasoning_content, :thinking, :redacted_thinking).any?
             end
@@ -478,7 +488,14 @@ module Legion
             return request unless request.metadata.key?(:human_turn)
 
             marker = request.metadata[:human_turn]
-            @turn_origin = marker if marker.is_a?(Origin)
+            if marker.is_a?(Origin)
+              @incomplete_server_history = marker.server_blocks && request.messages[-3]&.role != :tool
+              if @incomplete_server_history
+                @turn_origin = marker.with(history: nil) if marker.submission || marker.reply
+              else
+                @turn_origin = marker
+              end
+            end
             request.with(metadata: request.metadata.except(:human_turn))
           end
 
@@ -677,6 +694,11 @@ module Legion
                 entry = state.active_answer(entry: entry) if message.role == :assistant
                 next [] unless entry
 
+                if message.role == :assistant
+                  reply_index = @request.messages.size - index - 2
+                  next [] unless state.matching_server_turn?(messages: @request.messages, answer: entry, reply_index: reply_index)
+                end
+
                 parent = entry[:delivered_prompt_id]
                 text = replayed_text(entry: entry, submitted: original.last, canonical: message.text)
                 [message.role, text, entry, copy_id]
@@ -792,7 +814,7 @@ module Legion
             return unless wire == (entry[:rendered_signature] || entry[:displayed_signature])
 
             text = submitted.byteslice(-size, size)
-            text if canonical == submitted || (entry[:displayed_signature] && canonical.end_with?(text))
+            text if canonical == submitted || canonical == text || (entry[:displayed_signature] && canonical.end_with?(text))
           end
 
           # No text or conversation ID is a submission ID. A replay without a
@@ -834,6 +856,10 @@ module Legion
             # Reconciliation retains deleted entries. Neither a matched pair
             # nor an equivalent regenerated pair may supply deleted evidence.
             matched = matches.last(2).map { |_, position| state.entries.fetch(position) }
+            if !state.latest_pair && answer[:delivered_prompt_id]
+              start = state.position_for(message_id: answer[:delivered_prompt_id])
+              matched = state.entries[start..] if start
+            end
             item_ids = (matched | Array(state.latest_pair)).map { |entry| entry.fetch(:message_id) }
             return if Legion::LLM::Inference::Conversation.tombstoned?(conversation_id: key, item_ids: item_ids)
 
@@ -847,8 +873,13 @@ module Legion
             index = matches.last.last
             reply = state.entries[index]
             return unless reply[:origin] == :generated
-            return reply if !state.latest_pair && index == state.entries.size - 1
-            return unless state.latest_pair
+
+            unless state.latest_pair
+              return unless index == state.entries.size - 1 && reply[:delivered_prompt_id]
+              return unless state.matching_server_turn?(messages: @request.messages, answer: reply, reply_index: signatures.size - 2, signatures: signatures)
+
+              return reply
+            end
 
             prompt, latest = state.latest_pair
             return unless prompt[:signature] == signatures[-3] && latest[:signature] == reply[:signature]

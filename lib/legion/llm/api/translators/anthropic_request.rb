@@ -84,7 +84,7 @@ module Legion
 
             msg = { role: :assistant, content: text_parts.join(separator) }
             msg[:tool_calls] = tool_calls if tool_calls.any?
-            [msg]
+            Legion::LLM::API::ClientTranslators::AnthropicMessages.completed_server_messages(content: content) << msg
           end
 
           def self.normalize_user_message(content)

@@ -92,6 +92,39 @@ module Legion
             env['HTTP_X_LEGION_CONVERSATION_ID'] || body[:conversation_id] || env['HTTP_THREAD_ID'] || env['HTTP_X_CLAUDE_CODE_SESSION_ID']
           end
 
+          # Both Messages routes accept a completed call and its typed result.
+          # Neither block can become a pending request to execute a tool.
+          def self.completed_server_messages(content:, **)
+            pending = {}
+            messages = []
+            content.each do |raw|
+              next unless raw.is_a?(Hash)
+
+              block = raw.transform_keys(&:to_sym)
+              id = block[:id]
+              case block[:type].to_s
+              when 'server_tool_use'
+                return [] unless id.is_a?(String) && !id.empty? && !pending.key?(id) && block[:input].is_a?(Hash)
+                return [] unless block[:name].is_a?(String) && !block[:name].empty?
+
+                pending[id] = block
+              when 'server_tool_result'
+                action = pending.delete(id)
+                parts = block[:content]
+                return [] unless action && parts.is_a?(Array) && parts.one? && parts.first.is_a?(Hash)
+
+                row = parts.first.transform_keys(&:to_sym)
+                return [] unless row[:type].to_s == 'text' && row[:text].is_a?(String)
+
+                call = { id: id, name: action[:name], arguments: action[:input], source: :mcp,
+                         status: block[:is_error] ? :error : :success, result: row[:text] }
+                messages << { role: :assistant, content: '', tool_calls: [call] }
+                messages << { role: :tool, tool_call_id: id, name: action[:name], content: row[:text] }
+              end
+            end
+            pending.empty? ? messages : []
+          end
+
           # Build an Inference::Request from a parsed Canonical::Request +
           # the raw env (the executor still consumes Inference::Request as of
           # P4a; this is the Phase-5 bridge).
@@ -560,8 +593,7 @@ module Legion
               when 'tool_use'
                 tool_calls << { id: bs[:id], name: bs[:name], arguments: bs[:input] || {} }
               when 'thinking', 'redacted_thinking', 'server_tool_use', 'server_tool_result'
-                # Preserve the existing replay policy for thinking and completed
-                # daemon activity; neither becomes a client-owned pending call.
+                # Completed server exchanges are accounted for separately.
                 next
               else
                 raise Legion::LLM::Errors::InvalidRequest, "Unsupported assistant content block type: #{type}"
@@ -570,7 +602,7 @@ module Legion
 
             msg = { role: :assistant, content: canonical_message_content(parts: text_parts) }
             msg[:tool_calls] = tool_calls if tool_calls.any?
-            [msg]
+            self.class.completed_server_messages(content: content) << msg
           end
 
           def normalize_user_message(content:, **)

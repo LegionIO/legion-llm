@@ -25,6 +25,15 @@ module Legion
             conv_id = Legion::LLM::Inference::Conversation.history_key(request: @request)
             state   = Legion::LLM::Inference::Conversation.read_sticky_state(conv_id)
             history = state[:tool_call_history] || []
+            if @replayed_tool_results
+              # Only omit exact receipts already present as typed rows.
+              # Preserve legacy summaries and ambiguous reused call IDs.
+              counts = history.filter_map { |entry| entry[:result_signature] }.tally
+              history = history.reject do |entry|
+                signature = entry[:result_signature]
+                signature && @replayed_tool_results[signature] == counts[signature]
+              end
+            end
             if history.empty?
               log_step_debug(:tool_history, :skipped, reason: :empty_history)
               return

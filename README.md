@@ -242,12 +242,19 @@ cached OpenAI Chat system text. History reduction applies leading-thinking remov
 and `tools.result_max_dispatch_chars` to both strings and annotated text blocks;
 surviving blocks retain their metadata and media remain in order. The tool-result
 cap is shared across text blocks in a message, not applied separately to each block.
-The same setting limits each completed server tool result on provider
-continuations and replacement attempts. Previews contain up to that many
-characters followed by a truncation notice. Set the limit to zero to leave
-the result intact. A request that still exceeds the selected context fails
-the ordinary dispatch check. Clients and the conversation journal keep the
-complete result and its original call ID.
+The same limit applies to active server tool results. Plain text previews
+end with a truncation notice. With `tools.preserve_active_json` enabled
+by default, an active JSON object or array stays intact when it fits the
+selected provider's context, including the system prompt, available tools
+and reserved output. Set this switch to `false` for a strict character
+limit on those results as well. Large JSON previews are clearly marked
+strings, so a model can distinguish them from a complete object.
+
+Set `tools.result_max_dispatch_chars` to zero to disable trimming. The
+router still checks the complete request before dispatch. Client responses
+and the conversation journal keep the full result and original call ID.
+A follow-up can reuse a matching tool exchange without another execution
+or a second copy of its result in the system prompt.
 
 For a tool name longer than the provider's 64-character limit, the proxy
 keeps a readable prefix and a stable digest suffix. Registry lookup and named
