@@ -208,12 +208,21 @@ module Legion
           retained.map(&:to_h)
         end
 
+        # Some direct callers supply the thread identifier for every turn.
+        # It identifies the conversation but cannot identify an execution.
+        def thread_request?(request:, **)
+          request.id.is_a?(String) && request.id == request.conversation_id && !request.id.strip.empty?
+        end
+
         # Keep the established request ID on events and transport headers.
         # The exchange identifies one execution across both publications.
         def execution_references(request:, execution_id:, context: nil, **)
-          return {} unless execution_id && request.caller.is_a?(Hash) && request.caller[:path]
+          return {} unless execution_id
 
-          public_id = request.id == request.conversation_id ? execution_id : request.id
+          http = request.caller.is_a?(Hash) && request.caller[:path]
+          return {} unless http || (execution_id != request.id && thread_request?(request: request))
+
+          public_id = http && request.id == request.conversation_id ? execution_id : request.id
           context ||= { conversation_id: request.conversation_id }.compact
           { request_id: public_id, exchange_id: execution_id, message_context: context.merge(request_id: public_id, exchange_id: execution_id) }
         end

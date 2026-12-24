@@ -75,6 +75,47 @@ RSpec.describe 'Ledger execution references', type: :request do
     expect(executor.send(:fleet_message_context)).to eq(request_id: 'service-request', conversation_id: thread_id)
   end
 
+  it 'separates direct turns with a shared thread ID and keeps their caller reference' do
+    caller = { source: 'service', requested_by: { type: :service, identity: 'fixture' } }
+    options = { caller: caller, request_id: thread_id, conversation_id: thread_id }
+    replies = [Legion::LLM.chat(message: 'First', **options), Legion::LLM.chat(message: 'Next', **options) { |_chunk| nil }]
+    expect(replies.map(&:request_id)).to eq([thread_id, thread_id])
+    expect(audits.size).to eq(2)
+    expect(meters.size).to eq(2)
+    references = audits.map { |event| event.fetch(:exchange_id) }
+    expect(references.uniq.size).to eq(2)
+    expect(references).to all(match(/\Aexch_[0-9a-f]{24}\z/))
+    expect(meters.map { |event| event.fetch(:exchange_id) }).to eq(references)
+    [audits, meters].each do |events|
+      events.each_with_index do |event, index|
+        expect(event).to include(request_id: thread_id, conversation_id: thread_id)
+        expect(event[:message_context]).to include(request_id: thread_id, exchange_id: references[index], conversation_id: thread_id)
+      end
+    end
+  end
+
+  it 'reuses the same direct execution through tool rounds and repeated normalization' do
+    MatrixHelper.register_legion_tool!
+    caller = { source: 'service', requested_by: { type: :service, identity: 'fixture' } }
+    response = FakeProvider.with_scenario(:server_tool_legion) do
+      Legion::LLM.chat(message: 'list legionio tools', request_id: thread_id, conversation_id: thread_id, caller: caller)
+    end
+    expect(response.request_id).to eq(thread_id)
+    expect(FakeProvider.calls.size).to eq(2)
+    executor = executors.first
+    context = executor.send(:fleet_message_context)
+    expect(context).to include(request_id: thread_id, conversation_id: thread_id, exchange_id: match(/\Aexch_[0-9a-f]{24}\z/))
+    expect(tools.size).to eq(1)
+    [audits.fetch(0), meters.fetch(0), tools.pop].each do |event|
+      expect(event).to include(request_id: thread_id, exchange_id: context[:exchange_id])
+      expect(event[:message_context]).to include(context)
+    end
+    2.times { executor.send(:step_request_normalization) }
+    expect(executor.send(:fleet_message_context)).to eq(context)
+  ensure
+    MatrixHelper.unregister_legion_tool!
+  end
+
   it 'joins the server tool with its prompt and meter across provider rounds' do
     MatrixHelper.register_legion_tool!
     FakeProvider.with_scenario(:server_tool_legion) { submit(text: 'list legionio tools', request_id: 'tool-request') }

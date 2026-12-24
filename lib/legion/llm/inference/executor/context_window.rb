@@ -520,7 +520,7 @@ module Legion
 
                   Legion::Extensions::Llm::Canonical::ToolCall.from_hash(call)
                 rescue ArgumentError => e
-                  handle_exception(e, level: :debug, operation: :history_dedup_key)
+                  handle_exception(e, level: :warn, operation: :history_dedup_key)
                   call
                 end
                 attributes = attributes.merge(tool_calls: calls)
@@ -565,7 +565,7 @@ module Legion
             value = Legion::JSON.parse(content, symbolize_names: false)
             value.is_a?(Hash) || value.is_a?(Array)
           rescue Legion::JSON::ParseError => e
-            handle_exception(e, level: :debug, operation: :parse_tool_result)
+            handle_exception(e, level: :warn, operation: :parse_tool_result)
             false
           end
 

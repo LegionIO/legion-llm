@@ -18,6 +18,17 @@ RSpec.describe Legion::LLM::Inference::Executor, 'context window enforcement' do
     allow(Legion::LLM::Audit).to receive(:emit_prompt)
   end
 
+  it 'warns on a malformed serialized tool call and keeps the ordinary text key' do
+    row = { role: :assistant, content: 'check', tool_calls: [{ id: 'call-1', name: 'count', arguments: 3 }] }
+    expect(executor).to receive(:handle_exception).with(an_instance_of(ArgumentError), level: :warn, operation: :history_dedup_key)
+    expect(executor.send(:history_dedup_key, row, pending: {})).to eq(%w[assistant check])
+  end
+
+  it 'warns about incomplete tool JSON and preserves plain-text handling' do
+    expect(executor).to receive(:handle_exception).with(an_instance_of(Legion::JSON::ParseError), level: :warn, operation: :parse_tool_result)
+    expect(executor.send(:structured_tool_result?, content: '{"count":')).to be(false)
+  end
+
   describe '#enforce_context_window' do
     context 'when tool definitions push total tokens over the context window' do
       let(:tools) do

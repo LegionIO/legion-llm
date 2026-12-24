@@ -1,5 +1,11 @@
 # Legion LLM Changelog
 
+## [0.16.104] - 2026-12-24
+
+### Fixed
+- Report invalid history calls and malformed tool JSON as warnings through the existing exception handler. Keep their text fallback.
+- Keep separate Ledger executions when a direct client reuses its conversation ID as its request ID. Retain the supplied reference on the response and events and reuse the same exchange during each execution.
+
 ## [0.16.103] - 2026-12-24
 
 ### Fixed

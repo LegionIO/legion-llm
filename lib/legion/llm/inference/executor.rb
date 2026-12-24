@@ -170,10 +170,12 @@ module Legion
           @warnings = []
           @timestamps = { received: Time.now }
           @raw_response = nil
-          # HTTP clients can reuse a request ID across retries and tool
-          # continuations. Keep it on the wire. Give each execution one
-          # stable Ledger reference, including preflight and provider retries.
-          @execution_request_id = Legion::LLM::Inference::Tracing.exchange_id if request.caller.is_a?(Hash) && request.caller[:path]
+          # HTTP clients can reuse an ID, and a direct caller can pass its
+          # thread ID as the request ID. Keep one stable Ledger reference
+          # per execution, including preflight and provider retries.
+          if (request.caller.is_a?(Hash) && request.caller[:path]) || Legion::LLM::Inference::AuditPublisher.thread_request?(request:)
+            @execution_request_id = Legion::LLM::Inference::Tracing.exchange_id
+          end
           @exchange_id = @execution_request_id
           @discovered_tools = []
           @triggered_tools = []
