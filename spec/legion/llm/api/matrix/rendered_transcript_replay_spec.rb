@@ -647,6 +647,24 @@ RSpec.describe 'Exact replay of a delivered server tool transcript' do
     end
   end
 
+  it 'keeps a new identical question distinct after an interrupted retry of a delivered answer' do
+    output = ['Visible reply.', 'Unseen retry.', 'Independent reply.', 'Last reply.']
+    allow(FakeProvider::Fixtures).to receive(:text_response).and_wrap_original do |original, model|
+      original.call(model).with(text: output.shift)
+    end
+    earlier, finish = render(messages: [first], request_id: 'original')
+    finish.call
+    render(messages: [first], request_id: 'original').last.call(error: Errno::EPIPE.new)
+    expect(history.messages(history_key, visible_only: true).map { |row| row[:content] }).to eq([first[:content], earlier])
+    expect(history.raw_messages(history_key).map { |row| row[:content] }).to include('Unseen retry.')
+
+    supplied = [first, { role: 'assistant', content: earlier }, first]
+    render(messages: supplied, request_id: 'independent').last.call
+    render(messages: [second], request_id: 'last').last.call
+    visible = FakeProvider.calls.last.fetch(:messages).reject { |row| row.role == :system }
+    expect(visible.map(&:text)).to eq([first[:content], earlier, first[:content], 'Independent reply.', second[:content]])
+  end
+
   it 'retains just the latest unconfirmed answer on subsequent turns without granting delivery credit' do
     outputs = ['First reply.', 'Second reply.', 'Next reply.', 'Last reply.']
     allow(FakeProvider::Fixtures).to receive(:text_response).and_wrap_original do |original, model|

@@ -121,6 +121,32 @@ RSpec.describe Legion::LLM::Inference::Conversation, 'turn context' do
     expect(contexts(messages: [prompt, follow_up]) { true }).to be_empty
   end
 
+  it 'omits a cold replacement from replay until its own rendered reply is confirmed' do
+    receipt = store(submission: 'a' * 64, previous_delivery: true, delivered: false)
+    held = described_class.read_snapshot(conversation_id: key, visible_only: true)
+    expect(held.messages.map { |row| row[:content] }).to eq([prompt.text])
+    expect(described_class.raw_messages(key).map { |row| row[:content] }).to eq([prompt.text, answer.text])
+    expect(contexts { true }).to be_empty
+
+    target = { conversation_id: key, generation: receipt[:generation], prompt_id: receipt[:request_messages].last[:id],
+               message_id: receipt[:assistant_message][:id] }
+    described_class.record_rendered_reply(**target, answer_digest: 'b' * 64)
+    expect(described_class.messages(key, visible_only: true)).to eq(held.messages)
+    signature = Legion::LLM::Inference::Conversation::ReplayState.signature(message: answer)
+    described_class.record_rendered_reply(**target, answer_digest: signature)
+    expect(described_class.messages(key, visible_only: true).map { |row| row[:content] }).to eq([prompt.text, answer.text])
+    expect(held.messages.map { |row| row[:content] }).to eq([prompt.text])
+    expect(contexts { true }).to eq(0 => guidance.block)
+  end
+
+  it 'leaves ordinary unconfirmed snapshots alone without a scoped submission' do
+    store(owner: 'thread', submission: 'a' * 64, previous_delivery: true, delivered: false)
+    store(previous_delivery: true, delivered: false)
+    ['thread', key].each do |owner|
+      expect(described_class.messages(owner, visible_only: true).map { |row| row[:content] }).to eq([prompt.text, answer.text])
+    end
+  end
+
   it 'does not pair an unconfirmed answer with an issued note' do
     store(delivered: false)
     expect(contexts { true }).to be_empty

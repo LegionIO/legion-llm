@@ -1364,9 +1364,11 @@ module Legion
             )
           end
           client_calls = pending_client_calls
+          # Direct Ruby callers return the result without a Rack write callback.
+          http = @request.caller.is_a?(Hash) && @request.caller[:path]
           receipt = Legion::LLM::Inference::Conversation.ingest_turn(
             conversation_id: conv_id, messages: journal_input, history_mode: @replayed_continuation ? :replay : @request.history_mode,
-            protected_context: @protected_conversation_context, submission: @history_submission,
+            protected_context: @protected_conversation_context, submission: @history_submission, previous_delivery: http && @gaia_advisory_reference&.dig(:delivered),
             turn_context: gaia_context_for_history(pending: !client_calls.nil?),
             client_calls: client_calls, client_results: @client_results,
             generated_messages: context_store_generated_messages, assistant_message: assistant,

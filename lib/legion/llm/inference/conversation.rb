@@ -63,7 +63,7 @@ module Legion
               next if expected_generation && record[:generation] != expected_generation
 
               record[:write_monitor].synchronize do
-                rows = record[:messages].reject { |message| internal_role?(message[:role]) }
+                rows = records_for_read(record: record, visible_only: visible_only).reject { |message| internal_role?(message[:role]) }
                 ordered = chain_or_seq(rows)
                 detached(visible_only ? visible_rows(rows: ordered) : ordered)
               end
@@ -95,7 +95,7 @@ module Legion
           end
 
           def ingest_turn(conversation_id:, messages:, generated_messages:, assistant_message:, task_id: nil, history_mode: :replay, protected_context: false,
-                          client_calls: nil, client_results: nil, turn_context: nil, submission: nil, **)
+                          client_calls: nil, client_results: nil, turn_context: nil, submission: nil, previous_delivery: false, **)
             raise ArgumentError, 'history_mode must be :delta or :replay' unless %i[delta replay].include?(history_mode)
             raise ArgumentError, 'Expected a TurnContext' unless turn_context.nil? || turn_context.is_a?(Legion::LLM::Inference::Conversation::TurnContext)
 
@@ -140,8 +140,8 @@ module Legion
                   generated_bindings << { message_id: prepared_assistant[:id], signature:, origin: signature ? :generated : :opaque }
                 end
                 if submission
-                  bind_submission!(submission: submission, input: input, matches_by_input: matches_by_input,
-                                   input_bindings: input_bindings, generated_bindings: generated_bindings)
+                  bind_submission!(submission: submission, state: state, answer: prepared_assistant, previous_delivery: previous_delivery,
+                                   matches_by_input: matches_by_input, input_bindings: input_bindings, generated_bindings: generated_bindings)
                 end
                 next_state = state.merge(input_bindings:, matches:, generated_bindings:, client_calls: client_calls, client_results: client_results)
                 new_generated = prepared_generated + (prepared_assistant ? [prepared_assistant] : [])
@@ -499,7 +499,9 @@ module Legion
           def with_history_snapshot(conversation_id:, create: false, wait: true, visible_only: false, **)
             result = nil
             with_maintenance(conversation_id, create:, wait:) do |record, lease|
-              raw = record[:write_monitor].synchronize { detached(record[:messages], immutable: true) }
+              raw = record[:write_monitor].synchronize do
+                detached(records_for_read(record: record, visible_only: visible_only), immutable: true)
+              end
               public_rows = raw.reject { |message| internal_role?(message[:role]) }
               snapshot = Snapshot.new(lease:, raw_messages: raw, messages: chain_or_seq(public_rows), visible_only: visible_only)
               lease.snapshot = snapshot
@@ -511,7 +513,7 @@ module Legion
           def read_snapshot(conversation_id:, visible_only: false, **)
             with_record(conversation_id, create: false) do |record|
               record[:write_monitor].synchronize do
-                raw = detached(record[:messages], immutable: true)
+                raw = detached(records_for_read(record: record, visible_only: visible_only), immutable: true)
                 public_rows = raw.reject { |message| internal_role?(message[:role]) }
                 Snapshot.new(lease: nil, generation: record[:generation], revision: record[:revision], protected_context: record[:protected_context],
                              raw_messages: raw, messages: chain_or_seq(public_rows), owned_regular_ids: [], visible_only: visible_only)
@@ -859,6 +861,11 @@ module Legion
             detached(message)
           end
 
+          def records_for_read(record:, visible_only:, **)
+            rows = record[:messages]
+            visible_only ? record[:replay_state].visible_attempts(rows: rows) : rows
+          end
+
           def scoped_submission(conversation_id:, submission:, input:, **)
             return unless conversation_id.is_a?(HistoryKey) && input.last&.role == :user
 
@@ -883,9 +890,21 @@ module Legion
           # Generation precedes the Rack write. Keep the association
           # even if the result never reaches the client. An older,
           # re-sent prompt retains its original submission.
-          def bind_submission!(submission:, input:, matches_by_input:, input_bindings:, generated_bindings:, **)
-            input_bindings.last[:submission] = submission unless matches_by_input.key?(input.length - 1)
+          def bind_submission!(submission:, state:, answer:, previous_delivery:, matches_by_input:, input_bindings:, generated_bindings:, **)
+            prompt = input_bindings.last
+            fresh = !matches_by_input.key?(input_bindings.length - 1)
+            prompt[:submission] = submission if fresh
             generated_bindings.each { |item| item[:submission] = submission }
+            return unless answer
+
+            prior = state.submitted_prompt(submission: submission, signature: prompt[:signature])
+            return unless previous_delivery == true || prior&.dig(:delivered_answer_id)
+
+            # Keep the submitted question on a cold journal. Only a confirmed
+            # write can publish the replacement answer and its generated rows.
+            id = answer.fetch(:id)
+            prompt[:replacement_id] = id if prior && fresh
+            generated_bindings.each { |binding| binding[:replacement_id] = id }
           end
 
           def canonical_storage_row(message:, conversation_id:, task_id:)

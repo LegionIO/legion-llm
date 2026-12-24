@@ -1,5 +1,10 @@
 # Legion LLM Changelog
 
+## [0.16.105] - 2026-12-24
+
+### Fixed
+- Preserve the last delivered answer when writing a replacement fails. Keep the interrupted attempt in the raw journal and exclude it from visible history and replay matching, so a later identical question stays a separate turn.
+
 ## [0.16.104] - 2026-12-24
 
 ### Fixed

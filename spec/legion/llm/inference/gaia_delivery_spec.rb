@@ -469,6 +469,19 @@ RSpec.describe Legion::LLM::Inference::Executor, 'GAIA provider handoff', :ssot_
           expect(stored.map { |row| row[:content] }).to include(draft, 'Reader result one')
         end
 
+        it 'keeps a direct Ruby retry visible without treating a prior GAIA credit as a new write' do
+          allow(Legion::Gaia).to receive(:observe_turn).and_return(observed: false, reason: :duplicate, same_turn: true, context_key: 'project-a')
+          allow(Legion::Gaia).to receive(:advise).and_return(advice.merge(selected: selected.merge(delivered: true)))
+          allow(Legion::Gaia).to receive(:advisory_current?).with(hash_including(delivered: true)).and_return(true)
+          repeated = client_round(messages: [terminal], answer: 'Direct answer.')
+          expect(repeated.delivery_receipt { draft }).to be_nil
+
+          history = Legion::LLM::Inference::Conversation
+          key = history.history_key(conversation_id: thread, requested_by: caller_data[:requested_by])
+          expect(history.messages(key, visible_only: true).map { |row| row[:content] }).to eq([terminal[:content], 'Direct answer.'])
+          expect(history.replay_state(conversation_id: key).delivered_answer).to be_nil
+        end
+
         it 'preserves the previous answer and tool result when the same words begin a fresh submission' do
           first = client_round(messages: [terminal], call_id: 'one')
           client_round(messages: first, answer: draft)

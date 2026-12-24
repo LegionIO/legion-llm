@@ -205,11 +205,17 @@ module Legion
               end
               if entry[:rendered_signature] && entry[:origin] == :generated
                 binding[:rendered_signature] = entry[:rendered_signature].dup.freeze
-                (@signature_positions[binding[:rendered_signature]] ||= []) << @by_id.size
                 @has_rendered_replies = true
               end
-              (@signature_positions[binding[:signature]] ||= []) << @by_id.size if binding[:signature]
-              @by_id[binding[:message_id]] = @by_id.size
+              position = @by_id.size
+              if entry[:replacement_id]
+                binding[:replacement_id] = entry[:replacement_id].dup.freeze
+                @has_replacements = true
+              else
+                (@signature_positions[binding[:rendered_signature]] ||= []) << position if binding[:rendered_signature]
+                (@signature_positions[binding[:signature]] ||= []) << position if binding[:signature]
+              end
+              @by_id[binding[:message_id]] = position
               binding.freeze
             end.freeze
             @latest_pair = latest_pair_ids&.map { |id| @entries.fetch(@by_id.fetch(id)) }&.freeze
@@ -226,6 +232,22 @@ module Legion
           end
 
           def position_for(message_id:, **) = @by_id[message_id]
+
+          # Keep pending replacement rows in the raw journal until
+          # the renderer confirms the exact answer for this owner.
+          def visible_attempts(rows:, **)
+            return rows unless @has_replacements
+
+            rows.reject { |row| binding_for(message_id: row[:id])&.key?(:replacement_id) }
+          end
+
+          def submitted_prompt(submission:, signature:, **)
+            @signature_positions[signature]&.reverse_each do |position|
+              prompt = entries[position]
+              return prompt if prompt[:origin] == :input && prompt[:submission] == submission
+            end
+            nil
+          end
 
           # Regeneration can put an older answer after its replacement.
           # Only a confirmed write updates the prompt's active answer ID.
@@ -489,8 +511,15 @@ module Legion
               # parent link never becomes a second replay signature.
               return self unless binding[:signature] == digest && delivery_pair?(answer: binding, prompt_id: delivered_prompt_id)
 
-              return dup.bind_delivery(answer: binding, prompt_id: delivered_prompt_id, response_digest: response_digest,
-                                       answer_bytes: answer_bytes, displayed_signature: displayed_signature, progress_signature: progress_signature)
+              source = self
+              if binding[:replacement_id]
+                # Only this exact write can release the corresponding attempt.
+                released = entries.map { |entry| entry[:replacement_id] == message_id ? entry.except(:replacement_id) : entry }
+                source = self.class.new(entries: released, latest_pair_ids: latest_pair&.map { |entry| entry[:message_id] }, client_handoff: client_handoff)
+                binding = source.binding_for(message_id: message_id)
+              end
+              return source.dup.bind_delivery(answer: binding, prompt_id: delivered_prompt_id, response_digest: response_digest,
+                                              answer_bytes: answer_bytes, displayed_signature: displayed_signature, progress_signature: progress_signature)
             end
             return self if binding[:rendered_signature]
 
@@ -694,6 +723,8 @@ module Legion
 
           def matching?(signature:, journal_index:)
             entry = entries[journal_index]
+            return false if entry[:replacement_id]
+
             !signature.nil? && (signature == entry[:signature] || signature == entry[:rendered_signature])
           end
 

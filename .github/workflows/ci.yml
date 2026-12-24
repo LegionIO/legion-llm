@@ -11,7 +11,7 @@ jobs:
     uses: LegionIO/.github/.github/workflows/ci.yml@main
     with:
       companion-gems: >-
-        {"lex-llm":{"repository":"LegionIO/lex-llm","ref":"0dfba89882cb41f845fbb64404923f7cfa533eba"},"legion-mcp":{"repository":"LegionIO/legion-mcp","ref":"5fcb32bcf0a6da2c8adc739cdbdd7c3a7eb37365"}}
+        {"lex-llm":{"repository":"LegionIO/lex-llm","ref":"0dfba89882cb41f845fbb64404923f7cfa533eba"},"legion-mcp":{"repository":"LegionIO/legion-mcp","ref":"8ebd180de827028f76e20d65801b9362e376ced2"}}
 
   lint:
     uses: LegionIO/.github/.github/workflows/lint-patterns.yml@main
@@ -20,7 +20,7 @@ jobs:
     uses: LegionIO/.github/.github/workflows/security-scan.yml@main
     with:
       companion-gems: >-
-        {"lex-llm":{"repository":"LegionIO/lex-llm","ref":"0dfba89882cb41f845fbb64404923f7cfa533eba"},"legion-mcp":{"repository":"LegionIO/legion-mcp","ref":"5fcb32bcf0a6da2c8adc739cdbdd7c3a7eb37365"}}
+        {"lex-llm":{"repository":"LegionIO/lex-llm","ref":"0dfba89882cb41f845fbb64404923f7cfa533eba"},"legion-mcp":{"repository":"LegionIO/legion-mcp","ref":"8ebd180de827028f76e20d65801b9362e376ced2"}}
 
   version-changelog:
     uses: LegionIO/.github/.github/workflows/version-changelog.yml@main
