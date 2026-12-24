@@ -115,6 +115,10 @@ module Legion
           # Rebuild only the selected catalogue and its authority maps. The
           # completed executions and repeat guard belong to the whole request.
           def clear_native_tool_catalog
+            # A replacement can omit tools entirely. Keep earlier injection
+            # events but clear the totals before projecting its catalogue.
+            @context_accounting[:tokens][:tool_definition_estimated_tokens] = 0
+            @context_accounting[:counts][:tool_definition_count] = 0
             @native_dispatch_tools = nil
             @native_tool_definitions = nil
             @native_tool_source_map.clear

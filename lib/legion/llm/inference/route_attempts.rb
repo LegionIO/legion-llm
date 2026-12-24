@@ -70,6 +70,10 @@ module Legion
               raw_dispatch_options: raw_options, stream_block: stream_block
             )
           end.tap do |response|
+            # Measure the final round after projection. SSOT folds the system into
+            # these messages, while legacy dispatch keeps it in the options.
+            @submitted_text_tokens = ContextAccounting.estimate_message_tokens(dispatch_messages) +
+                                     ContextAccounting.estimate_text_tokens(dispatch_options[:system])
             remember_usage(usage: response.usage) if response.is_a?(Legion::Extensions::Llm::Canonical::Response)
           end
         end

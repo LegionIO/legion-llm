@@ -1437,16 +1437,16 @@ module Legion
         end
 
         def finalize_context_accounting
+          # Prompt audit and metering can run in either order. Reconcile once.
+          return @finalized_context_accounting if @finalized_context_accounting
+
           tokens = @context_accounting[:tokens]
           tokens[:request_message_estimated_tokens] = ContextAccounting.estimate_message_tokens(@request.messages) + @gaia_turn_tokens.to_i
 
-          final_estimate =
-            tokens[:request_message_estimated_tokens].to_i +
-            effective_history_tokens(tokens) +
-            tokens[:rag_injected_estimated_tokens].to_i +
-            tokens[:system_prompt_estimated_tokens].to_i +
-            tokens[:tool_definition_estimated_tokens].to_i
-
+          # Loaded history and retrieval are diagnostics. The projected text
+          # already contains the portions retained after curation and replay.
+          text_estimate = @submitted_text_tokens || (tokens[:request_message_estimated_tokens] + tokens[:system_prompt_estimated_tokens].to_i)
+          final_estimate = text_estimate + tokens[:tool_definition_estimated_tokens].to_i
           tokens[:final_context_estimated_tokens] = final_estimate
 
           provider_input = provider_input_tokens_for_accounting
@@ -1471,16 +1471,7 @@ module Legion
             )
           end
 
-          @context_accounting
-        end
-
-        def effective_history_tokens(tokens)
-          loaded = tokens[:loaded_history_estimated_tokens].to_i
-          saved = tokens[:curation_saved_estimated_tokens].to_i +
-                  tokens[:archive_saved_estimated_tokens].to_i +
-                  tokens[:stripped_thinking_estimated_tokens].to_i +
-                  tokens[:context_window_saved_estimated_tokens].to_i
-          [loaded - saved, 0].max
+          @finalized_context_accounting = @context_accounting
         end
 
         def provider_input_tokens_for_accounting
@@ -1548,7 +1539,7 @@ module Legion
           # Records what signals (GAIA hints, role mappings, etc) were actually applied to the final route.
           emit_final_delivery_attribution
 
-          audit = @audit.merge(context_accounting: @context_accounting)
+          audit = @audit.merge(context_accounting: finalize_context_accounting)
           # The public token envelope supplies zero defaults. Structured callers
           # need to distinguish an omitted counter from a provider reporting zero.
           if @submission_lanes && @request.response_format.is_a?(Hash) && @request.response_format[:type] == :json_schema

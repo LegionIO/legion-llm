@@ -1,5 +1,11 @@
 # Legion LLM Changelog
 
+## [0.16.93] - 2026-12-24
+
+### Fixed
+- Measure the text and tools submitted on the final inference round. Count retained history and retrieval once, clear the previous tool counts on provider failover and reconcile the prompt audit and metering records once. Preserve reported provider usage.
+- Respect the configured JSON tool preview length. Send the complete active result when preservation is enabled and the selected context can hold it. Report an error before continuation when the requested preview cannot fit.
+
 ## [0.16.92] - 2026-12-24
 
 ### Fixed

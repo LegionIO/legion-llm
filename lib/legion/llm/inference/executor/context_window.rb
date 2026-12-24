@@ -228,6 +228,10 @@ module Legion
               next msg unless text_length > max_chars
 
               structured = structured_tool_result?(content: content)
+              # With no room even for a quoted ellipsis, an active JSON
+              # result needs a lane that can take the entire tool response.
+              next msg if structured && max_chars < 3 && block_given? && Legion::Settings[:llm][:tools][:preserve_active_json]
+
               text = trim_tool_result_content(content: content, max_chars: max_chars, original_length: text_length, structured: structured)
               preview = cw_with_content(msg, text)
               yield preview, msg if structured && block_given?
@@ -267,6 +271,8 @@ module Legion
           # Send labelled excerpts as a JSON string instead. Measure the encoded
           # value so that escaped quotes, controls and Unicode fit the limit.
           def json_tool_preview(content:, max_chars:, original_length:, **)
+            raise Legion::LLM::PipelineError.new('tools.result_max_dispatch_chars must allow at least three characters for a JSON preview', step: :tool_calls) if max_chars < 3
+
             notice = "[TRUNCATED: excerpts of #{original_length} chars]"
             head = content[0, max_chars]
             tail = content[-max_chars, max_chars]

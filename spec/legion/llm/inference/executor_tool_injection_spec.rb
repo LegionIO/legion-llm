@@ -24,6 +24,44 @@ RSpec.describe Legion::LLM::Inference::Executor, tool_registry: true do
     )
   end
 
+  context 'when a retry selects a provider without tools', :ssot_v3 do
+    [false, true].each do |stream|
+      it "reconciles only the final catalogue and keeps the earlier injection event, stream=#{stream}" do
+        sent = []
+        { 'first' => :supported, 'second' => :unsupported }.each do |name, support|
+          responder = lambda do |_operation, arguments, options, emit|
+            sent << [arguments.first, options.fetch(:tools, {}).size]
+            raise Legion::Extensions::Llm::OverloadedError.new(nil, 'busy') if name == 'first'
+
+            reply = native_dispatch_result(content: 'Ready.')
+            if emit
+              chunk = Legion::Extensions::Llm::Canonical::Chunk
+              emit.call(chunk.text_delta(request_id: 'retry', delta: reply.text))
+              emit.call(chunk.done(request_id: 'retry', stop_reason: reply.stop_reason, usage: reply.usage))
+            end
+            reply
+          end
+          activate(provider_family: 'vllm', instance_id: name, callable: SsotV3SnapshotFactory::FactoryCallable.new(responder: responder),
+                   drafts: [offering_draft(model: 'fixture-model', tier: :local, supported: %i[chat stream_chat count_tokens],
+                                           capabilities: { tools: support, streaming: :supported, thinking: :supported }, context: 200_000, max_output: 16_384)])
+        end
+        request = Legion::LLM::Inference::Request.build_for_test(
+          routing_seed: '00000000000000000000000000000003', routing: { maximum_attempts: 3 }, stream: stream,
+          messages: [{ role: :user, content: 'Check the schedule.' }], tools: [], tool_choice: { mode: :auto },
+          caller: { requested_by: { type: :service, identity: 'fixture' } }
+        )
+        run = described_class.new(request)
+        result = stream ? run.call_stream { |_| nil } : run.call
+        expect(sent.map(&:last)).to match([be_positive, 0])
+        accounting = result.audit.fetch(:context_accounting)
+        expect(accounting[:events].count { |event| event[:event_type] == :tools_injected }).to eq(1)
+        expect(accounting[:counts][:tool_definition_count]).to eq(0)
+        expect(accounting[:tokens][:tool_definition_estimated_tokens]).to eq(0)
+        expect(accounting[:tokens][:final_context_estimated_tokens]).to eq(Legion::LLM::Inference::ContextAccounting.estimate_message_tokens(sent.last.first))
+      end
+    end
+  end
+
   context 'when a continuation retries after a batch of local tools', :ssot_v3 do
     [false, true].each do |stream|
       it "projects a bounded result per call, preserving receipts and original history, stream=#{stream}" do

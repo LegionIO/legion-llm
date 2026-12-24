@@ -109,6 +109,36 @@ RSpec.describe 'Tool inventory through the execution proxy', type: :request do
     end
 
     [false, true].each do |stream|
+      [1, 2].each do |limit|
+        it "fails before another submission if the JSON marker cannot fit a strict #{limit}-character limit, stream=#{stream}" do
+          Legion::Settings[:llm][:tools].merge!(result_max_dispatch_chars: limit, preserve_active_json: false)
+          reply = send_request(messages: false, stream: stream)
+          if stream
+            frames = MatrixHelper.parse_sse(reply.body).map(&:last)
+            expect(frames.count { |frame| frame[:type] == 'response.mcp_call.completed' }).to eq(1)
+            expect(frames.map { |frame| frame[:type] }).not_to include('response.completed')
+            expect(frames.last).to(satisfy { |frame| frame[:error] || frame[:type] == 'server_error' })
+          else
+            expect(reply.status).to eq(500)
+            expect(Legion::JSON.load(reply.body)).to have_key(:error)
+          end
+          expect(special).to have_received(:dispatch).once
+          expect(FakeProvider.calls.size).to eq(1)
+        end
+      end
+
+      it "preserves a fitting active result even with no room for a preview, stream=#{stream}" do
+        Legion::Settings[:llm][:tools][:result_max_dispatch_chars] = 1
+        expect(continuation(stream: stream)).to eq(output)
+      end
+
+      it "fits the smallest marked JSON string in three characters, stream=#{stream}" do
+        Legion::Settings[:llm][:tools].merge!(result_max_dispatch_chars: 3, preserve_active_json: false)
+        preview = continuation(stream: stream)
+        expect(preview.length).to eq(3)
+        expect(Legion::JSON.load(preview)).to eq('…')
+      end
+
       it "keeps the complete active JSON when the folded request fits, stream=#{stream}" do
         expect(output.length).to eq(8_912)
         expect(continuation(stream: stream)).to eq(output)
@@ -206,6 +236,15 @@ RSpec.describe 'Tool inventory through the execution proxy', type: :request do
         expect(frames.count { |frame| frame[:type] == 'response.mcp_call.completed' }).to eq(1)
         expect(frames.last).to(satisfy { |frame| frame[:error] || frame[:type] == 'server_error' })
         expect(frames.map { |frame| frame[:type] }).not_to include('response.completed')
+        expect(special).to have_received(:dispatch).once
+        expect(FakeProvider.calls.size).to eq(1)
+      end
+
+      it 'requires a fitting lane if there is no room for a marked preview' do
+        Legion::Settings[:llm][:tools][:result_max_dispatch_chars] = 2
+        reply = send_request(messages: false, stream: false)
+        expect(reply.status).to eq(400)
+        expect(Legion::JSON.load(reply.body)).to have_key(:error)
         expect(special).to have_received(:dispatch).once
         expect(FakeProvider.calls.size).to eq(1)
       end
