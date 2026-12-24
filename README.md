@@ -873,6 +873,17 @@ Interrupted streams, tool-only replies and servers without a
 `rack.response_finished` callback produce no delivery receipt. Native replies
 include a `response_id` in the JSON payload or final stream event.
 
+For ordinary guidance, the existing completion callback also makes the
+confirmed plain answer available to a compatible GAIA for a single comparison.
+The reader expires after delivery. It never scans conversation history.
+Interrupted, deleted, mismatched or narrated responses cannot supply plain
+comparison evidence. A second Rack completion cannot discard earlier progress.
+
+After a restart the client may supply the previous rendering with a matching
+reply ID. The host can check one bounded assistant answer against its own
+delivery receipt. It must validate the complete rendering before treating
+the new words as a copy. This comparison does not restore assistant dialogue.
+
 For plain text, GAIA can suggest one approved line, such as a clarification,
 milestone or change in behavior. The model may omit it. The proxy leaves the answer intact and
 credits the suggestion only if the exact wording appears on its own final line

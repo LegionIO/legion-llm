@@ -17,6 +17,9 @@ module Legion
         ENV_KEY = 'legion.llm.response_delivery'
         APPLIED_IDS = %i[adjustment_ids behavioral_synapse_ids trace_ids].freeze
 
+        PlainAnswer = ::Data.define(:text)
+        private_constant :PlainAnswer
+
         class << self
           # Called only by the renderer of a completed visible assistant reply.
           # JSON is rendered before #each, while SSE is rendered during #each.
@@ -36,7 +39,13 @@ module Legion
             return unless receipt || (target && text.is_a?(String))
 
             delivery = env[ENV_KEY] ||= new(callbacks: env['rack.response_finished'])
-            delivery.capture!(receipt: receipt, response_id: response_id, artifact_reply: artifact_reply) if receipt
+            if receipt
+              answer = artifact_reply
+              if !answer && target && text.is_a?(String) && text.valid_encoding?
+                answer = PlainAnswer.new(text.frozen? ? text : text.dup.freeze)
+              end
+              delivery.capture!(receipt: receipt, response_id: response_id, artifact_reply: answer)
+            end
             return unless target && text.is_a?(String)
 
             # The stream verifier has checked this round's terminal bytes.
@@ -217,6 +226,26 @@ module Legion
           id.is_a?(String) && id.valid_encoding? && !id.strip.empty?
         end
 
+        def confirmed_plain?(state:, transcript:, receipt:)
+          return false unless state.is_a?(Legion::LLM::Inference::Conversation::ReplayState)
+          return false unless transcript[:plain] && transcript[:answer_digest]
+          return false if transcript[:displayed_signature] || transcript[:progress_signature]
+
+          scope = transcript[:conversation_id]
+          return false unless scope.is_a?(Legion::LLM::Inference::Conversation::HistoryKey)
+          return false unless scope.public_id == receipt.dig(:applied, :conversation_id)
+          return false unless state.delivered_reply?(response_id: receipt.dig(:applied, :response_id))
+
+          # A repeated Rack write can find an earlier binding for these IDs.
+          # Check its visibility too, even when this transcript looks plain.
+          answer = state.delivered_answer
+          return false unless answer
+          return false if answer[:displayed_signature] || answer[:progress_signature]
+
+          answer[:message_id] == transcript[:message_id] && answer[:delivered_prompt_id] == transcript[:prompt_id] &&
+            answer[:signature] == transcript[:answer_digest]
+        end
+
         def finish!(env:, status:, headers:, error:)
           receipt, transcript, artifact_reply = @lock.synchronize do
             pending = @state == :closed ? [@receipt, @transcript, @artifact_reply] : nil
@@ -227,14 +256,17 @@ module Legion
           return unless (receipt || transcript) && status == 200 && headers && error.nil?
           return if env['sinatra.error'] || env['puma.connection_closed?']&.call
 
-          Legion::LLM::Inference::Conversation.record_rendered_reply(**transcript) if transcript
+          state = Legion::LLM::Inference::Conversation.record_rendered_reply(**transcript) if transcript
           return unless receipt
 
           # Standalone hosts may omit GAIA or load a version without receipts.
           return unless defined?(Legion::Gaia) && Legion::Gaia.respond_to?(:record_response_applied)
 
-          # Only a confirmed draft may supply an echo check. The text
-          # stays outside the receipt and expires when this call returns.
+          # Reuse the same short-lived reader after the host verifies the
+          # terminal response. No rendered text enters the receipt.
+          if artifact_reply.is_a?(PlainAnswer)
+            artifact_reply = confirmed_plain?(state:, transcript:, receipt:) ? artifact_reply.text : nil
+          end
           reader = artifact_reply ? -> { artifact_reply } : nil
           Legion::Gaia.record_response_applied(**receipt, &reader)
         rescue IOError, SystemCallError => e

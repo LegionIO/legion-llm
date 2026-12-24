@@ -454,6 +454,34 @@ RSpec.describe Legion::LLM::Inference::Steps::HumanTurn do
         expect(contexts).to eq(Array.new(variants.length) { [] })
       end
 
+      it 'offers a linked rendering for receipt comparison only within the requested limit' do
+        allow(gaia).to receive(:response_conversation).and_return(thread_id)
+        body = fresh.merge(in_reply_to: 'reply')
+        limits[:max_bytes] = answer[:content].bytesize
+        build_executor(messages: [message, answer, follow_up], body: body).step_human_turn
+        expect(contexts.last).to eq([answer])
+        expect(observations.last).to include(content: follow_up[:content], in_reply_to: 'reply')
+
+        limits[:max_bytes] -= 1
+        build_executor(messages: [message, answer, follow_up], body: body).step_human_turn
+        expect(contexts.last).to be_empty
+      end
+
+      it 'declines a changed, private or deleted rendering even with a known reply ID' do
+        allow(gaia).to receive(:response_conversation).and_return(thread_id)
+        limits[:max_bytes] = 256
+        body = fresh.merge(in_reply_to: 'reply', conversation_id: thread_id)
+        [answer.merge(content: 'Different.'), answer.merge(metadata: { private: true })].each do |prior|
+          marker = described_class.origin(body: body.merge(messages: [message, prior, follow_up]), current: follow_up, env: {})
+          build_executor(messages: [message, answer, follow_up], metadata: marker).step_human_turn
+        end
+        key = journal.history_key(request: build_executor.request)
+        journal.append(key, role: :user, content: message[:content])
+        journal.tombstone_conversation(conversation_id: key)
+        build_executor(messages: [message, answer, follow_up], body: body).step_human_turn
+        expect(contexts).to eq([[], [], []])
+      end
+
       it 'never overrides a local journal or a deleted conversation' do
         replay = [message, answer, follow_up]
         key = journal.history_key(request: build_executor.request)

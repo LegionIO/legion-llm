@@ -1,5 +1,11 @@
 # Legion LLM Changelog
 
+## [0.16.102] - 2026-12-24
+
+### Fixed
+- Reuse the Rack completion reader for confirmed ordinary answers with applied guidance. Exclude failed writes, deleted messages, earlier narration and progress from plain-answer comparisons.
+- Let the host check one bounded rendering from a linked replay against its original delivery receipt. The rendering is a comparison candidate only.
+
 ## [0.16.101] - 2026-12-24
 
 ### Fixed

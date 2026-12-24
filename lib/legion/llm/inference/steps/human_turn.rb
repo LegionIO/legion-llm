@@ -603,6 +603,10 @@ module Legion
             if cold_human == true
               return [] if max_messages != 1 || state || Legion::LLM::Inference::Conversation.tombstoned?(conversation_id: key)
 
+              # A linked cold response may carry one comparison candidate.
+              # The host must check it against its own whole-answer receipt.
+              return replayed_answer(origin:, max_bytes:) if origin.reply && linked == conversation
+
               return cold_human_candidate(origin: origin, max_bytes: max_bytes)
             end
             return [] unless state&.delivered_answer
@@ -642,8 +646,24 @@ module Legion
             turns.reverse.drop_while { |row| row[:role] == :assistant }.freeze
           end
 
+          def replayed_answer(origin:, max_bytes:, **)
+            return [] unless origin.history && @request.messages.size >= 2
+
+            prior = @request.messages[-2]
+            return [] unless prior.role == :assistant && !prior.name && !prior.tool_call_id && Array(prior.tool_calls).empty?
+
+            pair = origin.history.call(cold_human: true).first
+            return [] unless pair.is_a?(Array) && pair.first == :assistant
+
+            text = pair.last
+            return [] unless text.is_a?(String) && text.bytesize.between?(1, max_bytes) && text.valid_encoding?
+            return [] unless text == prior.text
+
+            [{ role: :assistant, content: text.dup.freeze }.freeze].freeze
+          end
+
           # GAIA must independently match this single candidate against its
-          # scoped prior input. No assistant text is eligible after restart.
+          # scoped prior input. No assistant text becomes dialogue after restart.
           def cold_human_candidate(origin:, max_bytes:, **)
             return [] unless @request.history_mode == :replay && origin.submission && !origin.reply && origin.history
             return [] unless @request.messages.size >= 3

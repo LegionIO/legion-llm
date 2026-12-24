@@ -2,6 +2,6 @@
 
 module Legion
   module LLM
-    VERSION = '0.16.101'
+    VERSION = '0.16.102'
   end
 end
