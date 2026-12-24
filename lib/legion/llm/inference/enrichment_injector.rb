@@ -98,13 +98,13 @@ module Legion
           turn -= selected_prompts
           turn_parts = []
           profile_count = ids.length
-          add_selected_guidance(parts: turn_parts, ids: ids, selected: turn, advisory: advisory, notes: notes, turn: true)
+          artifact = add_selected_guidance(parts: turn_parts, ids: ids, selected: turn, advisory: advisory, notes: notes, turn: true)
           turn_ids = ids.drop(profile_count)
           sources.concat(turn_trace_sources(selected: selected, turn: turn, emitted: turn_ids, context_key: context_key))
           # A question can be proposed on this answer only. Preserve the
           # underlying context separately so replay cannot ask it again.
           active = turn_context_block(parts: turn_parts)
-          history = retained_turns(active: active, turn: turn, turn_ids: turn_ids, advisory: advisory, notes: notes)
+          history = retained_turns(active: active, turn: turn, turn_ids: turn_ids, advisory: advisory, notes: notes, artifact: artifact)
           if plain_text
             prompt_item = visible_prompt(prompts: prompts, selections: selected_prompts, context_key: context_key, used_ids: ids,
                                          identity: identity, conversation_id: conversation_id, advisory_id: advisory[:advisory_id])
@@ -124,6 +124,7 @@ module Legion
             context_key:            context_key,
             advisory_id:            advisory[:advisory_id],
             adjustment_ids:         ids,
+            artifact:               artifact,
             visible_prompt:         prompt_item,
             behavioral_synapse_ids: source_ids(sources: sources, type: :synapse, allowed: selected[:behavioral_synapse_ids]),
             trace_ids:              source_ids(sources: sources, type: :trace, allowed: selected[:trace_ids]),
@@ -131,14 +132,16 @@ module Legion
           }.compact
         end
 
-        def retained_turns(active:, turn:, turn_ids:, advisory:, notes:, **)
+        def retained_turns(active:, turn:, turn_ids:, advisory:, notes:, artifact:, **)
           replay = active
           if turn.any? { |item| item[:replayable] == false }
             emitted = turn.select { |item| turn_ids.include?(item[:adjustment_id]) }
             retained = emitted.reject { |item| item[:replayable] == false }
             # A returned client tool result continues this answer. Include
-            # its check but no reminder, trace or one-time visible question.
-            pending = emitted.select { |item| item[:replayable] != false || item[:field].to_s == 'turn_direction' }
+            # its check and the exact requested draft, never a one-use prompt.
+            pending = emitted.select do |item|
+              item[:replayable] != false || item[:field].to_s == 'turn_direction' || item[:adjustment_id] == artifact&.fetch(:id)
+            end
             if pending.size > retained.size
               pending_parts = []
               pending_ids = []
@@ -182,6 +185,7 @@ module Legion
 
           parts << "Prepared work. This is a proposed answer, awaiting human review.\n#{item[:text]}"
           ids << item[:id]
+          { id: item[:id].dup.freeze, text: item[:text].dup.freeze }.freeze
         end
         private_class_method :add_selected_guidance
 

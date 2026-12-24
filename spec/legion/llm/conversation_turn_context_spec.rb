@@ -253,6 +253,21 @@ RSpec.describe Legion::LLM::Inference::Conversation, 'turn context' do
       described_class.pending_turn_context(conversation_id: owner, messages: messages, client_results: results)
     end
 
+    it 'stores the requested draft only for its exact pending block and never promotes it to replay' do
+      item = { id: 'priority', text: +'Private release hint' }
+      options = { block: guidance.block, reference: reference }
+      context = Legion::LLM::Inference::Conversation::TurnContext
+      expect { context.new(**options, artifact: item.merge(id: 'unknown')) }.to raise_error(ArgumentError)
+      expect { context.new(**options, artifact: item.merge(text: 'different work')) }.to raise_error(ArgumentError)
+      note = context.new(**options, artifact: item)
+      item[:text].replace('edited')
+      expect(note.artifact[:text]).to eq('Private release hint')
+      expect(note.artifact[:text]).to be_frozen
+      store(context: note)
+      expect(contexts { true }).to be_empty
+      expect(described_class.raw_messages(key).inspect).not_to include('Private release hint')
+    end
+
     it 'keeps the exact context through matched rounds and closes it when the answer completes' do
       begin_call
       first = [prompt, *call]

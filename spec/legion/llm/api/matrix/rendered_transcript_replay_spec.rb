@@ -244,6 +244,67 @@ RSpec.describe 'Exact replay of a delivered server tool transcript' do
           expect(MatrixHelper::FakeLegionEcho).to have_received(:call).once
         end
       end
+
+      if streaming
+        context 'with server tool progress on the completed response' do
+          before do
+            allow(MatrixHelper::FakeLegionEcho).to receive(:call).and_wrap_original do |original, **args|
+              Legion::LLM::Tools::Progress.report(message: "Checking sources\n")
+              Legion::LLM::Tools::Progress.report(message: "Review complete\n")
+              original.call(**args)
+            end
+          end
+
+          %i[exact submitted preamble].each do |mode|
+            it "keeps the question and final answer without learning the progress items, mode=#{mode}" do
+              if mode == :preamble
+                allow(FakeProvider::Fixtures).to receive(:server_tool_legion_response).and_wrap_original do |original, model|
+                  reply = original.call(model)
+                  reply.tool_calls.empty? ? reply : reply.with(text: "I'll check the fixture.\n")
+                end
+              end
+              items, finish = render(messages: [first], scenario: :server_tool_legion)
+              finish.call
+              expect(items.count { |item| item[:phase] == 'commentary' }).to eq(mode == :preamble ? 3 : 2)
+              previous = history.replay_state(conversation_id: history_key).delivered_answer
+              expect(previous[:progress_signature]).to match(/\Aprogress:[0-9a-f]{64}\z/)
+              submission = mode == :submitted ? 'second-request' : nil
+              render(messages: [first, *items, second], request_id: submission).last.call
+              expect(observed).to eq([first[:content], second[:content]])
+              expect(dialogue).to eq([[], displayed_pair])
+              verify_replay
+              retained = history.replay_state(conversation_id: history_key).binding_for(message_id: previous[:message_id])
+              expect(retained[:progress_signature]).to eq(previous[:progress_signature])
+              expect(MatrixHelper::FakeLegionEcho).to have_received(:call).once
+            end
+          end
+
+          %i[text id phase status order missing duplicate arguments result disconnected].each do |change|
+            it "requires the exact delivered progress and action, change=#{change}" do
+              items, finish = render(messages: [first], scenario: :server_tool_legion)
+              finish.call(error: change == :disconnected ? IOError.new('disconnected') : nil)
+              progress = items.select { |item| item[:phase] == 'commentary' }
+              expect(progress.size).to eq(2)
+              action = items.find { |item| item[:type] == 'mcp_call' }
+              case change
+              when :text then progress.first[:content].first[:text] = 'Changed status'
+              when :id then progress.first[:id] = 'different-item'
+              when :phase then progress.first.delete(:phase)
+              when :status then progress.first[:status] = 'incomplete'
+              when :order then items[1], items[2] = items[2], items[1]
+              when :missing then items.delete(progress.first)
+              when :duplicate then items.insert(1, progress.first)
+              when :arguments then action[:arguments] = Legion::JSON.dump({ value: 'different' })
+              when :result then action[:output] = 'different'
+              end
+              render(messages: [first, *items, second]).last.call
+              expect(observed).to eq([first[:content]])
+              expect(dialogue).to eq([[]])
+              expect(MatrixHelper::FakeLegionEcho).to have_received(:call).once
+            end
+          end
+        end
+      end
     end
   end
 

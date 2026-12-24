@@ -55,26 +55,29 @@ module Legion
         # principal, scoped selection or its source IDs in an inference response.
         def delivery_receipt(**)
           return unless @delivery_receipt
+          return if @gaia_handoff && !block_given?
 
           unless gaia_guidance_current?
             @delivery_receipt = nil
             return
           end
 
-          prompt = @gaia_projection[:visible_prompt]
-          return @delivery_receipt unless prompt
+          prompt = @gaia_projection&.dig(:visible_prompt)
+          artifact = @gaia_handoff&.artifact || @gaia_projection&.dig(:artifact)
+          return @delivery_receipt unless prompt || artifact
 
           # The provider's final answer and the client's renderer must agree.
           # The response body owner checks the write separately. No answer
           # text or renderer block is kept on the receipt.
           applied = @delivery_receipt.fetch(:applied)
-          if block_given? && final_line?(text: @raw_response.text, line: prompt[:text]) && final_line?(text: yield, line: prompt[:text])
+          rendered = yield if block_given?
+          applied = applied.merge(adjustment_ids: (applied[:adjustment_ids] - [artifact.fetch(:id)]).freeze) if artifact && !gaia_artifact_visible?(artifact: artifact, rendered: rendered)
+          if prompt && final_line?(text: @raw_response.text, line: prompt[:text]) && final_line?(text: rendered, line: prompt[:text])
             visible = [prompt.fetch(:id)].freeze
-            matched = applied.merge(adjustment_ids: (applied[:adjustment_ids] | visible).freeze, visible_adjustment_ids: visible)
-            return @delivery_receipt.merge(applied: matched.freeze).freeze
+            applied = applied.merge(adjustment_ids: (applied[:adjustment_ids] | visible).freeze, visible_adjustment_ids: visible)
           end
 
-          @delivery_receipt if applied.values_at(:adjustment_ids, :behavioral_synapse_ids, :trace_ids).any?(&:any?)
+          @delivery_receipt.merge(applied: applied.freeze).freeze if applied.values_at(:adjustment_ids, :behavioral_synapse_ids, :trace_ids).any?(&:any?)
         end
 
         def final_line?(text:, line:)
@@ -453,11 +456,13 @@ module Legion
           return unless @request.messages.size >= 3
 
           state = Legion::LLM::Inference::Conversation.replay_state(conversation_id: conversation_id)
-          restored = state&.restored_tool_messages(messages: @request.messages, history: history) do |signature, id|
+          progress = Set.new
+          restored = state&.restored_tool_messages(messages: @request.messages, history: history, accepted_progress: progress) do |signature, id|
             @replayed_tool_results ||= Hash.new(0)
             @replayed_tool_results[signature] += 1
             (@replayed_result_ids ||= Set.new) << id
           end
+          @replayed_progress_ids = progress if progress.any?
           @request = @request.with(messages: restored) if restored && !restored.equal?(@request.messages)
         end
 
@@ -552,8 +557,11 @@ module Legion
         def reject_client_resent_history(history, conversation_id: nil, **)
           client = Array(@request.messages)
           resent = client.to_set { |message| history_dedup_key(message) }
-          if @history_submission && history&.any?
+          if history&.any? && (@history_submission || (@turn_origin && client.last&.role == :tool))
             state = Legion::LLM::Inference::Conversation.replay_state(conversation_id: conversation_id)
+            repeated = state&.replayed_client_prompt(messages: client) unless @history_submission
+          end
+          if @history_submission && history&.any?
             answers = submitted_answers(history: history, state: state) if state
             # A fresh occurrence may repeat earlier wording. Only the
             # prefix was re-sent as history in that case.
@@ -562,9 +570,13 @@ module Legion
           Array(history).reject do |row|
             next true if @replayed_result_ids && row.is_a?(Hash) && @replayed_result_ids.include?(row[:id])
 
-            submission = state&.binding_for(message_id: row[:id])&.dig(:submission) if row.is_a?(Hash)
+            binding = state&.binding_for(message_id: row[:id]) if row.is_a?(Hash)
+            next true if repeated && binding&.dig(:client_prompt_id) == repeated
+
+            submission = binding&.dig(:submission) if @history_submission
             next resent.include?(history_dedup_key(row)) unless submission
             next true if submission == @history_submission
+            next true if answers[submission] && binding[:client_prompt_id] && answers[submission].first != binding[:client_prompt_id]
             next true if answers[submission] && Array(row[:tool_calls]).empty? && row[:role] != :tool && !answers[submission].include?(row[:id])
 
             prefix.include?(history_dedup_key(row))
@@ -593,6 +605,7 @@ module Legion
             pairs[answer[:submission]] = answer.values_at(:delivered_prompt_id, :message_id)
           end
           prompt, answer = state.latest_pair
+          prompt = state.binding_for(message_id: answer[:client_prompt_id]) if answer&.dig(:client_prompt_id)
           if prompt&.dig(:submission) && prompt[:submission] == answer[:submission] && !pairs[prompt[:submission]]&.any?
             complete = visible[prompt[:message_id]] == :user && visible[answer[:message_id]] == :assistant
             pairs[prompt[:submission]] = complete ? [prompt[:message_id], answer[:message_id]] : []
@@ -1347,7 +1360,7 @@ module Legion
 
         def step_response_return
           populate_response_stats
-          @delivery_receipt = nil
+          @delivery_receipt = @gaia_handoff && gaia_handoff_receipt
           return unless completed_human_response?
 
           fire_pipeline_observation if @human_observation[:observed] == true

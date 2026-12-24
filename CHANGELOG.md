@@ -15,6 +15,8 @@
 - Include turn guidance in the actual context size while keeping the original client workload for preferred model ranges.
 - Bound earlier tool results on the next dispatch, including a full client replay. Reuse completed server actions only when the original question, calls, results and answer match. Avoid duplicating results in the system prompt.
 - Preserve active structured results when the complete continuation fits the lane. Use marked previews on overflow and keep the existing character limit available for strict dispatch.
+- Confirm requested work only when the provider and client both receive the complete draft. Keep the pending draft available through matching client tool returns and omit superseded retries.
+- Recognize verified streamed progress during a full response replay without treating the progress text as human input.
 
 ## [0.16.89] - 2026-12-23
 

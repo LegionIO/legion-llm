@@ -150,6 +150,42 @@ RSpec.describe 'Visible GAIA questions through the client renderers' do
             expect(receipts.first[:applied]).to include(adjustment_ids: ['private-choice'], visible_adjustment_ids: ['private-choice'], delivery_status: :sent)
             expect(receipts.first.inspect).not_to include(question)
           end
+
+          context "when a requested draft is the only adjustment for #{path}, stream=#{stream}" do
+            let(:draft) { "Reader checks\n- Read the previous format.\n- Try the rollback." }
+            let(:answer) { "## Reader checks\n\n* Read the previous format.\n* Try the rollback." }
+            let(:advisory) do
+              {
+                advisory_id:           'private-proposal',
+                partner_context_items: [{ id: 'private-choice', kind: 'artifact', text: draft }],
+                selected:              {
+                  context_key: 'global', adjustment_ids: ['private-choice'],
+                  adjustments: [{ adjustment_id: 'private-choice', source: :mind, field: 'context', scope: 'global', kind: 'artifact',
+                                  lifetime: :turn, replayable: false, requested: true, goal_id: 'goal', fact_id: 'need' }]
+                }
+              }
+            end
+
+            it 'credits the complete draft after a successful write, keeping its text out of the receipt' do
+              bytes = deliver(path: path, stream: stream)
+              expect(visible_text(path: path, stream: stream, bytes: bytes)).to eq(answer)
+              expect(FakeProvider.calls.first[:messages].last.text).to include(draft)
+              expect(receipts.size).to eq(1)
+              expect(receipts.first[:applied]).to include(adjustment_ids: ['private-choice'], delivery_status: :sent)
+              expect(receipts.first.inspect).not_to include('Reader checks', 'visible_adjustment_ids')
+            end
+
+            context 'when the answer omits one check' do
+              let(:answer) { "Reader checks\n- Read the previous format." }
+
+              it 'does not turn a partial answer into delivery of a prepared draft' do
+                bytes = deliver(path: path, stream: stream)
+                expect(visible_text(path: path, stream: stream, bytes: bytes)).to eq(answer)
+                expect(FakeProvider.calls.first[:messages].last.text).to include(draft)
+                expect(receipts).to be_empty
+              end
+            end
+          end
         end
 
         context "when the final provider value differs from emitted deltas for #{path}" do

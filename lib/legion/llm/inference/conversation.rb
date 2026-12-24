@@ -230,7 +230,8 @@ module Legion
 
           # A late Rack callback must not recreate a deleted record or
           # bind a reply to a replacement conversation with the same ID.
-          def record_rendered_reply(conversation_id:, generation:, prompt_id:, message_id:, digest: nil, answer_digest: nil, response_digest: nil, displayed_signature: nil, **)
+          def record_rendered_reply(conversation_id:, generation:, prompt_id:, message_id:, digest: nil, answer_digest: nil, response_digest: nil,
+                                    displayed_signature: nil, progress_signature: nil, **)
             return unless conversation_id.is_a?(Legion::LLM::Inference::Conversation::HistoryKey)
 
             with_record(conversation_id, create: false) do |record|
@@ -238,7 +239,7 @@ module Legion
 
               record[:replay_mutex].synchronize do
                 bind_rendered_reply(record: record, prompt_id: prompt_id, message_id: message_id, digest: digest, answer_digest: answer_digest,
-                                    response_digest: response_digest, displayed_signature: displayed_signature)
+                                    response_digest: response_digest, displayed_signature: displayed_signature, progress_signature: progress_signature)
               end
             end
           end
@@ -750,7 +751,7 @@ module Legion
             end
           end
 
-          def bind_rendered_reply(record:, prompt_id:, message_id:, digest:, answer_digest:, response_digest:, displayed_signature:, **)
+          def bind_rendered_reply(record:, prompt_id:, message_id:, digest:, answer_digest:, response_digest:, displayed_signature:, progress_signature:, **)
             record[:write_monitor].synchronize do
               latest = record[:messages].reverse_each.find { |row| !internal_role?(row[:role]) }
               next unless latest && latest[:id] == message_id && latest[:role].to_s == 'assistant'
@@ -763,7 +764,8 @@ module Legion
               state = state.with_rendered_reply(message_id: message_id, digest: digest) if digest
               if answer_digest && latest[:content].is_a?(String)
                 state = state.with_rendered_reply(message_id: message_id, digest: answer_digest, response_digest: response_digest,
-                                                  delivered_prompt_id: prompt_id, answer_bytes: latest[:content].bytesize, displayed_signature: displayed_signature)
+                                                  delivered_prompt_id: prompt_id, answer_bytes: latest[:content].bytesize,
+                                                  displayed_signature: displayed_signature, progress_signature: progress_signature)
               end
               record[:replay_state] = state
             end

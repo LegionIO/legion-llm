@@ -217,14 +217,19 @@ module Legion
             def prior_messages(items:, block_separator:, **)
               return unless items && items.size > 1
 
-              lambda do |cold_human: false, **|
+              lambda do |cold_human: false, verified_progress: nil, **|
                 # A cold request must never search through tool or hidden
                 # rows for a plausible earlier question.
                 rows = cold_human ? items.last(3) : items
                 rows.reverse_each.lazy.drop(1).with_index.filter_map do |item, index|
                   next unless item.is_a?(Hash) && %w[user assistant].include?(item[:role].to_s)
                   next if Array(item[:tool_calls]).any?
-                  next :non_answer if item[:role].to_s == 'assistant' && %w[reasoning commentary].include?(item[:phase].to_s) && item[:type].to_s == 'message'
+
+                  if item[:role].to_s == 'assistant' && %w[reasoning commentary].include?(item[:phase].to_s) && item[:type].to_s == 'message'
+                    next if item[:phase].to_s == 'commentary' && verified_progress&.include?(item[:id])
+
+                    next :non_answer
+                  end
                   next if item[:role].to_s == 'assistant' && items.values_at(-1 - index, -3 - index).any? { |part| part.is_a?(Hash) && part[:type].to_s == 'function_call' }
 
                   parts = item[:content]
@@ -662,7 +667,8 @@ module Legion
               messages = @request.messages.reverse_each.lazy.drop(1).with_index.take_while { |_, index| parent || server_answer || index <= tail }.select do |message, _|
                 %i[user assistant].include?(message.role) && !message.tool_call_id && Array(message.tool_calls).empty?
               end
-              return messages.zip(origin.history.call).filter_map do |(message, index), original|
+              history = @replayed_progress_ids ? origin.history.call(verified_progress: @replayed_progress_ids) : origin.history.call
+              return messages.zip(history).filter_map do |(message, index), original|
                 # Responses reasoning and tool progress have their own
                 # assistant slots. Neither contributes text to the dialogue.
                 if original == :non_answer && message.role == :assistant

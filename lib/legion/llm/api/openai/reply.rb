@@ -57,7 +57,10 @@ module Legion
           def stream_finished!(assembler:, emitter:, executor:, env:, **, &)
             return unless @eligible && assembler.reply_rendered? && emitter.completed_response_id
 
-            Legion::LLM::API::ResponseDelivery.rendered!(env: env, executor: executor, response_id: emitter.completed_response_id) do
+            delivery = { env: env, executor: executor, response_id: emitter.completed_response_id }
+            progress = emitter.completed_progress if @responses
+            delivery[:progress] = progress if progress
+            Legion::LLM::API::ResponseDelivery.rendered!(**delivery) do
               assembler.safe_replay_snapshot[:emitted_text]
             end
             Legion::LLM::API::ResponseDelivery.rendered_transcript!(env: env, executor: executor, &) if block_given?

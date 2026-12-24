@@ -271,7 +271,52 @@ module Legion
             ids = continuation ? @gaia_projection[:pending_adjustment_ids] : @gaia_projection[:turn_adjustment_ids]
             reference = @gaia_advisory_reference.merge(identity: @human_identity, conversation_id: @human_conversation_id,
                                                        exchange_id: @human_exchange_id, adjustment_ids: Array(ids))
-            Legion::LLM::Inference::Conversation::TurnContext.new(block: block, reference: reference, profile: profile)
+            artifact = @gaia_projection[:artifact] if continuation
+            if artifact && profile
+              # Reauthorizing the profile on a later exact retry requires
+              # its original applied ID as well as the turn references.
+              artifact = artifact.merge(profile_ids: @gaia_projection[:adjustment_ids].take(@gaia_projection[:profile_count]))
+            end
+            Legion::LLM::Inference::Conversation::TurnContext.new(block: block, reference: reference, profile: profile, artifact: artifact)
+          end
+
+          # A client tool result never becomes a human observation. Only a
+          # completed chain bound by the conversation journal can return the
+          # original draft for confirmation by the renderer.
+          def gaia_handoff_receipt
+            artifact = @gaia_handoff.artifact
+            return unless artifact && @gaia_rendered && completed_plain_response?
+            return unless @plain_reply_target && @plain_reply_target[:prompt_id] == @client_results.dig(:prior, :prompt_id)
+
+            reference = @gaia_handoff.reference
+            applied = reference.slice(:conversation_id, :exchange_id, :context_key).merge(
+              adjustment_ids: (Array(artifact[:profile_ids]) | reference.fetch(:adjustment_ids)).freeze, behavioral_synapse_ids: [].freeze, trace_ids: [].freeze
+            )
+            reference.slice(:identity, :advisory_id).merge(applied: applied.freeze).freeze
+          end
+
+          # Match a whole section in both the provider's final answer and
+          # the rendered text. Preserve wording, punctuation and item order.
+          def gaia_artifact_visible?(artifact:, rendered:, **)
+            draft = gaia_section(text: artifact.fetch(:text))
+            return false if draft == "\n"
+
+            [@raw_response.text, rendered].all? do |text|
+              text.is_a?(String) && text.valid_encoding? && (text.encoding == Encoding::UTF_8 || text.ascii_only?) && gaia_section(text: text).include?(draft)
+            end
+          end
+
+          def gaia_section(text:, **)
+            section = +"\n"
+            text.each_line do |line|
+              value = line.strip
+              next if value.empty?
+
+              value = value.sub(/\A\#{1,6}[ \t]+/, '').sub(/\A[-*•][ \t]+/, '- ')
+              value = value[2...-2] if value.size > 4 && value.start_with?('**') && value.end_with?('**')
+              section << value << "\n"
+            end
+            section
           end
 
           def request_gaia_advice
@@ -332,8 +377,10 @@ module Legion
           # A streaming preflight, a provider retry and the final response can
           # be separated by a pause, a scope change or a revoked proposal.
           def gaia_guidance_current?
-            return false unless @gaia_advisory_reference && Legion::Settings[:llm][:gaia][:advisory_enabled] == true
+            return false unless Legion::Settings[:llm][:gaia][:advisory_enabled] == true
             return false unless defined?(Legion::Gaia.started?) && defined?(Legion::Gaia.advisory_current?) && Legion::Gaia.started?
+            return Legion::Gaia.advisory_current?(**@gaia_handoff.reference.except(:adjustment_ids)) == true if @gaia_handoff
+            return false unless @gaia_advisory_reference
 
             Legion::Gaia.advisory_current?(
               **@gaia_advisory_reference, identity: @human_identity,

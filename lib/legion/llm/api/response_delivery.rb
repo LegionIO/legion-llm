@@ -20,7 +20,7 @@ module Legion
         class << self
           # Called only by the renderer of a completed visible assistant reply.
           # JSON is rendered before #each, while SSE is rendered during #each.
-          def rendered!(env:, executor:, response_id:, **, &render)
+          def rendered!(env:, executor:, response_id:, progress: nil, **, &render)
             return unless supported?(env: env)
 
             # An ordinary reply can reach the reader without applying an
@@ -41,6 +41,10 @@ module Legion
             if size && text.bytesize > size
               target = target.merge(displayed_signature: "wire:#{Digest::SHA256.hexdigest(text)}".freeze)
               text = text.byteslice(-size, size)
+            end
+            if size && progress
+              signature = Legion::LLM::Inference::Conversation::ReplayState.progress_signature(items: progress)
+              target = target.merge(progress_signature: signature)
             end
             return unless text.valid_encoding?
 

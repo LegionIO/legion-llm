@@ -176,7 +176,7 @@ RSpec.describe Legion::LLM::Inference::Executor, 'GAIA provider handoff', :ssot_
       expect(executor.delivery_receipt.dig(:applied, :adjustment_ids)).to eq(%w[prompt preference context])
     end
 
-    context 'with a prepared answer to an explicit request' do
+    shared_context 'a requested draft' do
       let(:terminal) { { role: 'user', content: 'Show the prepared checklist.' } }
       let(:draft) { "  Verificación 🌎\n1. Probar el lector.\n2. Probar la reversión.  \n" }
       let(:work) do
@@ -189,6 +189,12 @@ RSpec.describe Legion::LLM::Inference::Executor, 'GAIA provider handoff', :ssot_
         selected[:adjustment_ids] << 'draft'
         advice[:partner_context_items] << { kind: 'artifact', id: 'draft', text: draft }
       end
+    end
+
+    context 'with a prepared answer to an explicit request' do
+      include_context 'a requested draft'
+
+      let(:request) { super().with(conversation_id: SecureRandom.uuid) }
 
       it 'separates prepared work from history on the actual user block and preserves the exact bytes' do
         executor.call
@@ -198,12 +204,36 @@ RSpec.describe Legion::LLM::Inference::Executor, 'GAIA provider handoff', :ssot_
         expect(turn.content.last.text).to include('Prior context.', 'The current task is a review.')
         expect(turn.content.last.text).to end_with("Prepared work. This is a proposed answer, awaiting human review.\n#{draft}")
         expect(provider_messages.first.first.text).not_to include(draft)
-        expect(executor.delivery_receipt.dig(:applied, :adjustment_ids)).to eq(%w[prompt preference context draft])
+        expect(executor.delivery_receipt.dig(:applied, :adjustment_ids)).to eq(%w[prompt preference context])
+        expect(executor.delivery_receipt { draft }.dig(:applied, :adjustment_ids)).to eq(%w[prompt preference context])
         projection = Legion::LLM::Inference::EnrichmentInjector.gaia_projection(
           advisory: advice, identity: 'person-a', conversation_id: 'conversation-a', context_key: 'project-a'
         )
         expect(projection[:replay_block].text).not_to include(draft)
         expect(projection[:turn_adjustment_ids]).not_to include('draft')
+        expect(projection[:pending_block].text).to include(draft)
+        expect(projection[:pending_adjustment_ids]).to include('draft')
+      end
+
+      it 'credits only the complete rendered work and keeps unrelated adjustments when the draft is omitted or edited' do
+        allow(self).to receive(:provider_response).and_return(native_dispatch_result(content: draft))
+        executor.call
+        expect(executor.delivery_receipt { draft }.dig(:applied, :adjustment_ids)).to eq(%w[prompt preference context draft])
+        [nil, 'Ready.', draft.lines.first, draft.lines.reverse.join, draft.sub('lector', 'editor'), draft.sub('2.', '3.'), draft.sub('reversión.', 'reversión. No.')].each do |rendered|
+          applied = executor.delivery_receipt { rendered }.fetch(:applied)
+          expect(applied[:adjustment_ids]).to eq(%w[prompt preference context])
+          expect(applied[:behavioral_synapse_ids]).to eq(['synapse-a'])
+          expect(applied[:trace_ids]).to eq(['trace-a'])
+        end
+      end
+
+      it 'recognizes a complete Markdown section with the same title and ordered checks' do
+        rendered = "Here is the draft.\n\n## **Verificación 🌎**\r\n\r\n1. Probar el lector.\r\n2. Probar la reversión.\n\nEnd."
+        allow(self).to receive(:provider_response).and_return(native_dispatch_result(content: rendered))
+        executor.call
+        receipt = executor.delivery_receipt { rendered }
+        expect(receipt.dig(:applied, :adjustment_ids)).to eq(%w[prompt preference context draft])
+        expect(receipt.inspect).not_to include('Verificación')
       end
 
       [{ requested: false }, { requested: nil }, { source: :tool }, { replayable: true }, { lifetime: :profile },
@@ -307,15 +337,15 @@ RSpec.describe Legion::LLM::Inference::Executor, 'GAIA provider handoff', :ssot_
       let(:thread) { SecureRandom.uuid }
       let(:client_tool) { Legion::LLM::Types::ToolDefinition.build(name: 'check_reader', source: { type: :client, executable: true }) }
 
-      def client_round(messages:, call_id: nil, stream: false, **)
-        body = { conversation_id: thread, messages: messages, request_id: 'submitted' }
+      def client_round(messages:, call_id: nil, stream: false, answer: 'Done.', owner: caller_data, request_id: 'submitted', **)
+        body = { conversation_id: thread, messages: messages, request_id: request_id }
         origin = Legion::LLM::Inference::Steps::HumanTurn.origin(body: body, env: {}, current: messages.last)
         input = Legion::LLM::Inference::Request.build(
-          messages: messages, conversation_id: thread, system: 'Original.', caller: caller_data,
+          messages: messages, conversation_id: thread, system: 'Original.', caller: owner,
           metadata: origin.merge(client_tool_passthrough: true), tools: [client_tool], tokens: { max: 64 }, stream: stream
         )
         calls = call_id ? [{ id: call_id, name: 'check_reader', arguments: {}, source: :client, status: :pending }] : []
-        allow(self).to receive(:provider_response).and_return(native_dispatch_result(content: call_id ? '' : 'Done.', tool_calls: calls))
+        allow(self).to receive(:provider_response).and_return(native_dispatch_result(content: call_id ? '' : answer, tool_calls: calls))
         run = described_class.new(input)
         if stream
           run.stream_preflight!
@@ -325,7 +355,7 @@ RSpec.describe Legion::LLM::Inference::Executor, 'GAIA provider handoff', :ssot_
           run.call
         end
         expect(run.delivery_receipt).to be_nil
-        return unless call_id
+        return run unless call_id
 
         [*messages, { role: :assistant, content: '', tool_calls: [calls.first.slice(:id, :name, :arguments)] },
          { role: :tool, tool_call_id: call_id, content: "Reader result #{call_id}" }]
@@ -383,6 +413,77 @@ RSpec.describe Legion::LLM::Inference::Executor, 'GAIA provider handoff', :ssot_
         client_round(messages: first, stream: true) { allow(Legion::Gaia).to receive(:advisory_current?).and_return(false) }
         expect(provider_messages.last.map(&:text).join).not_to include('Partner system guidance.', 'Lead with the highest risk.')
         expect(Legion::Gaia).to have_received(:observe_turn).once
+      end
+
+      context 'when the original question requested prepared work' do
+        include_context 'a requested draft'
+
+        it 'allows one rendered delivery on the original exchange after two client rounds, never on a replay' do
+          first = client_round(messages: [terminal], call_id: 'one')
+          second = client_round(messages: first, call_id: 'two')
+          final = client_round(messages: second, answer: draft)
+          expect(provider_messages.map { |rows| rows[1].text.scan(draft).size }).to eq([1, 1, 1])
+          expect(final.delivery_receipt { 'Something else.' }.dig(:applied, :adjustment_ids)).to eq(%w[prompt preference context])
+          receipt = final.delivery_receipt { draft }
+          expect(receipt).to include(identity: 'person-a', advisory_id: 'advice-a')
+          expect(receipt[:applied]).to include(conversation_id: thread, exchange_id: 'submitted', context_key: 'project-a', adjustment_ids: %w[prompt preference context draft])
+          expect(receipt.inspect).not_to include('Verificación')
+          duplicate = client_round(messages: second, answer: draft)
+          expect(provider_messages.last.map(&:text).join).not_to include(draft)
+          expect(duplicate.delivery_receipt { draft }).to be_nil
+          expect(Legion::Gaia).to have_received(:observe_turn).once
+          expect(Legion::Gaia).to have_received(:advise).once
+          expect(Legion::Gaia).not_to have_received(:observe_from_pipeline)
+        end
+
+        it 'does not credit an edited earlier result or a response in another project' do
+          first = client_round(messages: [terminal], call_id: 'one')
+          changed = caller_data.merge(requested_by: caller_data[:requested_by].merge(project: 'other'))
+          alternate = client_round(messages: first, owner: changed, answer: draft)
+          expect(provider_messages.last.map(&:text).join).not_to include(draft)
+          expect(alternate.delivery_receipt { draft }).to be_nil
+          second = client_round(messages: first, call_id: 'two')
+          second[2] = second[2].merge(content: 'Edited first result')
+          edited = client_round(messages: second, answer: draft)
+          expect(provider_messages.last.map(&:text).join).not_to include(draft)
+          expect(edited.delivery_receipt { draft }).to be_nil
+        end
+
+        it 'keeps the profile on a confirmed original submission retry without adding the client tool or answer to the system' do
+          first = client_round(messages: [terminal], call_id: 'one')
+          final = client_round(messages: first, answer: draft)
+          expect(final.delivery_receipt { draft }.dig(:applied, :adjustment_ids)).to include('prompt', 'draft')
+          allow(Legion::Gaia).to receive(:observe_turn).and_return(observed: false, reason: :duplicate, same_turn: true, context_key: 'project-a')
+          allow(Legion::Gaia).to receive(:advise).and_return(advice.merge(selected: selected.merge(delivered: true)))
+          allow(Legion::Gaia).to receive(:advisory_current?).with(hash_including(delivered: true)).and_return(true)
+          repeated = client_round(messages: [terminal])
+          expect(provider_messages.last.first.text).to eq(provider_messages.first.first.text)
+          expect(provider_messages.last[1].text).to eq(terminal[:content])
+          expect(repeated.delivery_receipt { draft }).to be_nil
+          allow(Legion::Gaia).to receive(:observe_turn).and_return(observed: false)
+          client_round(messages: [{ role: 'user', content: 'What next?' }], request_id: 'next')
+          expect(provider_messages.last.first.text).to include('[assistant] Done.')
+          expect(provider_messages.last.first.text).not_to include(draft, 'Reader result one')
+          key = Legion::LLM::Inference::Conversation.history_key(conversation_id: thread, requested_by: caller_data[:requested_by])
+          stored = Legion::LLM::Inference::Conversation.messages(key)
+          expect(stored.map { |row| row[:content] }).to include(draft, 'Reader result one')
+        end
+
+        it 'preserves the previous answer and tool result when the same words begin a fresh submission' do
+          first = client_round(messages: [terminal], call_id: 'one')
+          client_round(messages: first, answer: draft)
+          allow(Legion::Gaia).to receive(:observe_turn).and_return(observed: false)
+          client_round(messages: [terminal], request_id: 'fresh')
+          expect(provider_messages.last.first.text).to include(draft, 'Reader result one')
+        end
+
+        it 'rechecks the original selection when a continued reply reaches the renderer' do
+          first = client_round(messages: [terminal], call_id: 'one')
+          final = client_round(messages: first, answer: draft, stream: true)
+          expect(provider_messages.last[1].text).to include(draft)
+          allow(Legion::Gaia).to receive(:advisory_current?).and_return(false)
+          expect(final.delivery_receipt { draft }).to be_nil
+        end
       end
     end
 

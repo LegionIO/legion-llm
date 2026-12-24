@@ -322,6 +322,21 @@ module Legion
 
             attr_reader :completed_response_id
 
+            # Item IDs distinguish equal progress lines, and their positions
+            # bind them to the actual sequence of server calls in this reply.
+            def completed_progress
+              return unless @completed_response_id
+
+              calls = 0
+              rows = @output_items.filter_map do |item|
+                calls += 1 if item[:type] == 'mcp_call'
+                next unless item[:phase] == 'commentary'
+
+                [calls, item[:id], item.dig(:content, 0, :text)]
+              end
+              rows if calls.positive? && rows.any?
+            end
+
             def initialize(out:, request_id:, model:, conv_id: nil)
               @out = out
               @request_id = request_id
@@ -684,7 +699,8 @@ module Legion
                 content:      m[:content] || m['content'],
                 name:         m[:name] || m['name'],
                 tool_calls:   m[:tool_calls] || m['tool_calls'],
-                tool_call_id: m[:tool_call_id] || m['tool_call_id']
+                tool_call_id: m[:tool_call_id] || m['tool_call_id'],
+                metadata:     m[:metadata]
               }.compact
             end
 
@@ -761,11 +777,22 @@ module Legion
                 end
                 content = canonicalize_content_parts(parts)
                 content = content.to_s if content && !content.is_a?(Array)
-                messages << { role: role, content: content }.compact
+                message = { role: role, content: content }.compact
+                message[:metadata] = { progress_item_id: item[:id] } if item[:phase] == 'commentary' && emitted_progress_item?(item: item, text: content)
+                messages << message
               end
             end
             flush_pending_tool_calls(messages: messages, pending: pending_tool_calls)
             messages
+          end
+
+          # This identifies a candidate only. The owner-scoped Rack receipt
+          # must independently confirm the complete ordered set of items.
+          def emitted_progress_item?(item:, text:, **)
+            return false unless item[:id].is_a?(String) && text.is_a?(String)
+
+            item == { id: item[:id], type: 'message', role: 'assistant', phase: 'commentary', status: 'completed',
+                      content: [{ type: 'output_text', text: text, annotations: [] }] }
           end
 
           # Emit FLAT tool_call hashes ({id, name, arguments}) — Canonical::Message.from_hash

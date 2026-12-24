@@ -21,9 +21,9 @@ module Legion
           REFERENCE_KEYS = %i[advisory_id identity context_key exchange_id conversation_id].freeze
           private_constant :REFERENCE_KEYS
 
-          attr_reader :block, :reference, :issuer, :lifetime, :profile
+          attr_reader :block, :reference, :issuer, :lifetime, :profile, :artifact
 
-          def initialize(block:, reference:, profile: nil, issuer: :gaia, lifetime: :turn, **)
+          def initialize(block:, reference:, profile: nil, artifact: nil, issuer: :gaia, lifetime: :turn, **)
             raise ArgumentError, 'Expected GAIA turn context' unless issuer == :gaia && lifetime == :turn
             raise ArgumentError, 'Invalid GAIA profile' unless profile.nil? || present?(value: profile)
             unless (block.nil? && profile) || (block.is_a?(Legion::Extensions::Llm::Canonical::ContentBlock) && block.text? && present?(value: block.text))
@@ -35,10 +35,14 @@ module Legion
             unless ids.is_a?(Array) && ids.empty? == block.nil? && ids.all? { |id| present?(value: id) } && ids.uniq.size == ids.size
               raise ArgumentError, 'Turn context requires distinct adjustment IDs'
             end
+            if artifact && !(artifact.is_a?(Hash) && ids.include?(artifact[:id]) && present?(value: artifact[:text]) && block.text.end_with?(artifact[:text]))
+              raise ArgumentError, 'Requested work must match the pending context'
+            end
 
             @issuer = issuer
             @lifetime = lifetime
             @profile = profile&.dup&.freeze
+            @artifact = HistoryValues.copy(value: artifact, immutable: true) if artifact
             @block = HistoryValues.copy(value: block, immutable: true)
             @reference = HistoryValues.copy(value: reference.slice(*REFERENCE_KEYS, :adjustment_ids), immutable: true)
             freeze
@@ -149,7 +153,7 @@ module Legion
             id = input.fetch(:message_id)
             return contexts.except(id).freeze if id == pending && !context
             return contexts unless context && (id == fresh&.fetch(:id) || contexts.key?(id))
-            return contexts if id != pending && (context.profile || !answer_id)
+            return contexts if id != pending && (context.profile || context.artifact || !answer_id)
 
             contexts.merge(id => TurnBinding.new(context: context, answer_id: id == pending ? nil : answer_id)).freeze
           end

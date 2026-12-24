@@ -29,6 +29,11 @@ module Legion
               "wire:#{Digest::SHA256.hexdigest(text)}" if text.is_a?(String)
             end
 
+            # A status transcript cannot stand in for a plain answer.
+            def progress_signature(items:, **)
+              "progress:#{Digest::SHA256.hexdigest(Legion::JSON.dump(items))}".freeze
+            end
+
             def legacy_signature(attributes:, **)
               raise ArgumentError, 'legacy message attributes must be a Hash' unless attributes.is_a?(Hash)
 
@@ -186,12 +191,14 @@ module Legion
 
               binding = { message_id: entry[:message_id].dup.freeze, signature: entry[:signature]&.dup&.freeze, origin: entry[:origin] }
               binding[:submission] = entry[:submission].dup.freeze if entry[:submission]
+              binding[:client_prompt_id] = entry[:client_prompt_id].dup.freeze if entry[:client_prompt_id]
               binding[:delivered_answer_id] = entry[:delivered_answer_id].dup.freeze if entry[:origin] == :input && entry[:delivered_answer_id]
               binding[:delivered_prompt_id] = entry[:delivered_prompt_id].dup.freeze if entry[:origin] == :generated && entry[:delivered_prompt_id]
               @has_server_replies = true if binding[:delivered_prompt_id] && entries[@by_id.size - 1]&.dig(:origin) == :generated
               if binding[:delivered_prompt_id] && entry[:answer_bytes]
                 binding[:answer_bytes] = entry[:answer_bytes]
                 binding[:displayed_signature] = entry[:displayed_signature].dup.freeze if entry[:displayed_signature]
+                binding[:progress_signature] = entry[:progress_signature].dup.freeze if entry[:progress_signature]
               end
               if entry[:rendered_signature] && entry[:origin] == :generated
                 binding[:rendered_signature] = entry[:rendered_signature].dup.freeze
@@ -305,7 +312,7 @@ module Legion
           # every generated row still exist in the visible scoped history.
           # A rendered Chat transcript can cover many rows in a single string.
           # A native stream can return only its exact terminal answer.
-          def restored_tool_messages(messages:, history:, **)
+          def restored_tool_messages(messages:, history:, accepted_progress: nil, **)
             return messages unless @has_server_replies && messages.size >= 3
 
             indexed = nil
@@ -324,9 +331,16 @@ module Legion
               rows = visible_exchange(bindings: @entries[first..last], indexed: indexed, supplied: supplied)
               next unless rows&.any? { |row| row[:role] == :tool }
 
-              if !matching_server_turn?(messages: messages, answer: answer, reply_index: reply_index,
-                                        signatures: signatures) && !parallel_tool_replay?(actions: rows[1...-1], submitted: signatures[(index + 1)...reply_index])
-                next
+              unless matching_server_turn?(messages: messages, answer: answer, reply_index: reply_index, signatures: signatures)
+                submitted = signatures[(index + 1)...reply_index]
+                progress = nil
+                if answer[:progress_signature]
+                  progress = verified_progress(messages: messages[(index + 1)...reply_index], signature: answer[:progress_signature])
+                  submitted = submitted.each_with_index.filter_map { |sig, slot| sig unless progress.key?(slot) } if progress
+                end
+                next unless itemized_tool_replay?(actions: rows[1...-1], submitted: submitted, progress: progress)
+
+                progress&.each_value { |_, item_id, _| accepted_progress&.add(item_id) }
               end
 
               restored ||= messages.dup
@@ -341,6 +355,22 @@ module Legion
             end
             restored || messages
           end
+
+          # Do not discard arbitrary assistant rows between a question and
+          # its answer. The exact commentary must have reached this owner.
+          def verified_progress(messages:, signature:, **)
+            calls = 0
+            positions = {}
+            messages.each_with_index do |message, index|
+              calls += 1 if message.role == :tool
+              id = message.metadata[:progress_item_id]
+              next unless id && message.role == :assistant && !message.name && !message.tool_call_id && Array(message.tool_calls).empty? && message.content.is_a?(String)
+
+              positions[index] = [calls, id, message.text]
+            end
+            positions if calls.positive? && positions.any? && self.class.progress_signature(items: positions.values) == signature
+          end
+          private :verified_progress
 
           # A full caller replay can overlap a summary of the same result.
           # Verify the original bytes before replacing that supplied payload
@@ -365,14 +395,18 @@ module Legion
           # A single assistant action can issue several calls. Both MCP
           # history and Messages represent these as one receipt per call.
           # Verify every individual action and result before regrouping.
-          def parallel_tool_replay?(actions:, submitted:, **)
-            return false unless actions.any? { |row| Array(row[:tool_calls]).size > 1 }
+          def itemized_tool_replay?(actions:, submitted:, progress:, **)
+            return false unless progress || actions.any? { |row| Array(row[:tool_calls]).size > 1 }
 
             pending = []
             expected = []
             actions.each do |row|
               if row[:role] == :assistant
-                return false unless pending.empty? && row[:content].to_s.empty?
+                return false unless pending.empty?
+
+                # A preamble is emitted as its own commentary immediately
+                # before the call. Only its exact delivered bytes can stand in.
+                return false if !row[:content].to_s.empty? && !progress&.each_value&.any? { |count, _, text| count == expected.size / 2 && text == row[:content] }
 
                 pending = Array(row[:tool_calls]).dup
               else
@@ -385,7 +419,7 @@ module Legion
             end
             pending.empty? && submitted == expected
           end
-          private :parallel_tool_replay?
+          private :itemized_tool_replay?
 
           # The next ingest replaces this snapshot and expires the wire
           # reference. This link never grants GAIA adjustment credit.
@@ -416,9 +450,22 @@ module Legion
             !digest.nil?
           end
 
+          # A completed tool transcript is only a retry when every canonical
+          # row from the original prompt through the last result still matches.
+          def replayed_client_prompt(messages:, **)
+            return unless client_handoff&.key?(:results) && messages.last&.role == :tool
+
+            first = messages.rindex { |message| message.role == :user }
+            return unless first
+
+            digest = Digest::SHA256.new
+            (first...messages.size).each { |index| digest.update(self.class.signature(message: messages[index])) }
+            client_handoff.fetch(:prompt_id) if digest.hexdigest == client_handoff[:results]
+          end
+
           # Preserve the canonical message and its signature. A completed
           # server tool transcript has an additional exact wire signature.
-          def with_rendered_reply(message_id:, digest:, delivered_prompt_id: nil, response_digest: nil, answer_bytes: nil, displayed_signature: nil, **)
+          def with_rendered_reply(message_id:, digest:, delivered_prompt_id: nil, response_digest: nil, answer_bytes: nil, displayed_signature: nil, progress_signature: nil, **)
             binding = binding_for(message_id: message_id)
             return self unless binding && binding[:origin] == :generated && !binding[:delivered_prompt_id]
             return self unless digest.is_a?(String) && digest.match?(/\A[0-9a-f]{64}\z/)
@@ -429,7 +476,7 @@ module Legion
               return self unless binding[:signature] == digest && delivery_pair?(answer: binding, prompt_id: delivered_prompt_id)
 
               return dup.bind_delivery(answer: binding, prompt_id: delivered_prompt_id, response_digest: response_digest,
-                                       answer_bytes: answer_bytes, displayed_signature: displayed_signature)
+                                       answer_bytes: answer_bytes, displayed_signature: displayed_signature, progress_signature: progress_signature)
             end
             return self if binding[:rendered_signature]
 
@@ -472,6 +519,20 @@ module Legion
 
               pair
             end
+            handoff = next_handoff(input: input_bindings, calls: client_calls, results: client_results)
+            if handoff && client_results
+              # The matched prompt owns these newly returned client rows and
+              # any generated answer, even before the renderer confirms it.
+              prompt = handoff.fetch(:prompt_id)
+              link = { client_prompt_id: prompt, submission: binding_for(message_id: prompt)&.dig(:submission) }.compact
+              input_bindings = input_bindings.dup
+              first = input_bindings.size - client_results.fetch(:count) - 1
+              (first...input_bindings.size).each do |index|
+                row = input_bindings[index]
+                input_bindings[index] = row.merge(link) unless @by_id.key?(row[:message_id])
+              end
+              generated_bindings = generated_bindings.map { |row| row.merge(link) }
+            end
             merged = []
             input_index = 0
             journal_index = 0
@@ -511,7 +572,6 @@ module Legion
               end
             end
             binding = pair_ids(input_bindings: input_bindings, generated_bindings: generated_bindings)
-            handoff = next_handoff(input: input_bindings, calls: client_calls, results: client_results)
             self.class.new(entries: merged, latest_pair_ids: binding, client_handoff: handoff)
           end
 
@@ -519,11 +579,12 @@ module Legion
 
           # Plain delivery changes neither IDs nor signatures. The duplicate
           # shares both frozen indexes and every untouched entry.
-          def bind_delivery(answer:, prompt_id:, response_digest:, answer_bytes:, displayed_signature:, **)
+          def bind_delivery(answer:, prompt_id:, response_digest:, answer_bytes:, displayed_signature:, progress_signature:, **)
             delivered = answer.merge(delivered_prompt_id: prompt_id.dup.freeze)
+            delivered[:progress_signature] = progress_signature.dup.freeze if progress_signature
             # A narrated stream can confirm its visible suffix for dialogue
             # without admitting a new signature into replay reconciliation.
-            if answer[:rendered_signature] || displayed_signature
+            if answer[:rendered_signature] || displayed_signature || progress_signature
               delivered[:answer_bytes] = answer_bytes
               delivered[:displayed_signature] = displayed_signature.dup.freeze if displayed_signature && !answer[:rendered_signature]
             end
