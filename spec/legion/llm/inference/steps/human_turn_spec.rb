@@ -57,6 +57,29 @@ RSpec.describe Legion::LLM::Inference::Steps::HumanTurn do
     expect(observations.first[:exchange_id]).not_to be_empty
   end
 
+  it 'keeps the original canonical input intact and keys equivalent reminders to the same occurrence' do
+    allow(gaia).to receive(:advisory_current?).and_return(true)
+    Legion::Settings[:llm][:gaia][:advisory_enabled] = true
+    2.times do |i|
+      text = "<system-reminder>Clock #{i}</system-reminder>\n#{message[:content]}"
+      executor = build_executor(messages: [message.merge(content: text)])
+      executor.step_human_turn
+      executor.step_gaia_advisory
+      expect(executor.request.messages.last.text).to eq(text)
+    end
+    expect(observations.map { |row| row[:content] }).to eq([message[:content]] * 2)
+    expect(observations.map { |row| row[:event_key] }.uniq.size).to eq(1)
+    expect(gaia).to have_received(:advise).twice.with(hash_including(messages: [have_attributes(text: message[:content])]))
+  end
+
+  it 'never accepts reminders alone, malformed wrappers or ambiguous inline fragments as learning evidence' do
+    reminder = '<system-reminder>Machine annotation.</system-reminder>'
+    [reminder, "<system-reminder>#{reminder}Other", '<system-reminder>Unclosed.', "One. #{reminder} Two.", '</system-reminder>Unmatched.'].each do |text|
+      build_executor(messages: [message.merge(content: text)], body: { request_id: 'new' }).step_human_turn
+    end
+    expect(observations).to be_empty
+  end
+
   it 'accepts a CLI user after a system prefix and a verified follow-up after a generated turn' do
     intro = { role: :system, content: 'CLI instructions' }
     body = { caller: { source: 'cli', client: 'legion-chat' } }
@@ -335,16 +358,19 @@ RSpec.describe Legion::LLM::Inference::Steps::HumanTurn do
     executor = build_executor(id: 'request', body: { request_id: 'submission' })
     logger = instance_double(Legion::Logging::TaggedLogger)
     lines = []
-    allow(logger).to receive(:debug).with(no_args) { |&message| lines << message.call }
+    allow(logger).to receive(:unknown).with(no_args) { |&message| lines << message.call }
     allow(executor).to receive(:log).and_return(logger)
     executor.step_human_turn
-    expect(lines).to eq(["[llm][human_turn] action=admission role=user origin=human outcome=observed request_id=request conversation_id=#{thread_id} exchange_id=submission"])
+    expect(lines.first).to include('action=observe_turn status=start', 'occurrence=submission', "input_bytes=#{message[:content].bytesize}")
+    expect(lines.last).to include('action=admission role=user origin=human outcome=observed', "request_id=request conversation_id=#{thread_id} exchange_id=submission",
+                                  'reason=accepted', 'prior_messages=0', 'duration_ms=')
 
     tool = build_executor(messages: [{ role: :tool, content: 'result', tool_call_id: 'unmatched' }], id: 'second')
     allow(tool).to receive(:log).and_return(logger)
     tool.step_human_turn
-    expect(lines.last).to eq("[llm][human_turn] action=admission role=tool origin=tool outcome=skipped request_id=second conversation_id=#{thread_id} exchange_id=")
-    expect(lines.size).to eq(2)
+    expect(lines.last).to include('action=admission role=tool origin=tool outcome=skipped', "request_id=second conversation_id=#{thread_id}", 'reason=unlinked_tool_results')
+    expect(lines.size).to eq(3)
+    expect(lines.join).not_to include(message[:content], 'content=result')
     expect(observations.size).to eq(1)
   end
 
@@ -551,6 +577,24 @@ RSpec.describe Legion::LLM::Inference::Steps::HumanTurn do
       delta.send(:step_context_load)
       delta.step_human_turn
       expect(contexts).to eq([[message, answer, follow_up, later]] * 2)
+    end
+
+    it 'matches original signatures across tool rounds before charging the clean, delivered pair to the dialogue budget' do
+      machine_text = 'Client annotation. ' * 25
+      wrapped = message.merge(content: "<system-reminder>#{machine_text}</system-reminder>\n#{message[:content]}")
+      limits[:max_bytes] = message[:content].bytesize + answer[:content].bytesize
+      pending = request_tools(messages: [wrapped], ids: %w[east west])
+      expect(observations).to contain_exactly(include(content: message[:content]))
+      finished = request_tools(messages: pending, ids: ['final'])
+      remember(messages: finished)
+      transcript = finished + [answer, follow_up]
+      build_executor(messages: transcript).step_human_turn
+      expect(contexts).to eq([[message, answer]])
+      expect(observations).to contain_exactly(include(content: follow_up[:content]))
+      edited = transcript.dup
+      edited[0] = wrapped.merge(content: wrapped[:content].sub(machine_text, 'Changed annotation.'))
+      build_executor(messages: edited, body: { request_id: 'new-exchange' }).step_human_turn
+      expect(contexts.last).to eq([])
     end
 
     it 'does not treat a changed or incomplete tool chain or failed write as delivered context' do

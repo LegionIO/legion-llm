@@ -384,6 +384,7 @@ module Legion
           @context_accounting[:component_status][:context_load] = :observed
           return unless conv_id
 
+          @history_submission = submission_fingerprint(conversation_id: conv_id)
           loaded_history = nil
           projection = nil
           Legion::LLM::Inference::Conversation.with_history_snapshot(conversation_id: conv_id, wait: false, visible_only: true) do |snapshot|
@@ -435,7 +436,7 @@ module Legion
             )
           end
           record_history_archive(accounting: projection[:archive]) if projection[:archive]
-          history = reject_client_resent_history(projection[:messages])
+          history = reject_client_resent_history(projection[:messages], conversation_id: conv_id)
           @enrichments['context:conversation_history'] = history
           @timeline.record(
             category: :internal, key: 'context:loaded',
@@ -532,9 +533,53 @@ module Legion
         # @request.messages, matched by (role, content-text) fingerprint. Prevents
         # the same turns reaching the provider twice (structured messages +
         # injected system text). See step_context_load.
-        def reject_client_resent_history(history)
-          resent = Array(@request.messages).to_set { |m| history_dedup_key(m) }
-          Array(history).reject { |m| resent.include?(history_dedup_key(m)) }
+        def reject_client_resent_history(history, conversation_id: nil, **)
+          client = Array(@request.messages)
+          resent = client.to_set { |message| history_dedup_key(message) }
+          if @history_submission && history&.any?
+            state = Legion::LLM::Inference::Conversation.replay_state(conversation_id: conversation_id)
+            answers = submitted_answers(history: history, state: state) if state
+            # A fresh occurrence may repeat earlier wording. Only the
+            # prefix was re-sent as history in that case.
+            prefix = client[...-1].to_set { |message| history_dedup_key(message) }
+          end
+          Array(history).reject do |row|
+            submission = state&.binding_for(message_id: row[:id])&.dig(:submission) if row.is_a?(Hash)
+            next resent.include?(history_dedup_key(row)) unless submission
+            next true if submission == @history_submission
+            next true if answers[submission] && Array(row[:tool_calls]).empty? && row[:role] != :tool && !answers[submission].include?(row[:id])
+
+            prefix.include?(history_dedup_key(row))
+          end
+        end
+
+        # Multiple transport attempts remain in the journal. On later
+        # turns show a single pair, preferring the last confirmed answer.
+        def submitted_answers(history:, state:, **)
+          pairs = {}
+          visible = {}
+          history.each do |row|
+            next unless row.is_a?(Hash) && row[:id]
+
+            visible[row[:id]] = row[:role]
+            next unless row[:role] == :assistant
+
+            answer = state.binding_for(message_id: row[:id])
+            next unless answer&.dig(:submission) && answer[:delivered_prompt_id]
+
+            # Curation can retain an answer while removing its repeated
+            # question. Never associate that answer with a different row.
+            pairs[answer[:submission]] ||= []
+            next unless visible[answer[:delivered_prompt_id]] == :user
+
+            pairs[answer[:submission]] = answer.values_at(:delivered_prompt_id, :message_id)
+          end
+          prompt, answer = state.latest_pair
+          if prompt&.dig(:submission) && prompt[:submission] == answer[:submission] && !pairs[prompt[:submission]]&.any?
+            complete = visible[prompt[:message_id]] == :user && visible[answer[:message_id]] == :assistant
+            pairs[prompt[:submission]] = complete ? [prompt[:message_id], answer[:message_id]] : []
+          end
+          pairs
         end
 
         def history_dedup_key(msg)
@@ -1227,7 +1272,7 @@ module Legion
           client_calls = pending_client_calls
           receipt = Legion::LLM::Inference::Conversation.ingest_turn(
             conversation_id: conv_id, messages: @request.messages, history_mode: @request.history_mode,
-            protected_context: @protected_conversation_context,
+            protected_context: @protected_conversation_context, submission: @history_submission,
             turn_context: gaia_context_for_history(pending: !client_calls.nil?),
             client_calls: client_calls, client_results: @client_results,
             generated_messages: context_store_generated_messages, assistant_message: assistant,
@@ -1289,6 +1334,7 @@ module Legion
 
           fire_pipeline_observation if @human_observation[:observed] == true
           return unless gaia_guidance_dispatched?
+          return if @gaia_advisory_reference[:delivered]
 
           applied = @gaia_projection.slice(:adjustment_ids, :behavioral_synapse_ids, :trace_ids, :context_key)
           applied[:conversation_id] = @human_conversation_id

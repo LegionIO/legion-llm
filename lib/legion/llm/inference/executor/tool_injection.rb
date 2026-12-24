@@ -18,6 +18,8 @@ module Legion
             withdrawn = @gaia_advisory_reference && !gaia_guidance_current?
             withdrawn ||= @gaia_handoff && !gaia_pending_handoff.equal?(@gaia_handoff)
             if withdrawn
+              @gaia_projection_reason = :withdrawn
+              @gaia_replayed_count = 0
               @gaia_handoff = nil
               @gaia_turn_tokens = 0
               @gaia_advisory_reference = nil

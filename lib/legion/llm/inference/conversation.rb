@@ -95,7 +95,7 @@ module Legion
           end
 
           def ingest_turn(conversation_id:, messages:, generated_messages:, assistant_message:, task_id: nil, history_mode: :replay, protected_context: false,
-                          client_calls: nil, client_results: nil, turn_context: nil, **)
+                          client_calls: nil, client_results: nil, turn_context: nil, submission: nil, **)
             raise ArgumentError, 'history_mode must be :delta or :replay' unless %i[delta replay].include?(history_mode)
             raise ArgumentError, 'Expected a TurnContext' unless turn_context.nil? || turn_context.is_a?(Legion::LLM::Inference::Conversation::TurnContext)
 
@@ -138,6 +138,8 @@ module Legion
                   signature = assistant_signature unless input.empty?
                   generated_bindings << { message_id: prepared_assistant[:id], signature:, origin: signature ? :generated : :opaque }
                 end
+                bind_submission!(conversation_id: conversation_id, submission: submission, input: input,
+                                 matches_by_input: matches_by_input, input_bindings: input_bindings, generated_bindings: generated_bindings)
                 next_state = state.merge(input_bindings:, matches:, generated_bindings:, client_calls: client_calls, client_results: client_results)
                 new_generated = prepared_generated + (prepared_assistant ? [prepared_assistant] : [])
                 record[:write_monitor].synchronize do # rubocop:disable Legion/Framework/MutexNestedSync -- fixed replay -> payload lock order
@@ -850,6 +852,17 @@ module Legion
             raise ArgumentError, 'Conversation message must be a Hash' unless message.is_a?(Hash)
 
             detached(message)
+          end
+
+          # Generation precedes the Rack write. Keep the association
+          # even if the result never reaches the client. An older,
+          # re-sent prompt retains its original submission.
+          def bind_submission!(conversation_id:, submission:, input:, matches_by_input:, input_bindings:, generated_bindings:, **)
+            return unless submission.is_a?(String) && submission.match?(/\A[0-9a-f]{64}\z/)
+            return unless conversation_id.is_a?(HistoryKey) && input.last&.role == :user
+
+            input_bindings.last[:submission] = submission unless matches_by_input.key?(input.length - 1)
+            generated_bindings.each { |item| item[:submission] = submission }
           end
 
           def canonical_storage_row(message:, conversation_id:, task_id:)

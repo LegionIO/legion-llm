@@ -14,6 +14,7 @@ module Legion
           include Steps::Logging
 
           def step_gaia_advisory
+            @gaia_projection_reason = nil
             @gaia_advisory_reference = nil
             @gaia_handoff = nil
             @gaia_projection = nil
@@ -21,12 +22,14 @@ module Legion
             @gaia_rendered = false
             @delivery_receipt = nil
             if Legion::Settings[:llm][:gaia][:advisory_enabled] == false
+              @gaia_projection_reason = :disabled_by_settings
               log_step_debug(:gaia_advisory, :skipped, reason: :disabled_by_settings)
               return
             end
             # GAIA is an optional host integration. Some clients load its
             # namespace without installing the advisory service.
             unless defined?(Legion::Gaia.started?) && defined?(Legion::Gaia.advise) && Legion::Gaia.started?
+              @gaia_projection_reason = :gaia_unavailable
               log_step_debug(:gaia_advisory, :skipped, reason: :gaia_unavailable)
               @warnings << 'GAIA unavailable for pre-request shaping'
               return
@@ -34,11 +37,13 @@ module Legion
 
             if @client_results
               @gaia_handoff = gaia_pending_handoff
+              @gaia_projection_reason = :no_pending_guidance unless @gaia_handoff
               return
             end
 
             advisory = request_gaia_advice
             unless advisory.is_a?(Hash) && !advisory.empty?
+              @gaia_projection_reason = :empty_advisory
               log_step_debug(:gaia_advisory, :skipped, reason: :empty_advisory)
               return
             end
@@ -46,14 +51,17 @@ module Legion
             if @human_identity
               @gaia_advisory_reference = human_advisory_reference(advisory: advisory)
               unless gaia_guidance_current?
+                @gaia_projection_reason = :not_current
                 @gaia_advisory_reference = nil
                 return
               end
 
+              advisory = advisory.slice(:advisory_id, :selected, :system_prompt) if @gaia_advisory_reference[:delivered]
               @gaia_projection = Legion::LLM::Inference::EnrichmentInjector.gaia_projection(
                 advisory: advisory, identity: @human_identity, conversation_id: @human_conversation_id,
                 context_key: @human_observation[:context_key], plain_text: @human_plain_text
               )
+              @gaia_projection_reason = :no_selected_text unless @gaia_projection
             end
 
             # The audit and response receive operational hints only. Human guidance
@@ -96,6 +104,7 @@ module Legion
               has_routing_hint:  advisory.key?(:routing_hint)
             )
           rescue IOError, SystemCallError, RuntimeError, EncodingError => e
+            @gaia_projection_reason = :advisory_error
             @gaia_advisory_reference = nil
             @gaia_projection = nil
             @warnings << 'GAIA advisory unavailable'
@@ -159,6 +168,7 @@ module Legion
           # exact human text. Tool rounds append to that same unmodified input.
           def gaia_turn_messages(messages:, **)
             @gaia_turn_tokens = 0
+            @gaia_replayed_count = 0
             prompt = @gaia_handoff ? @request.messages.fetch(@client_results.fetch(:prompt_index)) : @human_message
             return messages unless prompt && (@gaia_handoff || prompt.equal?(@request.messages.last))
 
@@ -187,6 +197,7 @@ module Legion
                 next unless same_gaia_input?(row: row, original: original)
 
                 projected[index] = gaia_annotated_message(message: row, block: block)
+                @gaia_replayed_count += 1
               end
             end
             projected[anchor] = gaia_annotated_message(message: messages[anchor], block: current) if current
@@ -224,6 +235,7 @@ module Legion
 
             messages = scope ? @request.messages.take(@client_results.fetch(:prompt_index) + 1) : @request.messages
             current = scope ? scope[:advisory_id] : @gaia_advisory_reference&.dig(:advisory_id)
+            current = nil if @gaia_advisory_reference&.dig(:delivered)
             conversation = Legion::LLM::Inference::Conversation
             key = conversation.history_key(request: @request)
             # Fetch a single owner view only after an exact delivered pair
@@ -243,15 +255,19 @@ module Legion
           end
 
           def gaia_context_for_history(pending:, **)
-            block = @gaia_projection&.dig(:replay_block)
+            return if @gaia_advisory_reference&.dig(:delivered)
+
+            continuation = pending && @gaia_projection&.dig(:pending_block)
+            block = continuation || @gaia_projection&.dig(:replay_block)
             profile = @gaia_projection&.dig(:content) if pending
             prompt = @gaia_projection&.dig(:visible_prompt)
             profile = nil if prompt && profile&.include?(prompt[:text])
             return unless (block || profile) && gaia_guidance_dispatched? && (pending || completed_human_response?)
             return unless @human_message.equal?(@request.messages.last) && @human_conversation_id == @request.conversation_id
 
+            ids = continuation ? @gaia_projection[:pending_adjustment_ids] : @gaia_projection[:turn_adjustment_ids]
             reference = @gaia_advisory_reference.merge(identity: @human_identity, conversation_id: @human_conversation_id,
-                                                       exchange_id: @human_exchange_id, adjustment_ids: Array(@gaia_projection[:turn_adjustment_ids]))
+                                                       exchange_id: @human_exchange_id, adjustment_ids: Array(ids))
             Legion::LLM::Inference::Conversation::TurnContext.new(block: block, reference: reference, profile: profile)
           end
 
@@ -276,11 +292,17 @@ module Legion
             observation = @human_observation
             return unless defined?(Legion::Gaia.advisory_current?) && observation[:context_key].is_a?(String) && !observation[:context_key].strip.empty?
 
+            replay = same_human_turn? ? { same_turn: true } : {}
             Legion::Gaia.advise(
               caller: { requested_by: { type: :human, principal_id: @human_identity } },
               conversation_id: @human_conversation_id, exchange_id: @human_exchange_id,
-              messages: [@human_message], context_key: observation[:context_key]
+              messages: [@human_advisory_message || @human_message], context_key: observation[:context_key], **replay
             )
+          end
+
+          def same_human_turn?
+            @human_observation[:reason] == :duplicate && @human_observation[:same_turn] == true &&
+              @human_conversation_id == @request.conversation_id
           end
 
           # A proposal may select a deferred tool without supplying any
@@ -295,7 +317,13 @@ module Legion
             context = @human_observation.fetch(:context_key)
             return if selected&.key?(:context_key) && selected[:context_key] != context
 
-            { advisory_id: id.dup.freeze, context_key: context.dup.freeze }.freeze
+            reference = { advisory_id: id.dup.freeze, context_key: context.dup.freeze }
+            if selected&.key?(:delivered)
+              return unless selected[:delivered] == true && same_human_turn?
+
+              reference[:delivered] = true
+            end
+            reference.freeze
           end
 
           # A streaming preflight, a provider retry and the final response can

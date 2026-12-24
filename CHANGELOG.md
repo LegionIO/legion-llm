@@ -1,5 +1,14 @@
 # Legion LLM Changelog
 
+## [0.16.90] - 2026-12-24
+
+### Changed
+- Let structured callers opt into provider usage and finish information. Preserve the existing result shape for ordinary calls.
+- Explain GAIA admission and show which standing and turn guidance reached the canonical dispatch. Keep the original human input, tool result grouping and completion receipts intact.
+
+### Fixed
+- Keep the established bond profile on a verified retry without crediting a second delivery. Preserve the current suggestion across a matching tool handoff and deduplicate the same submission in later conversation history.
+
 ## [0.16.89] - 2026-12-23
 
 ### Changed

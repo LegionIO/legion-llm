@@ -185,6 +185,7 @@ module Legion
               raise ArgumentError, 'duplicate replay message ID' if @by_id.key?(entry[:message_id])
 
               binding = { message_id: entry[:message_id].dup.freeze, signature: entry[:signature]&.dup&.freeze, origin: entry[:origin] }
+              binding[:submission] = entry[:submission].dup.freeze if entry[:submission]
               binding[:delivered_answer_id] = entry[:delivered_answer_id].dup.freeze if entry[:origin] == :input && entry[:delivered_answer_id]
               binding[:delivered_prompt_id] = entry[:delivered_prompt_id].dup.freeze if entry[:origin] == :generated && entry[:delivered_prompt_id]
               if binding[:delivered_prompt_id] && entry[:answer_bytes]

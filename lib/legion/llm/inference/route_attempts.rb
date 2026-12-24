@@ -125,6 +125,35 @@ module Legion
             provider: @resolved_provider, provider_instance: @resolved_instance,
             model: @resolved_model, tier: @resolved_tier, pricing_model: metering_model_id
           }.compact
+          if @human_identity || @client_results
+            # At submission, not preflight. Report only selected material
+            # verified on this attempt, never the system or dialogue around it.
+            log.unknown do
+              handoff = @gaia_handoff
+              projection = @gaia_projection
+              rendered = @gaia_rendered && (handoff || projection)
+              if rendered
+                profile = handoff ? handoff.profile : projection[:content]
+                turn = (handoff ? handoff.block : projection[:turn_block])&.text
+              end
+              profile_count = if profile
+                                handoff ? 1 : projection[:profile_count]
+                              else
+                                0
+                              end
+              turn_count = if turn
+                             handoff ? handoff.reference[:adjustment_ids].length : projection[:turn_count]
+                           else
+                             0
+                           end
+              exchange = handoff ? handoff.reference[:exchange_id] : @human_exchange_id
+              reason = rendered ? :selected : @gaia_projection_reason || :not_rendered
+              "[llm][gaia] action=projection status=submitted request_id=#{@request.id} conversation_id=#{@human_conversation_id || @request.conversation_id} " \
+                "exchange_id=#{exchange} attempt=#{@submitted_attempts} tool_round=#{@native_tool_loop_round.to_i} continuation=#{!handoff.nil?} " \
+                "reason=#{reason} profile_count=#{profile_count} turn_count=#{turn_count} replayed_turns=#{@gaia_replayed_count.to_i} " \
+                "guidance=#{Legion::JSON.dump({ profile: profile, turn: turn }.compact)}"
+            end
+          end
           @submitted_attempts
         end
 
@@ -471,9 +500,9 @@ module Legion
           enforce_projected_context!(messages: folded, options: options)
           # A budget preview, echoed user text or historical note cannot
           # establish that this attempt carried the selected projection.
-          if @gaia_projection
-            profile = @gaia_projection[:content]
-            block = @gaia_projection[:turn_block]
+          if @gaia_projection || @gaia_handoff
+            profile = @gaia_handoff ? @gaia_handoff.profile : @gaia_projection[:content]
+            block = @gaia_handoff ? @gaia_handoff.block : @gaia_projection[:turn_block]
             user = block ? folded.reverse_each.find { |row| row.role == :user } : nil
             @gaia_rendered = (!profile || (folded.first&.role == :system && system_text.include?(profile) && folded.first.text.include?(profile))) &&
                              (!block || (user&.content.is_a?(Array) && user.content.last.equal?(block)))

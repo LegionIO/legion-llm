@@ -141,6 +141,41 @@ RSpec.describe Legion::LLM::Inference::Executor, 'GAIA provider handoff', :ssot_
       expect([response.enrichments, response.audit, response.timeline].inspect).not_to include('Lead with the highest risk.')
     end
 
+    it 'emits a selected turn direction once, logs its actual placement and never saves it for replay' do
+      direction = 'Compare one previous result with the proposed change.'
+      selected[:adjustments] << { adjustment_id: 'next', field: 'turn_direction', scope: 'project-a', source: :mind, lifetime: :turn, replayable: false }
+      selected[:adjustment_ids] << 'next'
+      advice[:partner_directives] << { id: 'next', text: direction }
+      logs = []
+      allow(executor.log).to receive(:unknown) { |message = nil, &block| logs << (message || block.call) }
+      executor.call
+      expect(provider_messages.first.first.text).not_to include(direction)
+      expect(provider_messages.first.last.content.last.text).to include('Suggested approach.', direction)
+      expect(executor.delivery_receipt.dig(:applied, :adjustment_ids)).to eq(%w[prompt preference next context])
+      projection = Legion::LLM::Inference::EnrichmentInjector.gaia_projection(
+        advisory: advice, identity: 'person-a', conversation_id: 'conversation-a', context_key: 'project-a'
+      )
+      expect(projection[:turn_adjustment_ids]).to eq(%w[preference context])
+      expect(projection[:replay_block].text).not_to include(direction)
+      submitted = logs.grep(/action=projection/)
+      expect(submitted.size).to eq(1)
+      expect(submitted.first).to include('status=submitted', 'exchange_id=submission-a', 'profile_count=1 turn_count=3', 'Partner system guidance.', direction)
+      expect(submitted.first).not_to include(terminal[:content], 'Previous model text.', 'Caller system.', 'private draft')
+    end
+
+    it 'excludes directions that are replayable, unscoped or from the wrong selector' do
+      plan = { field: 'turn_direction', scope: 'project-a', source: :mind, lifetime: :turn, replayable: false }
+      [{ replayable: true }, { replayable: nil }, { source: :tool }, { lifetime: :profile }, { scope: nil }, { scope: 'other' }].each_with_index do |attrs, index|
+        ref = "ineligible-#{index}"
+        selected[:adjustments] << plan.merge(attrs).merge(adjustment_id: ref)
+        selected[:adjustment_ids] << ref
+        advice[:partner_directives] << { id: ref, text: "Rejected instruction #{index}." }
+      end
+      executor.call
+      expect(provider_messages.first.map(&:text).join).not_to include('Rejected instruction')
+      expect(executor.delivery_receipt.dig(:applied, :adjustment_ids)).to eq(%w[prompt preference context])
+    end
+
     it 'preserves structured text parts and does not issue turn credit during streaming preflight' do
       parts = [{ type: 'text', text: 'Please review ' }, { type: 'text', text: 'the proposed change.' }]
       current = Legion::Extensions::Llm::Canonical::Message.build(role: :user, content: parts)
@@ -285,6 +320,23 @@ RSpec.describe Legion::LLM::Inference::Executor, 'GAIA provider handoff', :ssot_
         expect(Legion::Gaia).to have_received(:observe_turn).once
       end
 
+      it 'keeps a current direction only during verified pending tool rounds and never carries a one-time trace' do
+        selected[:adjustment_ids].push('plan', 'temporary')
+        selected[:adjustments] << { adjustment_id: 'plan', field: 'turn_direction', source: :mind, scope: 'project-a', lifetime: :turn, replayable: false }
+        selected[:adjustments] << { adjustment_id: 'temporary', field: 'context', source: :mind, scope: 'project-a', kind: 'trace', lifetime: :turn, replayable: false }
+        advice[:partner_directives] << { id: 'plan', text: 'Would a rollback restore reader compatibility?' }
+        advice[:partner_context_items] << { id: 'temporary', kind: 'trace', text: 'Temporary context.' }
+        first = client_round(messages: [terminal], call_id: 'one')
+        second = client_round(messages: first, call_id: 'two')
+        client_round(messages: second)
+        client_round(messages: second)
+        turns = provider_messages.map { |rows| rows.find { |message| message.role == :user }.text }
+        expect(turns.map { |text| text.include?('Temporary context.') }).to eq([true, false, false, false])
+        expect(turns.map { |text| text.include?('Would a rollback restore reader compatibility?') }).to eq([true, true, true, false])
+        expect(Legion::Gaia).to have_received(:observe_turn).once
+        expect(Legion::Gaia).not_to have_received(:observe_from_pipeline)
+      end
+
       it 'rechecks pending context after streaming preflight' do
         first = client_round(messages: [terminal], call_id: 'one')
         client_round(messages: first, stream: true) { allow(Legion::Gaia).to receive(:advisory_current?).and_return(false) }
@@ -322,6 +374,35 @@ RSpec.describe Legion::LLM::Inference::Executor, 'GAIA provider handoff', :ssot_
         allow(authority).to receive(:turn_contexts).and_return(approved)
         deliver_answer(run: executor)
         allow(Legion::Gaia).to receive(:advise).and_return({})
+      end
+
+      it 'can reauthorize just the profile on an exact delivered retry without its old answer or another receipt' do
+        observation.replace(reason: :duplicate, same_turn: true, context_key: 'project-a')
+        selected[:delivered] = true
+        allow(Legion::Gaia).to receive(:advise).with(hash_including(same_turn: true)).and_return(advice)
+        allow(Legion::Gaia).to receive(:advisory_current?).with(
+          advisory_id: 'advice-a', identity: 'person-a', conversation_id: thread, exchange_id: 'first', context_key: 'project-a', delivered: true
+        ).and_return(true)
+        repeated = described_class.new(message_request(messages: [terminal], id: 'first'))
+        repeated.call
+        expect(provider_messages.last.first.text).to eq(provider_messages.first.first.text)
+        expect(provider_messages.last.last.text).to eq(terminal[:content])
+        expect(repeated.delivery_receipt).to be_nil
+        expect(Legion::Gaia).to have_received(:observe_from_pipeline).once
+        expect(Legion::Gaia).to have_received(:advisory_current?).with(hash_including(delivered: true)).at_least(2).times
+      end
+
+      it 'drops a retry profile withdrawn after stream preflight' do
+        observation.replace(reason: :duplicate, same_turn: true, context_key: 'project-a')
+        selected[:delivered] = true
+        allow(Legion::Gaia).to receive(:advise).with(hash_including(same_turn: true)).and_return(advice)
+        allow(Legion::Gaia).to receive(:advisory_current?).with(hash_including(delivered: true)).and_return(true)
+        repeated = described_class.new(message_request(messages: [terminal], id: 'first').with(stream: true))
+        repeated.stream_preflight!
+        allow(Legion::Gaia).to receive(:advisory_current?).with(hash_including(delivered: true)).and_return(false)
+        repeated.call_stream { |_chunk| nil }
+        expect(provider_messages.last.map(&:text).join).not_to include('Partner system guidance.', 'A visible answer.')
+        expect(repeated.delivery_receipt).to be_nil
       end
 
       it 'replays the reauthorized note on its exact predecessor without recording another exposure' do

@@ -75,6 +75,7 @@ module Legion
           return if context_key && selected[:context_key] != context_key
 
           adjustments = selected_adjustments(selected: selected, identity: identity, conversation_id: conversation_id)
+          adjustments = adjustments.select { |item| item[:lifetime].to_s == 'profile' && item[:field].to_s == 'system_prompt' } if selected[:delivered] == true
           # Earlier hosts send only system guidance. A new, explicit lifetime
           # belongs to the selected adjustment, never the client message.
           turn, profile = adjustments.partition { |item| item[:lifetime].to_s == 'turn' }
@@ -103,40 +104,64 @@ module Legion
           # A question can be proposed on this answer only. Preserve the
           # underlying context separately so replay cannot ask it again.
           active = turn_context_block(parts: turn_parts)
-          replay = active
-          if turn.any? { |item| item[:replayable] == false }
-            retained = turn.select { |item| item[:replayable] != false && turn_ids.include?(item[:adjustment_id]) }
-            turn_ids = []
-            retained_parts = []
-            add_selected_guidance(parts: retained_parts, ids: turn_ids, selected: retained, advisory: advisory, notes: notes, turn: true)
-            replay = turn_context_block(parts: retained_parts)
-          end
+          history = retained_turns(active: active, turn: turn, turn_ids: turn_ids, advisory: advisory, notes: notes)
           if plain_text
             prompt_item = visible_prompt(prompts: prompts, selections: selected_prompts, context_key: context_key, used_ids: ids,
                                          identity: identity, conversation_id: conversation_id, advisory_id: advisory[:advisory_id])
           end
           if prompt_item
-            target = selected_prompts.first[:lifetime].to_s == 'turn' ? turn_parts : parts
+            prompt_on_turn = selected_prompts.first[:lifetime].to_s == 'turn'
+            target = prompt_on_turn ? turn_parts : parts
             target << "If appropriate for the requested answer, include this exact sentence on its own final line. Otherwise omit it.\n#{prompt_item[:text]}"
           end
           return if parts.empty? && turn_parts.empty?
 
           {
             content:                (parts.join("\n\n") unless parts.empty?),
+            profile_count:          profile_count + (prompt_item && !prompt_on_turn ? 1 : 0),
+            turn_count:             ids.length - profile_count + (prompt_on_turn ? 1 : 0),
             turn_block:             (prompt_item ? turn_context_block(parts: turn_parts) : active),
-            replay_block:           replay,
-            turn_adjustment_ids:    (turn_ids unless turn_ids.empty?),
             context_key:            context_key,
             advisory_id:            advisory[:advisory_id],
             adjustment_ids:         ids,
             visible_prompt:         prompt_item,
             behavioral_synapse_ids: source_ids(sources: sources, type: :synapse, allowed: selected[:behavioral_synapse_ids]),
-            trace_ids:              source_ids(sources: sources, type: :trace, allowed: selected[:trace_ids])
+            trace_ids:              source_ids(sources: sources, type: :trace, allowed: selected[:trace_ids]),
+            **history
           }.compact
         end
 
+        def retained_turns(active:, turn:, turn_ids:, advisory:, notes:, **)
+          replay = active
+          if turn.any? { |item| item[:replayable] == false }
+            emitted = turn.select { |item| turn_ids.include?(item[:adjustment_id]) }
+            retained = emitted.reject { |item| item[:replayable] == false }
+            # A returned client tool result continues this answer. Include
+            # its check but no reminder, trace or one-time visible question.
+            pending = emitted.select { |item| item[:replayable] != false || item[:field].to_s == 'turn_direction' }
+            if pending.size > retained.size
+              pending_parts = []
+              pending_ids = []
+              add_selected_guidance(parts: pending_parts, ids: pending_ids, selected: pending, advisory: advisory, notes: notes, turn: true)
+              pending_block = turn_context_block(parts: pending_parts)
+            end
+            turn_ids = []
+            retained_parts = []
+            add_selected_guidance(parts: retained_parts, ids: turn_ids, selected: retained, advisory: advisory, notes: notes, turn: true)
+            replay = turn_context_block(parts: retained_parts)
+          end
+          { replay_block: replay, pending_block: pending_block, pending_adjustment_ids: pending_ids,
+            turn_adjustment_ids: (turn_ids unless turn_ids.empty?) }
+        end
+        private_class_method :retained_turns
+
         def add_selected_guidance(parts:, ids:, selected:, advisory:, notes:, turn: false, **)
-          directives = selected.select { |item| %w[working_preference partner_priority].include?(item[:field].to_s) }
+          directives = selected.select do |item|
+            next true if %w[working_preference partner_priority].include?(item[:field].to_s)
+
+            turn && item[:field].to_s == 'turn_direction' && item[:source].to_s == 'mind' &&
+              item[:replayable] == false && valid_string?(item[:scope])
+          end
           heading = turn ? 'Suggested approach.' : 'Working preferences. Current instructions take precedence.'
           append_guidance(parts: parts, ids: ids, items: advisory[:partner_directives], allowed: directives, heading: heading)
           context = selected.select { |item| item[:field].to_s == 'context' }

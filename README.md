@@ -791,6 +791,34 @@ a fresh key for the next one. Without a submission ID or a verified reply
 reference, a replayed transcript needs one new user message after the last
 assistant reply in that principal's in-memory history. The proxy skips learning
 from ambiguous replays, including transcripts it cannot match after a restart.
+For example, a client resuming a long conversation can send
+`Idempotency-Key: submission-42` on the new question and reuse that value on
+its network retry. A session identifier alone applies to the whole conversation.
+The proxy verifies the original text before stripping a leading
+`<system-reminder>…</system-reminder>` from GAIA's view. A reminder by itself
+cannot establish a human submission. Provider input and replay signatures
+keep their original content.
+
+When the owner, conversation, submission ID and original user message match,
+the executor omits the earlier attempt's prompt and generated rows from the
+provider's history. The stored transcript stays intact. Identical wording
+under a fresh ID still represents a new question. On a retry after confirmed
+delivery, GAIA can reauthorize the same standing profile without making a
+second observation, issuing another turn suggestion or crediting a second
+delivery.
+
+Look for `[llm][human_turn] action=admission` at the logger's `ANY` level to
+see the result, reason, elapsed time and number of prior messages offered.
+`reason=unverified_occurrence` means no independent submission or matching
+answer established that the input was new. `[llm][gaia] action=projection`
+reports the actual profile and guidance on each provider submission.
+The exchange ID links these events. Delivery still requires a successful write.
+
+For structured inference, `Legion::LLM.structured(..., include_metadata: true)`
+adds a `metadata` hash for the terminal inference response. It includes
+`request_id`, `conversation_id`, `routing`, `stop` and `tokens`. A truncated
+reply retains the stop reason and available usage without returning partial
+content. Omitting the option keeps the existing result shape.
 
 With a compatible GAIA running, the proxy can use selected guidance on eligible
 turns. It checks the guidance again before dispatch and before reporting
@@ -849,7 +877,9 @@ The proxy binds that block to the original prompt and a verified delivery.
 On a full replay, a still-authorized note can appear at the same historical
 position. It receives no second credit. A pending client tool handoff must
 match the corresponding request, tool calls and results before it can
-continue the original work. Replayed notes never create human observations,
+continue the original work. A suggested check for the current answer can
+remain on the original user block through these pending rounds. It expires
+when the answer finishes. Replayed notes never create human observations,
 tool calls or replies. A one-time prompt to ask a question is excluded from
 historical replay.
 

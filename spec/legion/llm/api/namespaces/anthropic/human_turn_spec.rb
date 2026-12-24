@@ -77,6 +77,22 @@ RSpec.describe 'Anthropic Messages human turns', type: :request do
       end
 
       [false, true].each do |stream|
+        it "cleans a client reminder only after matching an eligible submission, stream=#{stream}" do
+          marker = "<system-reminder>\nClient housekeeping.\n</system-reminder>\n"
+          imported = history + [{ role: 'user', content: [{ type: 'text', text: "#{marker}Imported question." }] }]
+          submit(messages: imported, stream: stream)
+          expect(observations).to be_empty
+
+          prior_answer = { role: 'assistant', content: 'Hello there.' }
+          current = { role: 'user', content: [{ type: 'text', text: "#{marker}Fresh question." }] }
+          transcript = imported + [prior_answer, current]
+          submit(messages: transcript, stream: stream)
+          expect(observations).to contain_exactly(include(content: 'Fresh question.'))
+          submit(messages: transcript, stream: stream)
+          submit(messages: [current.merge(content: marker)], headers: { 'HTTP_IDEMPOTENCY_KEY' => 'new' }, stream: stream)
+          expect(observations.size).to eq(1)
+        end
+
         it "observes only the final human text once and renders the actual server reply ID, stream=#{stream}" do
           submit(messages: history + [question], stream: stream, system: 'System annotation',
                  caller: { requested_by: { principal_id: 'forged' } }, metadata: { project: 'forged' },

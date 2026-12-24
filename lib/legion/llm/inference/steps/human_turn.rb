@@ -293,45 +293,51 @@ module Legion
           end
 
           def step_human_turn(**)
+            started = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC)
+            previous = 0
             origin = @turn_origin
             @turn_origin = nil # preflight, provider retries and tool rounds cannot re-admit it
+            reason = origin ? :ineligible_origin : :no_human_input
             return unless origin&.screened && @profile == :human && !@request.agent && !@request.test
+
             # Optional host integration. Both admission and the public
             # exclusion contract are required before any text can be shared.
+            reason = :gaia_unavailable
             return unless defined?(Legion::Gaia.excluded_turn?) && defined?(Legion::Gaia.observe_turn)
             return unless defined?(Legion::Gaia.started?) && Legion::Gaia.started?
 
+            reason = :ineligible_owner
             owner = turn_owner
             return unless owner
 
             @client_request = origin.client_request
-            return match_tool_results(origin: origin) if origin.is_a?(ToolResults)
+            if origin.is_a?(ToolResults)
+              match_tool_results(origin: origin)
+              reason = @client_results ? :tool_continuation : :unlinked_tool_results
+              return
+            end
 
+            reason = :input_mismatch
             identity = owner[:principal_id]
-            message = @request.messages.last
-            return unless message && message.role == :user && !message.tool_call_id && Array(message.tool_calls).empty?
-            return unless message.text.is_a?(String) && Digest::SHA256.hexdigest(message.text) == origin.digest
+            message = submitted_message(origin: origin)
+            return unless message
 
+            reason = :client_reminder
+            content = dialogue_text(text: message.text)
+            return unless content
+
+            stripped = content != message.text
+            origin = origin.with(digest: Digest::SHA256.hexdigest(content).freeze) if stripped
+            reason = :unverified_occurrence
             project = owner[:project]
             occurrence = turn_occurrence(origin: origin)
             return unless occurrence
 
-            conversation = origin.conversation
-            reply = origin.reply
-            if reply
-              return unless defined?(Legion::Gaia.response_conversation)
+            reason = :unverified_parent
+            parent = submission_parent(origin: origin, identity: identity, project: project)
+            return unless parent
 
-              linked = Legion::Gaia.response_conversation(identity: identity, response_id: reply, project: project)
-              if linked.is_a?(String) && !linked.strip.empty? && (!conversation || linked == conversation)
-                conversation = linked
-              else
-                # A plain delivery can establish an occurrence in the same
-                # thread. Only GAIA can authorize an attribution reference.
-                return unless conversation && (origin.submission || (linked.nil? && delivered_parent?(origin: origin)))
-
-                reply = nil
-              end
-            end
+            conversation, reply, linked = parent
             key = Digest::SHA256.hexdigest(Legion::JSON.dump(['human-turn', identity, project, conversation, occurrence]))
             exchange = project ? key : origin.submission || key
             conversation ||= origin.submission ? key : @request.conversation_id
@@ -339,37 +345,108 @@ module Legion
             # executor's context, including when it raises.
             keys = %i[legion_llm_in_pipeline legion_log_request_id legion_log_conv_id legion_log_exchange_id legion_log_chain_id]
             outer = keys.to_h { |field| [field, Thread.current[field]] }
+            reason = :observation_failed
+            log.unknown do
+              "[llm][human_turn] action=observe_turn status=start request_id=#{@request.id} conversation_id=#{conversation} " \
+                "exchange_id=#{exchange} occurrence=#{occurrence.first} input_bytes=#{content.bytesize} reminder_removed=#{stripped}"
+            end
             @human_observation = Legion::Gaia.observe_turn(identity: identity, conversation_id: conversation, exchange_id: exchange,
-                                                           event_key: key, content: message.text, project: project, in_reply_to: reply) do |max_messages:, max_bytes:, **|
-              recent_turns(origin: origin, conversation: conversation, linked: linked, max_messages: max_messages, max_bytes: max_bytes)
+                                                           event_key: key, content: content, project: project, in_reply_to: reply) do |max_messages:, max_bytes:, **|
+              dialogue = recent_turns(origin: origin, conversation: conversation, linked: linked, max_messages: max_messages, max_bytes: max_bytes)
+              previous = dialogue.length
+              dialogue
             end
             return unless @human_observation.is_a?(Hash)
+
+            reason = @human_observation[:reason] || (@human_observation[:observed] == true ? :accepted : :declined)
             return unless @human_observation[:observed] == true || (@human_observation[:reason] == :duplicate && @human_observation[:same_turn] == true)
 
             @human_conversation_id = conversation
             @human_exchange_id = exchange
             @human_identity = identity
             @human_message = message
+            @human_advisory_message = message.with(content: content) if stripped
             @human_project = project
             @human_plain_text = origin.plain_text && @request.response_format.is_a?(Hash) && @request.response_format[:type].to_s == 'text'
           rescue IOError, SystemCallError => e
+            reason = :io_error
             handle_exception(e, level: :warn, operation: 'llm.pipeline.steps.human_turn')
           ensure
             outer&.each { |field, value| Thread.current[field] = value }
             if @profile == :human
-              log.debug do
+              log.unknown do
+                elapsed = (::Process.clock_gettime(::Process::CLOCK_MONOTONIC) - started) * 1000
+                observation = @human_observation.is_a?(Hash) ? @human_observation : {}
                 source = case origin
                          when Origin then :human
                          when ToolResults then :tool
                          else :none
                          end
                 "[llm][human_turn] action=admission role=#{@request.messages.last&.role} origin=#{source} outcome=#{turn_outcome} " \
-                  "request_id=#{@request.id} conversation_id=#{@request.conversation_id} exchange_id=#{@exchange_id || @human_exchange_id}"
+                  "request_id=#{@request.id} conversation_id=#{conversation || @request.conversation_id} exchange_id=#{exchange || @exchange_id} " \
+                  "reason=#{reason} input_rows=#{@request.messages.length} prior_messages=#{previous} interpretation=#{observation[:interpretation_status]} " \
+                  "learned=#{observation[:learned]} evidence_changes=#{observation[:evidence_changes]} duration_ms=#{elapsed.round(2)}"
               end
             end
           end
 
           private
+
+          def submitted_message(origin:, **)
+            message = @request.messages.last
+            return unless message&.role == :user && !message.tool_call_id && Array(message.tool_calls).empty?
+
+            content = message.text
+            message if content.is_a?(String) && Digest::SHA256.hexdigest(content) == origin.digest
+          end
+
+          def submission_parent(origin:, identity:, project:, **)
+            conversation = origin.conversation
+            reply = origin.reply
+            return [conversation, nil, nil] unless reply
+            return unless defined?(Legion::Gaia.response_conversation)
+
+            linked = Legion::Gaia.response_conversation(identity: identity, response_id: reply, project: project)
+            return [linked, reply, linked] if linked.is_a?(String) && !linked.strip.empty? && (!conversation || linked == conversation)
+
+            # A plain delivery can establish an occurrence in the same
+            # thread. Only GAIA can authorize an attribution reference.
+            return unless conversation && (origin.submission || (linked.nil? && delivered_parent?(origin: origin)))
+
+            [conversation, nil, linked]
+          end
+
+          # An explicit client submission is stable across transport retries.
+          # Pair it with the original canonical content in this conversation
+          # only. No token, transcript or principal enters the replay index.
+          def submission_fingerprint(conversation_id:, **)
+            return unless conversation_id.is_a?(Legion::LLM::Inference::Conversation::HistoryKey)
+
+            origin = @turn_origin
+            return unless origin.is_a?(Origin) && origin.submission && origin.conversation == conversation_id.public_id
+
+            message = submitted_message(origin: origin)
+            return unless message
+
+            signature = Legion::LLM::Inference::Conversation::ReplayState.signature(message: message)
+            Digest::SHA256.hexdigest(Legion::JSON.dump([conversation_id.scope, origin.conversation, origin.submission, signature])).freeze
+          end
+
+          # A client can prepend housekeeping to a text block. Verify the
+          # complete original at the wire boundary first. Never infer a new
+          # submission from a reminder, or splice ambiguous text together.
+          def dialogue_text(text:, **)
+            return text unless text.include?('<system-reminder>') || text.include?('</system-reminder>')
+
+            prefix, _, rest = text.partition('<system-reminder>')
+            return unless prefix.strip.empty?
+
+            notice, closing, submitted = rest.partition('</system-reminder>')
+            return if closing.empty? || notice.include?('<system-reminder>')
+            return if submitted.include?('<system-reminder>') || submitted.include?('</system-reminder>')
+
+            submitted.lstrip unless submitted.strip.empty?
+          end
 
           def turn_outcome
             return :continued if @client_results
@@ -485,7 +562,7 @@ module Legion
             ids = []
             prompt_id = nil
             recent_messages(origin: origin, state: state).each do |role, content, entry, copy_id|
-              break unless entry && content.is_a?(String) && content.bytesize <= max_bytes && content.valid_encoding? && !content.strip.empty?
+              break unless entry && content.is_a?(String) && content.valid_encoding? && !content.strip.empty?
 
               if role == :assistant
                 break unless !prompt_id && entry[:origin] == :generated && entry[:delivered_prompt_id]
@@ -497,12 +574,15 @@ module Legion
                 prompt_id = nil
               end
 
-              row = { role: role, content: content.dup.freeze }.freeze
-              break unless Legion::LLM::Inference::Conversation::ReplayState.legacy_signature(attributes: row) == entry[:signature]
+              original = { role: role, content: content }
+              break unless Legion::LLM::Inference::Conversation::ReplayState.legacy_signature(attributes: original) == entry[:signature]
+
+              content = dialogue_text(text: content)
+              break unless content && content.bytesize <= max_bytes
 
               ids << entry[:message_id]
               ids << copy_id if copy_id
-              turns << row
+              turns << { role: role, content: content.dup.freeze }.freeze
               max_bytes -= content.bytesize
               break if turns.size + 1 >= max_messages && !prompt_id
               break if max_bytes.zero?
