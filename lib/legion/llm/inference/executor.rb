@@ -570,13 +570,14 @@ module Legion
           Array(history).reject do |row|
             next true if @replayed_result_ids && row.is_a?(Hash) && @replayed_result_ids.include?(row[:id])
 
-            binding = state&.binding_for(message_id: row[:id]) if row.is_a?(Hash)
-            next true if repeated && binding&.dig(:client_prompt_id) == repeated
+            entry = row.is_a?(Hash) ? state&.binding_for(message_id: row[:id]) : nil
+            client_prompt = entry&.dig(:client_prompt_id)
+            next true if repeated && client_prompt == repeated
 
-            submission = binding&.dig(:submission) if @history_submission
+            submission = @history_submission && entry&.dig(:submission)
             next resent.include?(history_dedup_key(row)) unless submission
             next true if submission == @history_submission
-            next true if answers[submission] && binding[:client_prompt_id] && answers[submission].first != binding[:client_prompt_id]
+            next true if answers[submission] && client_prompt && answers[submission].first != client_prompt
             next true if answers[submission] && Array(row[:tool_calls]).empty? && row[:role] != :tool && !answers[submission].include?(row[:id])
 
             prefix.include?(history_dedup_key(row))
@@ -1538,6 +1539,13 @@ module Legion
           # Records what signals (GAIA hints, role mappings, etc) were actually applied to the final route.
           emit_final_delivery_attribution
 
+          audit = @audit.merge(context_accounting: @context_accounting)
+          # The public token envelope supplies zero defaults. Structured callers
+          # need to distinguish an omitted counter from a provider reporting zero.
+          if @submission_lanes && @request.response_format.is_a?(Hash) && @request.response_format[:type] == :json_schema
+            audit[:terminal_usage] = reported_usage(submissions: [{ tokens: @usage_by_submission&.dig(@submitted_attempts) }])
+          end
+
           Response.build(
             request_id:      @request.id,
             conversation_id: @request.conversation_id || "conv_#{SecureRandom.hex(8)}",
@@ -1552,7 +1560,7 @@ module Legion
             cost:            estimate_response_cost,
             timestamps:      @timestamps,
             enrichments:     @enrichments,
-            audit:           @audit.merge(context_accounting: @context_accounting),
+            audit:           audit,
             timeline:        timeline_events,
             participants:    timeline_parts,
             warnings:        warnings_snapshot,

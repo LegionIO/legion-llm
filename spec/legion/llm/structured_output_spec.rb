@@ -45,7 +45,7 @@ RSpec.describe Legion::LLM::Call::StructuredOutput do
 
       let(:metadata) do
         { request_id: 'request', conversation_id: 'thread', stop: { reason: :end_turn },
-          tokens: { input: 20, output: 12, thinking: 5, total: 32 },
+          tokens: { input: 20, output: 12, thinking: 5, total: 32, cache_read: 3 },
           routing: { provider: :vllm, instance: 'fixture', model: 'selected' } }
       end
 

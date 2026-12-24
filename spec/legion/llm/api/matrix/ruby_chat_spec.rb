@@ -65,6 +65,20 @@ RSpec.describe 'Ruby chat through the canonical router' do
     end
     let(:definition) { { name: 'book', description: 'Selected book', strict: false, schema: schema }.freeze }
 
+    it 'reports the submitted ceiling and only counters supplied by the terminal provider' do
+      raw = Legion::JSON.dump({ name: 'Example', strict: false })
+      answer = FakeProvider::Fixtures.text_response('fast-model').with(text: raw)
+      usage = canonical::Usage.build(input_tokens: 20, output_tokens: 8, cache_read_tokens: 7, cache_write_tokens: 0)
+      allow(FakeProvider::Fixtures).to receive(:chat_response).and_return(answer.with(usage: usage), answer.with(usage: canonical::Usage.build))
+      request = { messages: [{ role: :user, content: 'Choose.' }], schema: schema, max_tokens: 4096, include_metadata: true }
+      measured = Legion::LLM.structured(**request).fetch(:metadata)
+      missing = Legion::LLM.structured(**request).fetch(:metadata)
+      expect(calls.map { |call| call.fetch(:params).max_tokens }).to eq([1024, 1024])
+      expect(measured[:output_limit]).to eq(requested_max_tokens: 4096, effective_max_tokens: 1024)
+      expect(measured[:tokens]).to eq(input: 20, output: 8, total: 28, cache_read: 7, cache_write: 0)
+      expect(missing[:tokens]).to eq({})
+    end
+
     %i[error max_tokens content_filter end_turn stop_sequence].product([false, true]).each do |reason, retrying|
       it "requires completion before reading structured output, stop=#{reason}, corrective request=#{retrying}" do
         Legion::Settings[:llm][:structured_output] = { retry_on_parse_failure: true, max_retries: 1 }

@@ -1,5 +1,11 @@
 # Legion LLM Changelog
 
+## [0.16.91] - 2026-12-24
+
+### Fixed
+- Report the final provider's measured token and cache counts to structured callers that request metadata. Distinguish missing counters from zero and include the requested and effective generation ceilings when present.
+- Read the conversation binding separately for each history item. Preserve retry and tool history when an item has no binding.
+
 ## [0.16.90] - 2026-12-24
 
 ### Changed

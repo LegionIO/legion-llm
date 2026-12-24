@@ -39,14 +39,17 @@ module Legion
           def response_details(result:, include_metadata:, **)
             return {} unless include_metadata == true && result.is_a?(Legion::LLM::Inference::Response)
 
-            tokens = result.tokens
+            tokens = result.audit.fetch(:terminal_usage, result.tokens)
+            limit = result.timeline.reverse_each.find { |event| event[:key] == 'provider:output_limit' }
             usage = {
               input: tokens[:input] || tokens[:input_tokens], output: tokens[:output] || tokens[:output_tokens],
-              thinking: tokens[:thinking_tokens], total: tokens[:total]
+              thinking: tokens[:thinking_tokens], total: tokens[:total] || tokens[:total_tokens],
+              cache_read: tokens[:cache_read_tokens], cache_write: tokens[:cache_write_tokens]
             }.compact
             {
               metadata: {
                 request_id: result.request_id, conversation_id: result.conversation_id,
+                output_limit: limit&.dig(:data)&.slice(:requested_max_tokens, :effective_max_tokens),
                 stop: result.stop.slice(:reason), tokens: usage, routing: result.routing.slice(:provider, :instance, :model)
               }.compact
             }
