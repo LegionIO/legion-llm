@@ -216,6 +216,58 @@ RSpec.describe Legion::LLM::Context::Curator do
   # --- exchange folding ---
 
   describe '#fold_resolved_exchanges' do
+    it 'preserves unresolved replies and previously retained non-English text' do
+      start = [{ role: :user, content: 'Which import is next?' }, { role: :assistant, content: 'Check the second batch.' }]
+      answer = { role: :assistant, content: 'Four records.' }
+      ['Does the batch meet our agreement?', 'The disagreement is unresolved.', 'Do you agree？', 'I do not agree.',
+       'Yes, except this time.', 'Yesterday we changed the limit.', 'The correct unit is milliseconds.',
+       '“I agree.”', '¿Es correcto el límite?', '¡Sí!', 'はい、同意します。', 'Sí, pero solo esta vez.', 'D’accord ?', '同意しますか？', 'نعم؟'].each do |text|
+        rows = start + [{ role: :user, content: text }, answer]
+        expect(curator.fold_resolved_exchanges(rows)).to eq(rows), text
+      end
+    end
+
+    it 'recognizes a closing acknowledgment without altering the original message' do
+      ['Yes, I agree.', 'Yes, I understand the release check.', 'I agree！', 'Correct.', 'Understood.', 'Agree.', 'Agreed!', 'Yes.', 'Got it.', 'I see.', 'Exactly.', 'Right.'].each do |text|
+        rows = [{ role: :user, content: text }, { role: :assistant, content: 'The decision stands.' }]
+        result = curator.fold_resolved_exchanges(rows)
+        expect(result).to contain_exactly(include(role: :system, curated: true, original_content: "#{text}\nThe decision stands.")), text
+      end
+    end
+
+    it 'requires the final user and assistant pair to resolve the question' do
+      prompt = { role: :user, content: 'Which limit applies?' }
+      answer = { role: :assistant, content: 'Yes, that is correct.' }
+      confirmed = prompt.merge(content: 'I agree.')
+      [[prompt, answer], [confirmed, answer, prompt, answer], [confirmed, answer.merge(content: 'Which batch?')],
+       [confirmed, answer.merge(content: '')], [confirmed, answer.merge(tool_calls: [{ id: 'pending' }])]].each do |rows|
+        expect(curator.fold_resolved_exchanges(rows)).to eq(rows)
+      end
+    end
+
+    it 'does not consume an incomplete first pair when a later pair can fold' do
+      user = { role: :user, content: 'Can the first check proceed?' }
+      reply = { role: :assistant, content: 'Waiting for approval.' }
+      later = [{ role: :user, content: 'Yes.' }, { role: :assistant, content: 'The second check is complete.' }]
+      [{ content: nil }, { content: '  ' }, { status: 'in_progress' }, { status: :pending }, { status: 'incomplete' },
+       { tool_calls: [{ id: 'pending' }] }, { tool_call_id: 'pending' }, { agent_id: 'automation' }, { sidechain: true }].each do |attributes|
+        first = [user, reply.merge(attributes)]
+        projection = curator.fold_resolved_exchanges(first + later)
+        expect(projection.take(2)).to eq(first), attributes.inspect
+        expect(projection.last).to include(role: :system, original_content: later.map { |row| row[:content] }.join("\n"))
+      end
+    end
+
+    it 'keeps outstanding work visible even when the user agrees and the reply is short' do
+      user = { role: :user, content: 'I agree.' }
+      ['Waiting for approval.', 'Access grant pending.', 'The tool result is still pending.', 'Awaiting tool response.', 'Pending approval.'].each do |text|
+        rows = [user, { role: :assistant, content: text }]
+        expect(curator.fold_resolved_exchanges(rows)).to eq(rows), text
+      end
+      concluded = [user, { role: :assistant, content: 'There are no pending changes.' }]
+      expect(curator.fold_resolved_exchanges(concluded)).to contain_exactly(include(role: :system, curated: true))
+    end
+
     context 'exchange_folding disabled' do
       before { Legion::Settings[:llm][:context_curation][:exchange_folding] = false }
 

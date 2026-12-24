@@ -211,6 +211,20 @@ RSpec.describe Legion::LLM::Inference::Conversation, 'turn context' do
     expect(contexts { true }).to be_empty
   end
 
+  it 'keeps the original note on an unresolved question about an agreement and rejects an edited reply' do
+    question = message(role: :user, content: 'Does this batch meet the agreement?')
+    receipt = store(messages: [question])
+    curator = Legion::LLM::Context::Curator.new(conversation_id: key)
+    curator.send(:store_curated, curated_messages: receipt[:request_messages], generation: receipt[:generation])
+    projection = curator.curated_messages(raw_messages: described_class.raw_messages(key))
+    expect(projection.map { |row| row[:role] }).to eq(%i[user assistant])
+    expect(contexts(messages: [question, answer.with(content: 'Edited.'), follow_up]) { true }).to be_empty
+    expect(contexts(messages: [question, answer, follow_up]) { true }).to eq(0 => guidance.block)
+    expect(contexts(messages: [question, answer, follow_up]) { false }).to be_empty
+    expect(contexts(messages: [question, answer, follow_up]) { true }).to be_empty
+    expect(described_class.messages(key).map { |row| row[:content] }).to eq([question.text, answer.text])
+  end
+
   it 'retires a folded exchange even when its raw replay signatures survive' do
     resolved = message(role: :user, content: 'Yes, I understand the release check.')
     receipt = store(messages: [resolved])
@@ -251,6 +265,22 @@ RSpec.describe Legion::LLM::Inference::Conversation, 'turn context' do
 
     def continuation(messages:, results:, owner: key)
       described_class.pending_turn_context(conversation_id: owner, messages: messages, client_results: results)
+    end
+
+    it 'keeps the unfinished prompt and pending context private through curation' do
+      question = message(role: :user, content: 'Does this batch meet our agreement?')
+      receipt = described_class.ingest_turn(conversation_id: key, messages: [question], assistant_message: nil,
+                                            generated_messages: [], turn_context: pending, client_calls: 'first-digest')
+      curator = Legion::LLM::Context::Curator.new(conversation_id: key)
+      curator.send(:store_curated, curated_messages: receipt[:request_messages], generation: receipt[:generation])
+      projection = curator.curated_messages(raw_messages: described_class.raw_messages(key))
+      expect(projection.map { |row| row[:content] }).to eq([question.text])
+      results = admission(pair: call)
+      history = [question, *call]
+      expect(continuation(messages: history, results: results)).to equal(pending)
+      expect(continuation(messages: history, results: results, owner: history_key(project: 'other'))).to be_nil
+      expect(contexts(messages: history) { true }).to be_empty
+      expect(described_class.raw_messages(key).inspect).not_to include('Pending host profile', 'Private release hint')
     end
 
     it 'stores the requested draft only for its exact pending block and never promotes it to replay' do

@@ -1,5 +1,11 @@
 # Legion LLM Changelog
 
+## [0.16.98] - 2026-12-24
+
+### Fixed
+- Preserve verified dialogue and its turn notes when a question mentions agreement or disagreement. Curator now requires a closing human acknowledgment and a concluding reply before folding an exchange.
+- Keep unfinished tool exchanges and pending approval messages in their original roles. Existing access checks continue to govern replay of earlier turn notes.
+
 ## [0.16.97] - 2026-12-24
 
 ### Fixed

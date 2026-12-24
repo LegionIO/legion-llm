@@ -655,6 +655,33 @@ RSpec.describe Legion::LLM::Inference::Steps::HumanTurn do
       expect(rejected.human_reply_reference?).to be(false)
     end
 
+    it 'keeps the verified pair on a delta when an unrelated agreement question follows it' do
+      question = { role: :user, content: 'Does the second batch meet the agreement?' }
+      latest = { role: :assistant, content: 'The second batch is pending.' }
+      remember(wire_id: 'first')
+      remember(messages: [message, answer, question], response: latest, wire_id: 'second')
+      key = journal.history_key(request: build_executor.request)
+      snapshot = journal.read_snapshot(conversation_id: key)
+      curator = Legion::LLM::Context::Curator.new(conversation_id: key)
+      curator.send(:store_curated, curated_messages: snapshot.messages, generation: snapshot.generation)
+      delta = build_executor(messages: [follow_up], history_mode: :delta, body: { request_id: 'third' })
+      delta.send(:step_context_load)
+      delta.step_human_turn
+      expect(contexts).to eq([[message, answer, question, latest]])
+      expect(observations.map { |row| row[:content] }).to eq([follow_up[:content]])
+
+      full = build_executor(messages: [message, answer, question, latest, follow_up], body: { request_id: 'fourth' })
+      full.send(:step_context_load)
+      full.step_human_turn
+      expect(contexts.last).to eq([message, answer, question, latest])
+      injector = Legion::LLM::Inference::EnrichmentInjector
+      baseline = injector.inject(system: 'Caller instructions', enrichments: {}, gaia_prompt: 'Standing profile')
+      [delta, full].each do |executor|
+        system = injector.inject(system: 'Caller instructions', enrichments: executor.send(:system_enrichments), gaia_prompt: 'Standing profile')
+        expect(system).to eq(baseline)
+      end
+    end
+
     it 'never uses the conversation label itself as a delivery ID' do
       allow(gaia).to receive(:response_conversation).and_return(nil)
       remember(wire_id: thread_id)

@@ -635,24 +635,34 @@ module Legion
           nil
         end
 
-        # Detect if a 2–4 message window represents a resolved Q&A exchange.
+        # Keep uncertain or unfinished exchanges in their original roles.
         def resolved_exchange?(window)
-          return false if window.length < 2
+          return false if window.length < 2 || window.length.odd?
+          return false unless window.each_slice(2).all? { |user, reply| user[:role].to_s == 'user' && reply[:role].to_s == 'assistant' }
+          return false unless window.all? do |row|
+            next false if row[:tool_call_id] || Array(row[:tool_calls]).any? || row[:agent_id] || row[:sidechain] || row[:__deleted__]
+            next false if row[:status] && row[:status].to_s != 'completed'
 
-          roles = window.map { |m| m[:role].to_s }
-          # Simple pattern: user -> assistant -> user -> assistant with clarification signals
-          return false unless roles.first == 'user' && roles.last == 'assistant'
+            text = row[:content]
+            text.is_a?(String) && [Encoding::UTF_8, Encoding::US_ASCII].include?(text.encoding) && text.valid_encoding? && text.match?(/[^[:space:]]/)
+          end
 
-          contents = window.map { |m| m[:content].to_s.downcase }
-          clarification_signals = ['clarif', 'what do you mean', 'i see', 'understood', 'got it', 'correct', 'exactly', 'yes', 'right', 'agree']
-          conclusion_signals    = ['in summary', 'to summarize', 'in conclusion', 'therefore', 'so to answer', 'the answer is']
+          # Require a complete acknowledgment from the closing human turn.
+          # Ambiguous wording keeps the original dialogue and its associations.
+          return false unless window[-2][:content].strip.match?(/
+            \A(?:
+              (?:yes,[ ]*)?(?:(?:i[ ])?agree|agreed|i[ ]see|got[ ]it|understood|correct|exactly|right)|
+              yes(?:,[ ]*i[ ]understand(?:[ ](?:the|this|your)[ ][\p{L}\p{M}-]+(?:[ ][\p{L}\p{M}-]+)?)?)?
+            )[.!。！．]?\z
+          /ix)
 
-          # -- these are substring checks
-          # (signal `include?` against a String), NOT array intersection. The
-          # cop's `intersect?` suggestion raises TypeError on a String arg.
-          has_clarification = contents.any? { |c| clarification_signals.any? { |s| c.include?(s) } }
-          has_conclusion    = contents.last.length < Legion::Settings[:llm][:context_curation][:short_conclusion_chars] || conclusion_signals.any? { |s| contents.last.include?(s) }
-          has_clarification && has_conclusion
+          conclusion = window.last[:content].strip.downcase
+          return false if conclusion.match?(/[?？؟]/)
+          # A reply can be plain text while a tool result or grant is still outstanding.
+          return false if conclusion.match?(/\b(?:awaiting|waiting for)\b|\Apending\b|\b(?:approval|permission|grant|tool (?:call|result)) (?:is )?(?:still )?pending\b/)
+
+          signals = ['in summary', 'to summarize', 'in conclusion', 'therefore', 'so to answer', 'the answer is']
+          conclusion.length < Legion::Settings[:llm][:context_curation][:short_conclusion_chars] || signals.any? { |signal| conclusion.include?(signal) }
         end
 
         # Extract a file path from content heuristically.
