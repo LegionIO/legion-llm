@@ -213,15 +213,51 @@ module Legion
             content.is_a?(Array) ? stripped : stripped.first
           end
 
+          # Replayed MCP receipts carry a result on both the assistant call
+          # and the tool message. After transcript matching, route and dispatch
+          # one copy. An ID can identify a different action in the next batch.
+          def projected_tool_action(messages:, index:, **)
+            action = messages.fetch(index)
+            return action unless action.tool_calls&.any? { |call| call.source == :mcp && !call.result.nil? }
+
+            batch = messages[index, action.tool_calls.size + 1]
+            return action if messages[index + batch.size]&.role == :tool || !complete_tool_rounds?(messages: batch)
+
+            results = batch.drop(1).to_h { |row| [row.tool_call_id, row] }
+            calls = action.tool_calls.map do |call|
+              row = results.fetch(call.id)
+              next call unless call.source == :mcp && (call.success? || call.error?) && call.result.is_a?(String)
+              next call unless row.name == call.name && row.content == call.result && (row.status == :created || row.status.to_s == 'completed')
+
+              call.with(result: nil, error: projected_call_error(call: call))
+            end
+            calls == action.tool_calls ? action : action.with(tool_calls: calls)
+          end
+          private :projected_tool_action
+
+          # Responses repeats a failed tool's output inside its error. Keep
+          # the status and any independent diagnostic fields on the call.
+          def projected_call_error(call:, **)
+            error = call.error
+            return if error.nil? || error == call.result
+
+            if error.is_a?(Hash)
+              key = error.key?(:content) ? :content : 'content'
+              return error.except(key) if error[key] == call.result
+            end
+
+            error unless Legion::JSON.dump(error) == call.result
+          end
+          private :projected_call_error
+
           # Pure oversized-tool-result trim. Shared by trim_oversized_tool_results
           # (which adds logging) and reduce_messages_for_dispatch.
           def trim_oversized_tool_results_pure(messages)
             max_chars = Legion::Settings[:llm][:tools][:result_max_dispatch_chars]
-            return messages unless max_chars.positive?
-
             preserve_after = last_user_message_index(messages)
             messages.each_with_index.map do |msg, idx|
-              next msg if idx >= preserve_after
+              next projected_tool_action(messages: messages, index: idx) if msg.role == :assistant && !msg.tool_call_id
+              next msg if !max_chars.positive? || idx >= preserve_after
               next msg unless tool_result_message?(msg)
 
               content = cw_content(msg)
@@ -245,18 +281,73 @@ module Legion
           def stored_dialogue(history:, state:, **)
             return [] unless dialogue_input?
 
+            tool_answer = nil
             history.slice_after { |row| row[:role].to_s == 'assistant' && Array(row[:tool_calls]).empty? }.flat_map do |rows|
+              previous = tool_answer
+              tool_answer = nil
               start = rows.rindex { |row| row[:role].to_s == 'user' }
-              next [] unless start
+              unless start
+                next [] unless previous && rows.one? && imported_answer_part?(previous:, row: rows.first, state:)
+
+                tool_answer = rows.first
+                next [Legion::Extensions::Llm::Canonical::Message.build(role: :assistant, content: tool_answer[:content])]
+              end
 
               complete = rows.last[:role].to_s == 'assistant'
               notes = stored_notes(rows: complete ? rows.take(start) : rows, state: state, complete: complete)
               next notes unless complete
 
-              notes + stored_exchange(rows: rows.drop(start), state: state)
+              exchange = stored_exchange(rows: rows.drop(start), state: state)
+              tool_answer = rows.last if completed_mcp_round?(exchange:)
+              notes + exchange
             end
           end
           private :stored_dialogue
+
+          # A round can return several results, in any order. Only the last
+          # complete batch can precede additional assistant text.
+          def completed_mcp_round?(exchange:, **)
+            return false unless exchange.size > 2
+
+            action = exchange.rindex { |message| Array(message.tool_calls).any? }
+            return false unless action
+
+            results = exchange[(action + 1)...-1].to_h { |message| [message.tool_call_id, message] }
+            exchange[action].tool_calls.all? do |call|
+              result = results[call.id]
+              call.source == :mcp && %i[success error].include?(call.status) &&
+                result && result.name == call.name && result.text == call.result
+            end
+          end
+          private :completed_mcp_round?
+
+          # A replayed tool result can have several assistant items. An
+          # unmarked note must not displace the answer that follows it.
+          # Preserve their separate text without reviving generated retries.
+          def imported_answer_part?(previous:, row:, state:, **)
+            return false unless previous[:seq].is_a?(Integer) && row[:seq] == previous[:seq] + 1
+            return false unless row[:conversation_id] && row[:conversation_id] == previous[:conversation_id] && row[:task_id] == previous[:task_id]
+
+            # Only scoped requests load replay state before projection. An
+            # unscoped request still needs its own existing input bindings.
+            unless state
+              key = Legion::LLM::Inference::Conversation.history_key(request: @request)
+              return false unless key == row[:conversation_id]
+
+              state = Legion::LLM::Inference::Conversation.replay_state(conversation_id: key)
+            end
+            position = state&.position_for(message_id: previous[:id])
+            return false unless position && state.position_for(message_id: row[:id]) == position + 1
+
+            [previous, row].all? do |item|
+              next false unless item[:role] == :assistant && item[:content].is_a?(String)
+              next false if item[:name] || item[:agent_id] || item[:sidechain] || item[:tool_call_id] || item[:curated] || Array(item[:tool_calls]).any?
+
+              binding = state.binding_for(message_id: item[:id])
+              binding[:origin] == :input && binding[:signature] == Legion::LLM::Inference::Conversation::ReplayState.legacy_signature(attributes: item)
+            end
+          end
+          private :imported_answer_part?
 
           # Result-only deltas may continue a conversation without echoing
           # the caller's action. Retain independent prior speech, never
@@ -413,6 +504,43 @@ module Legion
           end
           private :journal_input
 
+          def history_dedup_key(msg, pending:, **)
+            role = msg.is_a?(Hash) ? (msg[:role] || msg['role']) : msg.role
+            # Distinct actions can both have empty assistant text. Compare their
+            # IDs, names and arguments, and keep results with their own calls.
+            pending.clear unless role.to_s == 'tool'
+            calls = msg.is_a?(Hash) ? (msg[:tool_calls] || msg['tool_calls']) : msg.tool_calls
+            if role.to_s == 'tool' || (role.to_s == 'assistant' && Array(calls).any?)
+              attributes = msg.to_h
+              # Assistant rows can contain serialized tool calls. Compare
+              # their canonical IDs and arguments without changing the journal.
+              if calls.is_a?(Array) && calls.any?(Hash)
+                calls = calls.map do |call|
+                  next call unless call.is_a?(Hash) && (call[:id] || call['id']).is_a?(String)
+
+                  Legion::Extensions::Llm::Canonical::ToolCall.from_hash(call)
+                rescue ArgumentError => e
+                  handle_exception(e, level: :debug, operation: :history_dedup_key)
+                  call
+                end
+                attributes = attributes.merge(tool_calls: calls)
+              end
+              signature = Legion::LLM::Inference::Conversation::ReplayState.legacy_signature(attributes: attributes)
+              if signature
+                # A later round can reuse both a call ID and its displayed
+                # result with different arguments. Match each result once.
+                return [:tool, signature, pending.delete(attributes[:tool_call_id])] if role.to_s == 'tool'
+
+                calls.each { |call| pending[call.id] = client_call_signature(calls: [call]) }
+                return [:assistant, signature]
+              end
+            end
+
+            content = msg.is_a?(Hash) ? (msg[:content] || msg['content']) : msg.content
+            [role.to_s, Legion::LLM::Inference::ContextAccounting.content_text(content).to_s.strip]
+          end
+          private :history_dedup_key
+
           # Retain the original result for clients and tool replay checks.
           # Limit the projection after ID matching, leaving source rows and
           # the completed MCP transcript intact for clients and curation.
@@ -486,7 +614,7 @@ module Legion
 
           def trim_oversized_tool_results(messages, &)
             result = trim_oversized_tool_results_pure(messages, &)
-            trimmed_count = messages.zip(result).count { |before, after| before != after }
+            trimmed_count = messages.zip(result).count { |before, after| before.content != after.content }
             if trimmed_count.positive?
               log.info do
                 counts = Legion::LLM::Inference::ContextAccounting.text_reduction_counts(before_messages: messages, after_messages: result)

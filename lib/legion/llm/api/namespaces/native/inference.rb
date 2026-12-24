@@ -92,6 +92,7 @@ module Legion
                   system:          extract_system_text(body[:system]),
                   routing:         { provider: provider, model: model, instance: body[:instance] }.compact,
                   tools:           tool_declarations,
+                  thinking:        Legion::LLM::API::ClientTranslators::SharedExtractors.native_thinking(body: body),
                   caller:          effective_caller,
                   conversation_id: conversation_id,
                   history_mode:    body.fetch(:history_mode, :replay),

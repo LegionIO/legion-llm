@@ -165,6 +165,8 @@ module Legion
 
         # Heuristic: distill a single tool-result message to a compact summary.
         def distill_tool_result(msg, _assistant_context = nil)
+          return msg unless msg[:role].to_s == 'tool'
+
           content = msg[:content].to_s
           max_chars = Legion::Settings[:llm][:context_curation][:tool_result_max_chars]
           return msg if content.length <= max_chars
@@ -181,7 +183,7 @@ module Legion
         # Heuristic: remove extended thinking blocks, keep conclusions.
         def strip_thinking(msg)
           return msg unless Legion::Settings[:llm][:context_curation][:thinking_eviction]
-          return msg if msg[:role] == :tool
+          return msg unless msg[:role].to_s == 'assistant'
 
           content = msg[:content].to_s
           stripped = strip_thinking_tags(content)
@@ -243,16 +245,15 @@ module Legion
         def evict_superseded(messages)
           return messages unless Legion::Settings[:llm][:context_curation][:superseded_eviction]
 
-          file_last_seen = {}
-          messages.each_with_index do |msg, idx|
+          state = nil
+          seen = Set.new
+          result = messages.reverse_each.select do |msg|
             path = extract_file_path(msg[:content].to_s)
-            file_last_seen[path] = idx if path
-          end
+            next true unless path
 
-          result = messages.each_with_index.reject do |msg, idx|
-            path = extract_file_path(msg[:content].to_s)
-            path && file_last_seen[path] != idx
-          end.map(&:first)
+            state ||= Legion::LLM::Inference::Conversation.replay_state(conversation_id: @conversation_id) if @conversation_id.is_a?(Legion::LLM::Inference::Conversation::HistoryKey)
+            submitted_message?(message: msg, state: state, include_tools: false) || seen.add?(path)
+          end.reverse
 
           evicted_count = messages.size - result.size
           if evicted_count.positive?
@@ -310,20 +311,32 @@ module Legion
           return messages unless Legion::Settings[:llm][:context_curation][:dedup_enabled]
 
           threshold ||= Legion::Settings[:llm][:context_curation][:dedup_threshold]
-          result = Context::Compressor.deduplicate_messages(messages, threshold: threshold)
-          if result[:removed].positive?
+          result = Legion::LLM::Context::Compressor.deduplicate_messages(messages, threshold: threshold)
+          retained = result[:messages]
+          return retained if result[:removed].zero?
+
+          state = Legion::LLM::Inference::Conversation.replay_state(conversation_id: @conversation_id) if @conversation_id.is_a?(Legion::LLM::Inference::Conversation::HistoryKey)
+          if state
+            kept = retained.each_with_object({}.compare_by_identity) { |row, index| index[row] = true }
+            retained = messages.select { |row| kept.key?(row) || submitted_message?(message: row, state: state, include_tools: true) }
+          end
+
+          removed = messages.size - retained.size
+          if removed.positive?
             log.info do
-              counts = Legion::LLM::Inference::ContextAccounting.text_reduction_counts(before_messages: messages, after_messages: result[:messages])
+              counts = Legion::LLM::Inference::ContextAccounting.text_reduction_counts(before_messages: messages, after_messages: retained)
               "[llm][curator] action=dedup_similar stripped #{counts[:chars_removed]} characters conversation_id=#{@conversation_id} " \
-                "removed=#{result[:removed]} original_count=#{result[:original_count]} chars_removed=#{counts[:chars_removed]}"
+                "removed=#{removed} original_count=#{messages.size} chars_removed=#{counts[:chars_removed]}"
             end
           end
-          result[:messages]
+          retained
         end
 
         # LLM-assisted distillation: uses small/fast model to summarize tool results.
         # Falls back to heuristic on any error.
         def llm_distill_tool_result(msg, assistant_response = nil)
+          return msg unless msg[:role].to_s == 'tool'
+
           return distill_tool_result(msg, assistant_response) unless llm_assisted?
 
           content = msg[:content].to_s
@@ -342,6 +355,19 @@ module Legion
         end
 
         private
+
+        # The executor resolves submissions by ID. A question and its
+        # answer can refer to the same file or repeat an earlier exchange.
+        # File replacement still applies to tool output.
+        def submitted_message?(message:, state:, include_tools:, **)
+          binding = state&.binding_for(message_id: message[:id])
+          return false unless binding&.dig(:submission)
+          return include_tools if message[:role] == :tool || Array(message[:tool_calls]).any?
+          return false unless %i[user assistant].include?(message[:role]) && binding[:signature]
+          return false unless message[:conversation_id] == @conversation_id.public_id || (!message[:conversation_id] && binding[:origin] == :generated)
+
+          binding[:signature] == Legion::LLM::Inference::Conversation::ReplayState.legacy_signature(attributes: message)
+        end
 
         def llm_assisted?
           Legion::Settings[:llm][:context_curation][:enabled] &&

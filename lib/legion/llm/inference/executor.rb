@@ -571,15 +571,17 @@ module Legion
             # pending user item may still be the caller's own copy.
             last_reply = Array(history).rindex { |row| row[:role].to_s == 'assistant' && Array(row[:tool_calls]).empty? }
           end
-          resent = (distinct ? client[...-1] : client).to_set { |message| history_dedup_key(message) }
+          pending = {}
+          resent = (distinct ? client[...-1] : client).to_set { |message| history_dedup_key(message, pending:) }
           boundary = replay_boundary(client: client, history: history, state: state)
           repeated = state&.replayed_client_prompt(messages: client) if history&.any? && !@history_submission && @turn_origin && client.last&.role == :tool
-          if state && history&.any? && (@history_submission || (@turn_origin && client.last&.role == :user))
+          if state && history&.any? && dialogue_input?
             answers, tool_answers = submitted_answers(history: history, state: state)
             # A fresh occurrence may repeat earlier wording. Only the
             # prefix was re-sent as history in that case.
-            prefix = @history_submission ? client[...-1].to_set { |message| history_dedup_key(message) } : resent
+            prefix = @history_submission ? client[...-1].to_set { |message| history_dedup_key(message, pending:) } : resent
           end
+          pending.clear
           Array(history).reject.with_index do |row, index|
             next true if @replayed_result_ids && row.is_a?(Hash) && @replayed_result_ids.include?(row[:id])
 
@@ -595,7 +597,11 @@ module Legion
             next false if last_reply && index < last_reply && row[:role].to_s == 'user'
             next false if boundary && entry && row[:role] != :system && state.position_for(message_id: row[:id]) < boundary
 
-            (submission ? prefix : resent).include?(history_dedup_key(row))
+            keys = submission ? prefix : resent
+            next false if keys.empty?
+
+            key = history_dedup_key(row, pending:)
+            keys.include?(key) || (key.first == :tool && keys.include?([:tool, key[1], nil]))
           end
         end
 
@@ -674,12 +680,6 @@ module Legion
           nil
         end
         private :generated_prompt
-
-        def history_dedup_key(msg)
-          role = msg.is_a?(Hash) ? (msg[:role] || msg['role']) : msg.role
-          content = msg.is_a?(Hash) ? (msg[:content] || msg['content']) : msg.content
-          [role.to_s, ContextAccounting.content_text(content).to_s.strip]
-        end
 
         def maybe_compact_history(_conv_id, history)
           # Summarization can invoke a child inference; never recursively compact.
@@ -804,7 +804,7 @@ module Legion
 
         def native_tool_result_content(result)
           status = result[:status] || result['status']
-          if status.respond_to?(:to_sym) && status.to_sym == :error
+          if status.to_s == 'error' && result[:result].nil? && result['result'].nil?
             raw = Legion::LLM::Tools::Dispatcher.error_log_detail(result)
             return raw unless raw.to_s.empty?
           end

@@ -149,7 +149,7 @@ module Legion
           end
 
           body = controls.slice(:system, :tokens, :max_tokens, :max_output_tokens, :max_completion_tokens, :num_predict,
-                                :generation, :temperature, :top_p, :top_k, :seed, :frequency_penalty, :presence_penalty,
+                                :generation, :thinking, :temperature, :top_p, :top_k, :seed, :frequency_penalty, :presence_penalty,
                                 :stop, :stop_sequences, :response_format, :tool_choice, :schema, :json_schema,
                                 :history_mode, :idempotency_key, :tier).compact
           raise ArgumentError, 'history_mode must be replay or delta' if body.key?(:history_mode) && !%w[replay delta].include?(body[:history_mode].to_s)

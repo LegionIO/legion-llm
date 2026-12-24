@@ -286,6 +286,65 @@ RSpec.describe 'Exact replay of a delivered server tool transcript' do
             end
           end
 
+          it 'keeps an imported split answer when a failed MCP result exceeds the lane on the next delta' do
+            Legion::Settings[:llm][:tools][:result_max_dispatch_chars] = 600
+            failure = { error: 'Incomplete report.', report: '界' * 80_000 }
+            payload = Legion::JSON.dump(failure)
+            allow(MatrixHelper::FakeLegionEcho).to receive(:call) do |**|
+              Legion::LLM::Tools::Progress.report(message: "Checking sources\n")
+              Legion::LLM::Tools::Progress.report(message: "Review complete\n")
+              failure
+            end
+            items, finish = render(messages: [first], scenario: :server_tool_legion)
+            finish.call
+            expect(items).to include(include(type: 'mcp_call', output: payload, status: 'failed'))
+            history.reset!
+            note = items.find { |item| item[:phase] == 'commentary' }
+            note.delete(:phase)
+            note[:content].first[:text] = 'Independent note.'
+            question = { role: 'user', content: 'What did the note mean?' }
+            render(messages: [first, *items, question], previous_response_id: reply_ids.last, request_id: 'resume').last.call
+            render(messages: [second], previous_response_id: reply_ids.last, request_id: 'delta').last.call
+
+            sent = FakeProvider.calls.last.fetch(:messages).reject { |row| row.role == :system }
+            expect(sent.map(&:role)).to eq(%i[user assistant tool assistant assistant user assistant user])
+            expect(sent[1].tool_calls).to contain_exactly(have_attributes(id: 'call_fake_legion', status: :error, result: nil))
+            expect(sent[2].text.length).to be <= 600
+            expect(Legion::JSON.load(sent[2].text)).to start_with('[TRUNCATED:')
+            expect(sent[3..5].map(&:text)).to eq(['Independent note.', displayed_pair.last[:content], question[:content]])
+            expect(history.messages(history_key).select { |row| row[:role] == :tool }.map { |row| row[:content] }).to eq([payload])
+            expect(MatrixHelper::FakeLegionEcho).to have_received(:call).once
+          end
+
+          %i[original edited].each do |variant|
+            it "retains the split answer after an unmarked assistant item on a cold delta, note=#{variant}" do
+              items, finish = render(messages: [first], scenario: :server_tool_legion)
+              finish.call
+              history.reset!
+              note = items.find { |item| item[:phase] == 'commentary' }
+              note.delete(:phase)
+              note[:content].first[:text] = 'The reading room opens at nine.' if variant == :edited
+              text = note[:content].first[:text]
+              part = items.last.fetch(:content).first
+              answer = part.fetch(:text)
+              items.last[:content] = [part.merge(text: answer[0...-9]), part.merge(text: answer[-9..])]
+              question = { role: 'user', content: 'Why did you say “Checking sources”?' }
+              render(messages: [first, *items, question], previous_response_id: reply_ids.last, request_id: 'resume').last.call
+              sent = FakeProvider.calls.last.fetch(:messages)
+              expect(sent.last(4).map(&:text)).to eq([text, "Review complete\n", answer, question[:content]])
+              expect(dialogue.last).to be_empty
+
+              render(messages: [second], previous_response_id: reply_ids.last, request_id: 'delta').last.call
+              sent = FakeProvider.calls.last.fetch(:messages).reject { |row| row.role == :system }
+              expect(sent.map(&:role)).to eq(%i[user assistant tool assistant assistant user assistant user])
+              expect(sent[2]).to have_attributes(name: 'fake_legion_echo', tool_call_id: 'call_fake_legion', text: 'echo:ping')
+              expect(sent[3..5].map(&:text)).to eq([text, answer, question[:content]])
+              expect(sent.map(&:text).count(answer)).to eq(1)
+              expect(sent.map(&:text)).not_to include("Review complete\n")
+              expect(MatrixHelper::FakeLegionEcho).to have_received(:call).once
+            end
+          end
+
           [false, true].each do |cold|
             it "keeps the actual answer across two full Responses continuations and a delta, cold=#{cold}" do
               items, finish = render(messages: [first], scenario: :server_tool_legion, instructions: 'Initial rule.')
@@ -438,6 +497,129 @@ RSpec.describe 'Exact replay of a delivered server tool transcript' do
     end
   end
 
+  it 'keeps distinct identified exchanges through similarity filtering while collapsing retries and ordinary duplicate notes' do
+    Legion::Settings[:llm][:context_curation].merge!(enabled: true, dedup_enabled: true)
+    note = 'The main desk is near the front entrance.'
+    2.times { history.append(history_key, role: :user, content: note) }
+    question = { role: 'user', content: 'When will the reading room open for visitors?' }
+    answer = 'The reading room opens at nine.'
+    allow(FakeProvider::Fixtures).to receive(:text_response).and_wrap_original do |original, model|
+      original.call(model).with(text: answer)
+    end
+
+    render(messages: [question], request_id: 'one').last.call(error: Errno::EPIPE.new)
+    render(messages: [question], request_id: 'one').last.call
+    render(messages: [question], request_id: 'one').last.call
+    render(messages: [question], request_id: 'two').last.call
+    expect(Legion::LLM::Inference::Background.shutdown).to be(true)
+    Legion::LLM::Inference::Background.start
+    expect(history.raw_messages(history_key).any? { |row| row[:curation_marker] }).to be(true)
+
+    render(messages: [second], request_id: 'three').last.call
+    visible = FakeProvider.calls.last.fetch(:messages).reject { |row| row.role == :system }
+    expect(visible.map(&:text)).to eq([note, question[:content], answer, question[:content], answer, second[:content]])
+    expect(history.messages(history_key).count { |row| row[:content] == note }).to eq(2)
+  end
+
+  context 'with separate assistant items after an imported MCP round' do
+    let(:message_type) { Legion::Extensions::Llm::Canonical::Message }
+    let(:note) { message_type.build(role: :assistant, content: 'The caller added this note.') }
+    let(:answer) { message_type.build(role: :assistant, content: 'The last answer has two parts.') }
+
+    def batch(ids:, status: :success, **)
+      calls = ids.map do |id|
+        Legion::Extensions::Llm::Canonical::ToolCall.build(
+          id: id, name: 'sample', arguments: { part: id }, source: :mcp, status: status, result: "Result #{id}"
+        )
+      end
+      results = calls.reverse.map do |call|
+        message_type.build(role: :tool, tool_call_id: call.id, name: call.name, content: call.result)
+      end
+      [message_type.build(role: :assistant, content: '', tool_calls: calls), *results]
+    end
+
+    it 'retains a parallel last round in its returned order and each following assistant item' do
+      supplied = [message_type.build(**first), *batch(ids: ['a']), *batch(ids: %w[b c]), note, answer]
+      history.ingest_turn(conversation_id: history_key, messages: supplied, generated_messages: [], assistant_message: nil)
+      render(messages: [second], request_id: 'next').last.call
+      sent = FakeProvider.calls.last.fetch(:messages).reject { |row| row.role == :system }
+      expect(sent.map(&:role)).to eq(%i[user assistant tool assistant tool tool assistant assistant user])
+      expect(sent.select { |row| row.role == :tool }.map(&:tool_call_id)).to eq(%w[a c b])
+      expect(sent.last(3).map(&:text)).to eq([note.text, answer.text, second[:content]])
+      expect(MatrixHelper::FakeLegionEcho).not_to have_received(:call)
+    end
+
+    context 'with a native client returning the same calls in a different order' do
+      let(:path) { '/api/llm/inference' }
+
+      it 'does not restore a second copy of either result' do
+        earlier = [message_type.build(**first), *batch(ids: %w[a b]), answer]
+        history.ingest_turn(conversation_id: history_key, messages: earlier, generated_messages: [], assistant_message: nil)
+        packet = batch(ids: %w[b a]).map { |row| row.to_h.slice(:role, :content, :name, :tool_calls, :tool_call_id) }
+        render(messages: packet, history_mode: 'delta', request_id: 'return').last.call
+        sent = FakeProvider.calls.last.fetch(:messages)
+        expect(sent.select { |row| row.role == :tool }.map(&:tool_call_id)).to eq(%w[a b])
+        expect(sent.flat_map { |row| Array(row.tool_calls).map(&:id) }).to eq(%w[b a])
+        expect(MatrixHelper::FakeLegionEcho).not_to have_received(:call)
+      end
+    end
+
+    context 'with a native client returning a serialized assistant call' do
+      let(:path) { '/api/llm/inference' }
+
+      %i[echo changed result_only].each do |shape|
+        it "matches calls stored as hashes, shape=#{shape}" do
+          action, result = batch(ids: ['a'])
+          action = action.with(content: 'Checking.')
+          history.ingest_turn(conversation_id: history_key, messages: [message_type.build(**first)], generated_messages: [], assistant_message: action)
+          history.ingest_turn(conversation_id: history_key, messages: [result, answer], generated_messages: [], assistant_message: nil)
+          before = history.messages(history_key)
+          expect(before[1][:tool_calls]).to eq(action.tool_calls.map(&:to_h))
+
+          part = shape == :changed ? 'other' : 'a'
+          call = { id: 'a', name: 'sample', arguments: { part: part } }
+          packet = [{ role: 'assistant', content: action.text, tool_calls: [call] }, result.to_h.slice(:role, :name, :content, :tool_call_id)]
+          packet.shift if shape == :result_only
+          render(messages: packet, history_mode: 'delta', request_id: 'return').last.call
+          sent = FakeProvider.calls.last.fetch(:messages)
+          expected = { echo: ['a'], changed: %w[a other], result_only: [] }.fetch(shape)
+          expect(sent.flat_map { |row| Array(row.tool_calls).map { |item| item.arguments[:part] } }).to eq(expected)
+          expect(sent.select { |row| row.role == :tool }.map(&:text)).to eq([result.text] * (shape == :changed ? 2 : 1))
+          expect(history.messages(history_key).first(before.size)).to eq(before)
+          expect(MatrixHelper::FakeLegionEcho).not_to have_received(:call)
+        end
+      end
+
+      it 'does not promote a malformed stored call or interrupt the supplied packet' do
+        history.append(history_key, role: :assistant, content: 'Unreadable.', tool_calls: [{ id: 'invalid' }])
+        packet = batch(ids: ['a']).map { |row| row.to_h.slice(:role, :content, :name, :tool_calls, :tool_call_id) }
+        render(messages: packet, history_mode: 'replay', request_id: 'return').last.call
+        sent = FakeProvider.calls.last.fetch(:messages)
+        expect(sent.flat_map { |row| Array(row.tool_calls).map(&:id) }).to eq(['a'])
+        expect(sent.select { |row| row.role == :tool }.map(&:text)).to eq(['Result a'])
+        expect(MatrixHelper::FakeLegionEcho).not_to have_received(:call)
+      end
+    end
+
+    %i[absent generated interrupted pending changed].each do |variant|
+      it "declines an extra assistant item without matching input evidence, variant=#{variant}" do
+        round = batch(ids: ['a'], status: variant == :pending ? :pending : :success)
+        round[-1] = round.last.with(content: 'Edited result.') if variant == :changed
+        supplied = [message_type.build(**first), *round, note]
+        supplied << note.with(content: 'Removed.') if variant == :interrupted
+        supplied << answer unless variant == :generated
+        stored = history.ingest_turn(conversation_id: history_key, messages: supplied, generated_messages: [],
+                                     assistant_message: variant == :generated ? answer : nil)
+        allow(history).to receive(:replay_state).and_return(nil) if variant == :absent
+        history.tombstone_item(conversation_id: history_key, item_id: stored[:request_messages][-2][:id]) if variant == :interrupted
+        render(messages: [second], request_id: 'next').last.call
+        sent = FakeProvider.calls.last.fetch(:messages)
+        expect(sent.map(&:text)).not_to include(answer.text, 'Removed.')
+        expect(sent.last.text).to eq(second[:content])
+      end
+    end
+  end
+
   it 'accepts text blocks only when their canonical text exactly reproduces the transcript' do
     text, finish = exchange
     finish.call
@@ -540,7 +722,7 @@ RSpec.describe 'Exact replay of a delivered server tool transcript' do
       end
     end
 
-    %i[delivered interrupted earlier_reply_removed no_followup_id].each do |mode|
+    %i[delivered interrupted earlier_reply_removed no_followup_id quote quote_after_failure].each do |mode|
       it "keeps one server result with the right answer after a retry (#{mode})" do
         system = { role: 'system', content: 'Keep the original instruction.' }
         allow(MatrixHelper::FakeLegionEcho).to receive(:call).and_return('Result one.', 'Result two.')
@@ -550,18 +732,86 @@ RSpec.describe 'Exact replay of a delivered server tool transcript' do
           Array(response.tool_calls).any? ? response : response.with(text: outputs.shift)
         end
         render(messages: [system, first], request_id: 'first-contact', scenario: :server_tool_legion).last.call
-        delivered = mode != :interrupted
+        delivered = !%i[interrupted quote_after_failure].include?(mode)
         render(messages: [system, first], request_id: 'first-contact', scenario: :server_tool_legion).last.call(error: delivered ? nil : Errno::EPIPE.new)
         if mode == :earlier_reply_removed
           old = history.messages(history_key).find { |row| row[:role] == :assistant && row[:content] == 'First reply.' }
           history.tombstone_item(conversation_id: history_key, item_id: old.fetch(:id))
         end
-        render(messages: [system, second], request_id: mode == :no_followup_id ? nil : 'next-contact').last.call
+        quoted = %i[quote quote_after_failure].include?(mode)
+        follow_up = quoted ? second.merge(quoted: true) : second
+        prior = observed.dup
+        render(messages: [system, follow_up], request_id: mode == :no_followup_id ? nil : 'next-contact').last.call
         visible = FakeProvider.calls.last.fetch(:messages)
         expect(visible.map(&:role)).to eq(%i[system user assistant tool assistant user])
         expect(visible[3].text).to eq(delivered ? 'Result two.' : 'Result one.')
         expect(visible[4].text).to eq(delivered ? 'Second reply.' : 'First reply.')
+        expect(visible.last.text).to eq(second[:content])
+        expect(observed).to eq(prior) if quoted
         expect(history.messages(history_key).count { |row| row[:role] == :tool }).to eq(2)
+      end
+    end
+
+    it 'keeps distinct unscoped deltas and quoted user text without creating a human observation' do
+      owner = person.except(:principal_id)
+      %w[one two].each do |id|
+        render(messages: [first], owner: owner, history_mode: 'delta', request_id: id).last.call
+      end
+      render(messages: [second.merge(quoted: true)], owner: owner, history_mode: 'delta', request_id: 'quote').last.call
+      visible = FakeProvider.calls.last.fetch(:messages)
+      expect(visible.select { |row| row.role == :user }.map(&:text)).to eq([first[:content], first[:content], second[:content]])
+      expect(observed).to be_empty
+    end
+
+    %i[full paired result_only].each do |shape|
+      it "keeps one previous server result on a #{shape} client return after a failed retry" do
+        allow(MatrixHelper::FakeLegionEcho).to receive(:call).and_return('Confirmed result.', 'Interrupted result.')
+        render(messages: [first], request_id: 'original', scenario: :server_tool_legion).last.call
+        render(messages: [first], request_id: 'original', scenario: :server_tool_legion).last.call(error: Errno::EPIPE.new)
+        client = { name: 'fixture_hours', description: 'Read the fixture.', parameters: { type: 'object', properties: {} } }
+        call = FakeProvider::Fixtures.tool_call(name: client[:name], args: {}, id: 'hours')
+        allow(FakeProvider::Fixtures).to receive(:tool_single_response).and_wrap_original do |original, model|
+          original.call(model).with(tool_calls: [call])
+        end
+        render(messages: [second], request_id: 'new', scenario: :tool_single, tools: [client]).last.call
+        action = { role: 'assistant', content: '', tool_calls: [{ id: call.id, name: call.name, arguments: {} }] }
+        result = { role: 'tool', tool_call_id: call.id, content: 'Client result.' }
+        packet = { full: [second, action, result], paired: [action, result], result_only: [result] }.fetch(shape)
+        prior = observed.dup
+        render(messages: packet, request_id: 'new', tools: [client], history_mode: 'delta').last.call
+        visible = FakeProvider.calls.last.fetch(:messages)
+        expect(visible.select { |row| row.role == :tool }.map(&:text)).to eq(['Confirmed result.', 'Client result.'])
+        expect(visible.count { |row| row.role == :user && row.text == first[:content] }).to eq(1)
+        expect(observed).to eq(prior)
+        expect(MatrixHelper::FakeLegionEcho).to have_received(:call).twice
+      end
+    end
+
+    %i[id arguments arguments_only result exact result_only].each do |change|
+      it "compares typed client returns against the delivered attempt, change=#{change}" do
+        allow(MatrixHelper::FakeLegionEcho).to receive(:call).and_return('Original.', 'Failed retry.')
+        render(messages: [first], request_id: 'original', scenario: :server_tool_legion).last.call
+        render(messages: [first], request_id: 'original', scenario: :server_tool_legion).last.call(error: Errno::EPIPE.new)
+        prior = observed.dup
+        id = change == :id ? 'different' : 'call_fake_legion'
+        value = %i[arguments arguments_only].include?(change) ? 'another' : 'ping'
+        content = %i[arguments result].include?(change) ? 'Changed.' : 'Original.'
+        action = { role: 'assistant', content: '', tool_calls: [{ id: id, name: 'fake_legion_echo', arguments: { value: value } }] }
+        result = { role: 'tool', tool_call_id: id, name: 'fake_legion_echo', content: content }
+        packet = change == :result_only ? [result] : [action, result]
+        render(messages: packet, history_mode: 'delta', request_id: 'return').last.call
+        visible = FakeProvider.calls.last.fetch(:messages)
+        calls = visible.flat_map { |row| Array(row.tool_calls) }
+        results = visible.select { |row| row.role == :tool }
+        if change == :result_only
+          expect(calls).to be_empty
+        else
+          expect(calls.map(&:id)).to eq(results.map(&:tool_call_id))
+          expect(calls.last.arguments).to eq(value: value)
+        end
+        expect(results.map(&:text)).to eq(%i[id arguments arguments_only].include?(change) ? ['Original.', content] : [content])
+        expect(observed).to eq(prior)
+        expect(MatrixHelper::FakeLegionEcho).to have_received(:call).twice
       end
     end
 

@@ -129,6 +129,12 @@ RSpec.describe Legion::LLM::Context::Curator do
   # --- thinking block eviction ---
 
   describe '#strip_thinking' do
+    it 'keeps Markdown headings supplied by the user or system' do
+      content = "## Thinking ahead\nKeep the previous format.\n## Handoff\nTuesday"
+      rows = [:user, 'user', :system].map { |role| { role: role, content: content } }
+      expect(rows.map { |row| curator.strip_thinking(row) }).to eq(rows)
+    end
+
     context 'message contains a thinking block' do
       let(:content) { "<thinking>This is my internal reasoning that should be removed.</thinking>\nFinal answer here." }
       let(:msg) { { role: :assistant, content: content } }
@@ -348,6 +354,27 @@ RSpec.describe Legion::LLM::Context::Curator do
       end
     end
 
+    it 'keeps submitted questions and answers about one file while replacing old file output' do
+      history = Legion::LLM::Inference::Conversation
+      key = history.history_key(conversation_id: conversation_id, requested_by: { type: :human, principal_id: 'reader' })
+      scoped = described_class.new(conversation_id: key)
+      message = Legion::Extensions::Llm::Canonical::Message
+      %w[north south].each do |room|
+        question = message.build(role: :user, content: "Read /library/catalog.txt for the #{room} room.")
+        answer = message.build(role: :assistant, content: "I read /library/catalog.txt for the #{room} room.")
+        history.ingest_turn(conversation_id: key, messages: [question], generated_messages: [], assistant_message: answer,
+                            history_mode: :delta, submission: SecureRandom.hex(32))
+      end
+      dialogue = history.messages(key, visible_only: true)
+      initial = { role: :tool, content: 'Read /library/catalog.txt first version' }
+      updated = initial.merge(content: 'Read /library/catalog.txt current version')
+      expect(scoped.evict_superseded([initial, *dialogue, updated])).to eq([*dialogue, updated])
+      altered = dialogue.first.merge(content: 'Read /library/catalog.txt for another matter.')
+      expect(scoped.evict_superseded([altered, updated])).to eq([updated])
+      copied = altered.except(:id)
+      expect(scoped.dedup_similar([altered, copied])).to eq([copied])
+    end
+
     context 'different files' do
       let(:msgs) do
         [
@@ -525,6 +552,12 @@ RSpec.describe Legion::LLM::Context::Curator do
         Legion::Settings[:llm][:context_curation][:mode] = 'llm_assisted'
         # Provide an explicit model so detect_small_model is bypassed
         Legion::Settings[:llm][:context_curation][:llm_model] = 'qwen3.5:latest'
+      end
+
+      it 'keeps conversation text out of the tool summary model' do
+        expect(Legion::LLM).not_to receive(:chat_direct)
+        rows = %w[user assistant system].map { |role| { role: role, content: 'long text ' * 20 } }
+        expect(rows.map { |row| curator.llm_distill_tool_result(row) }).to eq(rows)
       end
 
       it 'calls LLM and returns its response' do
@@ -706,6 +739,22 @@ RSpec.describe Legion::LLM::Context::Curator do
     after do
       expect(Legion::LLM::Inference::Background.shutdown).to be true
       Legion::LLM::Inference::Background.start
+    end
+
+    it 'retains long dialogue when curating older turns and reading the resulting snapshot' do
+      Legion::Settings[:llm][:context_curation][:preserve_recent_turns] = 1
+      history = Legion::LLM::Inference::Conversation
+      human = history.append(conversation_id, role: :user, content: "#{'warehouse row ' * 20}The limit is seventeen.")
+      reply = history.append(conversation_id, role: :assistant, content: "#{'sample count ' * 20}There are sixteen.")
+      latest = history.append(conversation_id, role: :user, content: 'Does the shipment qualify?')
+      generation = history.with_history_snapshot(conversation_id: conversation_id, &:generation)
+      expect(curator.curate_turn(turn_messages: [latest], assistant_response: nil, generation: generation)).to be(true)
+      expect(Legion::LLM::Inference::Background.shutdown).to be(true)
+
+      raw = history.raw_messages(conversation_id)
+      expect(raw.filter_map { |row| row[:source_id] }).to be_empty
+      projection = curator.curated_messages(raw_messages: raw)
+      expect(projection.map { |row| row[:content] }).to eq([human, reply, latest].map { |row| row[:content] })
     end
 
     it 'distills all earlier turns when the preserved turn ends with a tool continuation' do

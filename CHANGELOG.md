@@ -1,5 +1,13 @@
 # Legion LLM Changelog
 
+## [0.16.103] - 2026-12-24
+
+### Fixed
+- Preserve separate human submissions, linked tool calls and their final answers when compacting or replaying history. Keep long questions and replies out of tool-result summarization.
+- Forward explicit native thinking settings through both HTTP registrations and the daemon client. Preserve omitted values and keep response disclosure separate.
+- Count a completed MCP result once when replaying tool history through Responses or Messages. Keep the full client and audit receipt while routing and sending the bounded tool message.
+- Keep failed tool results intact for clients and the conversation journal. The logging preview limit applies only to diagnostic text.
+
 ## [0.16.102] - 2026-12-24
 
 ### Fixed

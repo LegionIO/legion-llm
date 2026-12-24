@@ -9,6 +9,7 @@ require 'legion/llm/api/namespaces/native/inference'
 RSpec.describe Legion::LLM::Call::DaemonClient, 'native inference controls' do
   let(:calls) { [] }
   let(:requests) { [] }
+  let(:thought_controls) { [] }
   let(:posts) { [] }
   let(:messages) { [{ role: 'user', content: 'Choose one.' }] }
   let(:schema) { { type: 'object', properties: { ready: { type: 'boolean' } } } }
@@ -43,11 +44,12 @@ RSpec.describe Legion::LLM::Call::DaemonClient, 'native inference controls' do
   def publish(instance:, weight:, **)
     draft = SsotV3SnapshotFactory.offering_draft(
       model: MatrixHelper::FAKE_MODEL, tier: :direct, supported: [:chat],
-      capabilities: { structured_output: :supported }, context: 200_000, max_output: 8192,
+      capabilities: { structured_output: :supported, thinking: :supported }, context: 200_000, max_output: 8192,
       weight_inputs: { tier: 1, provider: 1, instance: weight, model_or_offering: 1 }, base_weight: weight
     )
     callable = SsotV3SnapshotFactory::FactoryCallable.new(responder: lambda do |operation, args, options, emit|
       calls << [instance, options.fetch(:params)]
+      thought_controls << options[:thinking]
       raise Legion::Extensions::Llm::OverloadedError.new(nil, 'fixture overloaded') if busy && instance == 'strong'
 
       FakeProvider.adapter.public_send(operation, *args, **options, &emit)
@@ -84,6 +86,48 @@ RSpec.describe Legion::LLM::Call::DaemonClient, 'native inference controls' do
           expect(calls.first.last.response_format).to eq(type: 'json_schema', json_schema: { schema: schema })
           expect(calls.first.last.max_tokens).to eq(137)
         end
+      end
+
+      it 'keeps thinking request-local across enabled, disabled and omitted calls' do
+        options = [{}, { thinking: { enabled: true, budget: 1024 } }, { thinking: { enabled: false } }, {}, { thinking: nil }]
+        options.each do |fields|
+          result = described_class.inference(messages: messages, schema: schema, max_tokens: 4096, **fields)
+          expect(result[:status]).to eq(:ok)
+        end
+        expect(posts.map { |wire| Legion::JSON.load(wire.body).slice(:thinking) }).to eq(options.map(&:compact))
+        expect(thought_controls.map { |item| item&.to_h&.slice(:enabled, :budget) }).to eq(
+          [nil, { enabled: true, budget: 1024 }, { enabled: false }, nil, nil]
+        )
+        expect(requests.map(&:thinking)).to eq(thought_controls)
+        expect(calls.map { |_, params| params.max_tokens }.uniq).to eq([4096])
+      end
+
+      it 'serializes a canonical config without inventing a budget' do
+        config = Legion::Extensions::Llm::Canonical::Thinking::Config.build(effort: :low)
+        result = described_class.inference(messages: messages, thinking: config)
+        expect(result[:status]).to eq(:ok)
+        expect(Legion::JSON.load(posts.first.body)[:thinking]).to include(enabled: true, effort: 'low')
+        expect(thought_controls).to eq([config])
+        expect(requests.first.thinking.budget).to be_nil
+      end
+
+      it 'treats include_thinking as output-only' do
+        input = Legion::JSON.dump({ messages: messages, include_thinking: true })
+        reply = Rack::MockRequest.new(app).post('/api/llm/inference', input: input, 'CONTENT_TYPE' => 'application/json')
+        expect(reply.status).to eq(200)
+        expect(requests.first.thinking).to be_nil
+        expect(thought_controls).to eq([nil])
+      end
+
+      it 'rejects empty or malformed thinking on both native paths before any provider runs' do
+        [false, 'high', [], {}, { metadata: {} }, { enabled: 'false' }, { budget: 0 }, { budget: '1024' },
+         { effort: 'invalid' }, { summary: 'invalid' }, { enabled: true, unsupported: 1 }].each do |value|
+          result = described_class.inference(messages: messages, thinking: value)
+          expect(result).to include(status: :error, code: 400)
+          expect(result.dig(:body, :error, :code)).to eq('invalid_request')
+        end
+        expect(requests).to be_empty
+        expect(calls).to be_empty
       end
 
       it 'rejects a missing instance before any fallback can run' do

@@ -12,7 +12,7 @@
 <p align="center">
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg">
   <img alt="Ruby" src="https://img.shields.io/badge/ruby-3.4%2B-CC342D.svg">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.16.97-informational.svg">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.16.103-informational.svg">
   <img alt="Tests" src="https://img.shields.io/badge/tests-3200%2B%20examples%20·%200%20failures-success.svg">
   <img alt="RuboCop" src="https://img.shields.io/badge/rubocop-0%20offenses-success.svg">
 </p>
@@ -1051,6 +1051,12 @@ Native inference, Chat Completions, Responses and Messages apply
 and `X-Legion-Max-Attempts` before selecting a provider. The last header sets
 a positive attempt limit up to the configured maximum. Invalid headers and
 unsatisfiable routing constraints return an HTTP error before streaming starts.
+
+The native endpoint and `DaemonClient.inference` accept canonical
+`thinking` options. For example, `{ enabled: false }` disables reasoning
+when supported. A provider can treat `{ enabled: true, budget: 1024 }` as
+a hint. Omitting the option leaves the existing policy in effect.
+`include_thinking` controls response content separately.
 
 The native endpoint keeps explicit provider, instance and model controls.
 Headers override them individually. A body tier is a hint. Send

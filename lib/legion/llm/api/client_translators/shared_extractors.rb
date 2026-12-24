@@ -119,6 +119,20 @@ module Legion
               project_generation(params: generation_params(body: body))
             end
 
+            # Native input uses canonical thinking fields. Other dialects have
+            # their own translators. include_thinking is a response option.
+            def native_thinking(body:, **)
+              return if body[:thinking].nil?
+
+              value = control_object(body[:thinking], :thinking)
+              members = Legion::Extensions::Llm::Canonical::Thinking::Config.members
+              raise Legion::LLM::Errors::InvalidRequest, 'Invalid thinking configuration' if value.except(:metadata).compact.empty? || (value.keys - members).any?
+
+              Legion::Extensions::Llm::Canonical::Request.normalize_thinking!(value, 'native thinking')
+            rescue ArgumentError => e
+              raise Legion::LLM::Errors::InvalidRequest, 'Invalid thinking configuration', cause: e
+            end
+
             def project_generation(params:, **)
               fields = normalize_canonical_params(params)
               return {} unless fields
