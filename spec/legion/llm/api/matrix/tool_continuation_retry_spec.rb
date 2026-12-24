@@ -207,7 +207,11 @@ RSpec.describe 'Canonical server-tool continuation on provider retry', type: :re
       expect(stored[2]).to include(tool_call_id: replay.last.tool_call_id, content: 'echo:ping')
 
       FakeProvider.with_scenario(:text) { Legion::LLM::Inference::Executor.new(follow_up).call }
-      expect(rounds.last.last.first.text.scan('[tool] echo:ping').size).to eq(1)
+      sent = rounds.last.last
+      expect(sent.select { |row| row.role == :system }.map(&:text).join).not_to include('echo:ping')
+      expect(sent.reject { |row| row.role == :system }.map(&:role)).to eq(%i[user assistant tool assistant user])
+      expect(sent.select { |row| row.role == :tool }.map(&:text)).to eq(['echo:ping'])
+      expect(sent.find { |row| row.role == :tool }.tool_call_id).to eq(replay.last.tool_call_id)
       expect(MatrixHelper::FakeLegionEcho).to have_received(:call).once
     end
 

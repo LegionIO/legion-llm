@@ -403,6 +403,7 @@ module Legion
           @context_accounting[:component_status][:context_load] = :observed
           return unless conv_id
 
+          @stored_dialogue = []
           @history_submission = submission_fingerprint(conversation_id: conv_id)
           loaded_history = nil
           projection = nil
@@ -455,30 +456,16 @@ module Legion
             )
           end
           record_history_archive(accounting: projection[:archive]) if projection[:archive]
-          restore_delivered_tools(conversation_id: conv_id, history: projection[:messages])
-          history = reject_client_resent_history(projection[:messages], conversation_id: conv_id)
+          state = Legion::LLM::Inference::Conversation.replay_state(conversation_id: conv_id) if conv_id.is_a?(Legion::LLM::Inference::Conversation::HistoryKey)
+          restore_delivered_tools(state: state, history: projection[:messages])
+          history = reject_client_resent_history(projection[:messages], state: state)
           @enrichments['context:conversation_history'] = projected_history_results(history: history)
+          @stored_dialogue = stored_dialogue(history: history, state: state)
           @timeline.record(
             category: :internal, key: 'context:loaded',
             direction: :internal, detail: "loaded #{history.size} prior messages",
             from: 'conversation_store', to: 'pipeline'
           )
-        end
-
-        def restore_delivered_tools(conversation_id:, history:, **)
-          return unless @turn_origin && !@incomplete_server_history && @request.history_mode == :replay
-          return unless conversation_id.is_a?(Legion::LLM::Inference::Conversation::HistoryKey)
-          return unless @request.messages.size >= 3
-
-          state = Legion::LLM::Inference::Conversation.replay_state(conversation_id: conversation_id)
-          progress = Set.new
-          restored = state&.restored_tool_messages(messages: @request.messages, history: history, accepted_progress: progress) do |signature, id|
-            @replayed_tool_results ||= Hash.new(0)
-            @replayed_tool_results[signature] += 1
-            (@replayed_result_ids ||= Set.new) << id
-          end
-          @replayed_progress_ids = progress if progress.any?
-          @request = @request.with(messages: restored) if restored && !restored.equal?(@request.messages)
         end
 
         def context_history_projection(snapshot:, curator:, conversation_id:, maintenance: true)
@@ -565,60 +552,99 @@ module Legion
                    "messages_dropped=#{dropped_count} retained=#{accounting[:after_count]} tokens_freed=#{accounting[:tokens_freed]}")
         end
 
-        # Drop stored-history messages the client already re-sent in
-        # @request.messages, matched by (role, content-text) fingerprint. Prevents
-        # the same turns reaching the provider twice (structured messages +
-        # injected system text). See step_context_load.
-        def reject_client_resent_history(history, conversation_id: nil, **)
+        # A shortened replay can repeat either side of an older exchange.
+        # Only a confirmed pair establishes where that replay began.
+        def replay_boundary(client:, history:, state:, **)
+          return unless state && (@request.history_mode == :replay || @replayed_continuation) && client.length >= 3 && history.length >= client.length
+
+          first = client.index { |message| message.role != :system }
+          return unless first && client[first].role == :user
+
+          original = state.replayed_prompts(messages: client).key(first)
+          state.position_for(message_id: original) if original
+        end
+        private :replay_boundary
+
+        def reject_client_resent_history(history, state: nil, **)
           client = Array(@request.messages)
-          resent = client.to_set { |message| history_dedup_key(message) }
-          if history&.any? && (@history_submission || (@turn_origin && client.last&.role == :tool))
-            state = Legion::LLM::Inference::Conversation.replay_state(conversation_id: conversation_id)
-            repeated = state&.replayed_client_prompt(messages: client) unless @history_submission
+          distinct = @request.history_mode == :delta && client.last&.role == :user && client[...-1].all? { |message| message.role == :system }
+          if @request.history_mode == :replay && client.one? && client.first.role == :user
+            # A singleton can repeat an answered question. The latest
+            # pending user item may still be the caller's own copy.
+            last_reply = Array(history).rindex { |row| row[:role].to_s == 'assistant' && Array(row[:tool_calls]).empty? }
           end
-          if @history_submission && history&.any?
-            answers = submitted_answers(history: history, state: state) if state
+          resent = (distinct ? client[...-1] : client).to_set { |message| history_dedup_key(message) }
+          boundary = replay_boundary(client: client, history: history, state: state)
+          repeated = state&.replayed_client_prompt(messages: client) if history&.any? && !@history_submission && @turn_origin && client.last&.role == :tool
+          if state && history&.any? && (@history_submission || (@turn_origin && client.last&.role == :user))
+            answers, tool_answers = submitted_answers(history: history, state: state)
             # A fresh occurrence may repeat earlier wording. Only the
             # prefix was re-sent as history in that case.
-            prefix = client[...-1].to_set { |message| history_dedup_key(message) }
+            prefix = @history_submission ? client[...-1].to_set { |message| history_dedup_key(message) } : resent
           end
-          Array(history).reject do |row|
+          Array(history).reject.with_index do |row, index|
             next true if @replayed_result_ids && row.is_a?(Hash) && @replayed_result_ids.include?(row[:id])
 
             entry = row.is_a?(Hash) ? state&.binding_for(message_id: row[:id]) : nil
             client_prompt = entry&.dig(:client_prompt_id)
             next true if repeated && client_prompt == repeated
 
-            submission = @history_submission && entry&.dig(:submission)
-            next resent.include?(history_dedup_key(row)) unless submission
-            next true if submission == @history_submission
-            next true if answers[submission] && client_prompt && answers[submission].first != client_prompt
-            next true if answers[submission] && Array(row[:tool_calls]).empty? && row[:role] != :tool && !answers[submission].include?(row[:id])
+            submission = answers && entry&.dig(:submission)
+            if submission
+              next true if submission == @history_submission
+              next true if superseded_attempt?(pair: answers[submission], row: row, client_prompt: client_prompt, state: state, tools: tool_answers)
+            end
+            next false if last_reply && index < last_reply && row[:role].to_s == 'user'
+            next false if boundary && entry && row[:role] != :system && state.position_for(message_id: row[:id]) < boundary
 
-            prefix.include?(history_dedup_key(row))
+            (submission ? prefix : resent).include?(history_dedup_key(row))
           end
         end
+
+        def superseded_attempt?(pair:, row:, client_prompt:, state:, tools:, **)
+          return false unless pair
+          return true if pair.empty? || (client_prompt && pair.first != client_prompt)
+          return false if pair.include?(row[:id])
+          return true if Array(row[:tool_calls]).empty? && row[:role] != :tool
+          return false if client_prompt || tools[row[:id]] == pair.last
+
+          !state.binding_for(message_id: pair.last)&.dig(:client_prompt_id)
+        end
+        private :superseded_attempt?
 
         # Multiple transport attempts remain in the journal. On later
         # turns show a single pair, preferring the last confirmed answer.
         def submitted_answers(history:, state:, **)
           pairs = {}
+          unconfirmed = {}
+          tools = {}
           visible = {}
           history.each do |row|
             next unless row.is_a?(Hash) && row[:id]
 
             visible[row[:id]] = row[:role]
+            if row[:role] == :tool || Array(row[:tool_calls]).any?
+              tools[row[:id]] = nil
+              next
+            end
             next unless row[:role] == :assistant
 
             answer = state.binding_for(message_id: row[:id])
-            next unless answer&.dig(:submission) && answer[:delivered_prompt_id]
+            next unless answer&.dig(:submission)
+
+            input = generated_prompt(state: state, answer: answer, tools: tools)
+            unless answer[:delivered_prompt_id]
+              unconfirmed[answer[:submission]] = [input, row[:id]] if visible[input] == :user
+              next
+            end
 
             # Curation can retain an answer while removing its repeated
             # question. Never associate that answer with a different row.
             pairs[answer[:submission]] ||= []
             next unless visible[answer[:delivered_prompt_id]] == :user
 
-            pairs[answer[:submission]] = answer.values_at(:delivered_prompt_id, :message_id)
+            active = state.active_answer(entry: answer)
+            pairs[answer[:submission]] = active.values_at(:delivered_prompt_id, :message_id) if active
           end
           prompt, answer = state.latest_pair
           prompt = state.binding_for(message_id: answer[:client_prompt_id]) if answer&.dig(:client_prompt_id)
@@ -626,8 +652,30 @@ module Legion
             complete = visible[prompt[:message_id]] == :user && visible[answer[:message_id]] == :assistant
             pairs[prompt[:submission]] = complete ? [prompt[:message_id], answer[:message_id]] : []
           end
-          pairs
+          [unconfirmed.merge(pairs), tools]
         end
+
+        # Keep a server tool result with the answer generated on that attempt.
+        # Client handoffs have their own prompt binding. Generated rows alone
+        # do not prove delivery or authorize new observations.
+        def generated_prompt(state:, answer:, tools:, **)
+          return unless answer[:origin] == :generated
+          return answer[:client_prompt_id] if answer[:client_prompt_id]
+
+          index = state.position_for(message_id: answer[:message_id])
+          return unless index&.positive?
+
+          (index - 1).downto(0) do |position|
+            entry = state.entries.fetch(position)
+            break unless entry[:submission] == answer[:submission]
+            return entry[:message_id] if entry[:origin] == :input
+            break unless entry[:origin] == :generated && tools.key?(entry[:message_id])
+
+            tools[entry[:message_id]] = answer[:message_id]
+          end
+          nil
+        end
+        private :generated_prompt
 
         def history_dedup_key(msg)
           role = msg.is_a?(Hash) ? (msg[:role] || msg['role']) : msg.role
@@ -1318,7 +1366,7 @@ module Legion
           end
           client_calls = pending_client_calls
           receipt = Legion::LLM::Inference::Conversation.ingest_turn(
-            conversation_id: conv_id, messages: @request.messages, history_mode: @request.history_mode,
+            conversation_id: conv_id, messages: journal_input, history_mode: @replayed_continuation ? :replay : @request.history_mode,
             protected_context: @protected_conversation_context, submission: @history_submission,
             turn_context: gaia_context_for_history(pending: !client_calls.nil?),
             client_calls: client_calls, client_results: @client_results,

@@ -1,5 +1,11 @@
 # Legion LLM Changelog
 
+## [0.16.95] - 2026-12-24
+
+### Fixed
+- Keep retained dialogue in its canonical message roles and preserve the stable system prefix on follow-ups. Reconcile echoed exchanges with the matching delivery so retries and tool continuations do not charge or replay the same content twice.
+- Exclude transient progress from saved answers. Preserve distinct requests with identical text and keep tool results with the attempt that generated them.
+
 ## [0.16.94] - 2026-12-24
 
 ### Fixed

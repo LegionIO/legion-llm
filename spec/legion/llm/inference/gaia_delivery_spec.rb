@@ -462,8 +462,8 @@ RSpec.describe Legion::LLM::Inference::Executor, 'GAIA provider handoff', :ssot_
           expect(repeated.delivery_receipt { draft }).to be_nil
           allow(Legion::Gaia).to receive(:observe_turn).and_return(observed: false)
           client_round(messages: [{ role: 'user', content: 'What next?' }], request_id: 'next')
-          expect(provider_messages.last.first.text).to include('[assistant] Done.')
-          expect(provider_messages.last.first.text).not_to include(draft, 'Reader result one')
+          expect(provider_messages.last.first.text).not_to include('Done.', draft, 'Reader result one')
+          expect(provider_messages.last.select { |row| row.role == :assistant }.map(&:text)).to eq(['Done.'])
           key = Legion::LLM::Inference::Conversation.history_key(conversation_id: thread, requested_by: caller_data[:requested_by])
           stored = Legion::LLM::Inference::Conversation.messages(key)
           expect(stored.map { |row| row[:content] }).to include(draft, 'Reader result one')
@@ -474,7 +474,10 @@ RSpec.describe Legion::LLM::Inference::Executor, 'GAIA provider handoff', :ssot_
           client_round(messages: first, answer: draft)
           allow(Legion::Gaia).to receive(:observe_turn).and_return(observed: false)
           client_round(messages: [terminal], request_id: 'fresh')
-          expect(provider_messages.last.first.text).to include(draft, 'Reader result one')
+          rows = provider_messages.last
+          expect(rows.first.text).not_to include(draft, 'Reader result one')
+          expect(rows.select { |row| row.role == :tool }.map(&:text)).to eq(['Reader result one'])
+          expect(rows.select { |row| row.role == :assistant }.last.text).to eq(draft)
         end
 
         it 'rechecks the original selection when a continued reply reaches the renderer' do
@@ -585,7 +588,8 @@ RSpec.describe Legion::LLM::Inference::Executor, 'GAIA provider handoff', :ssot_
       it 'does not promote a historical block into the system for delta-only input' do
         later = described_class.new(message_request(messages: [question], id: 'second', history_mode: :delta))
         later.call
-        expect(provider_messages.last.first.text).to include(terminal[:content])
+        expect(provider_messages.last.first.text).not_to include(terminal[:content])
+        expect(provider_messages.last.select { |row| row.role == :user }.map(&:text)).to eq([terminal[:content], question[:content]])
         expect(provider_messages.last.map(&:text).join).not_to include('Lead with the highest risk.', 'Partner system guidance.')
         expect(provider_messages.last.last.content).to eq(question[:content])
         expect(later.delivery_receipt).to be_nil

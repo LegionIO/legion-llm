@@ -129,6 +129,102 @@ RSpec.describe Legion::LLM::Inference::Executor, 'history reconciliation' do
     end
   end
 
+  it 'keeps complete stored conversations in their original roles and withholds partial tool groups' do
+    first = [message(role: :user, content: 'first question'), message(role: :assistant, content: 'first reply')]
+    damaged = tool_turn(number: 8, result: 'orphaned result')
+    damaged.delete_at(1)
+    middle = tool_turn(number: 9, result: 'confirmed result')
+    tail = [message(role: :assistant, content: 'orphaned reply'), message(role: :user, content: 'pending')]
+    seed_messages(messages: [*first, *damaged, *middle, *tail])
+    ids = stored_messages.map { |row| row[:id] }
+    turn = executor_for(messages: [message(role: :user, content: 'new question')], history_mode: :delta)
+    FakeProvider.with_scenario(:text) { turn.call }
+    rows = FakeProvider.calls.last.fetch(:messages)
+    system = rows.select { |row| row.role == :system }.map(&:text).join
+    expect(system).not_to include('first reply', 'confirmed result', 'orphaned result', 'orphaned reply')
+    sent = rows.reject { |row| row.role == :system }
+    expect(sent.map(&:role)).to eq(%i[user assistant user assistant tool assistant user])
+    expect(sent.map(&:text).compact).not_to include('orphaned result', 'orphaned reply', 'pending')
+    expect(sent[3].tool_calls.first.id).to eq(sent[4].tool_call_id)
+    expect(sent[4].text).to eq('confirmed result')
+    expect(turn.request.messages.map(&:text)).to eq(['new question'])
+    expect(stored_messages.first(ids.size).map { |row| row[:id] }).to eq(ids)
+  end
+
+  it 'keeps multiple user rows and a later attached note in order without moving speech into system text' do
+    seed_messages(messages: [message(role: :user, content: 'First observation.'), message(role: :user, content: 'Second observation.'),
+                             message(role: :assistant, content: 'Acknowledged.')])
+    Legion::LLM::Inference::Conversation.append(conversation_id, role: :user, content: 'Attached note.')
+    turn = executor_for(messages: [message(role: :user, content: 'Next question.')], history_mode: :delta)
+    FakeProvider.with_scenario(:text) { turn.call }
+    sent = FakeProvider.calls.last.fetch(:messages)
+    expect(sent.map(&:role)).to eq(%i[user user assistant user user])
+    expect(sent.map(&:text)).to eq(['First observation.', 'Second observation.', 'Acknowledged.', 'Attached note.', 'Next question.'])
+    expect(turn.request.messages.map(&:text)).to eq(['Next question.'])
+  end
+
+  %i[result_only action_results].each do |shape|
+    it "retains prior speech and a visible note for a #{shape} delta without inventing a client action" do
+      seed_messages(messages: [message(role: :user, content: 'Prior question.'), message(role: :assistant, content: 'Prior answer.')])
+      history = Legion::LLM::Inference::Conversation
+      removed = history.append(conversation_id, role: :user, content: 'Removed.')
+      history.append(conversation_id, role: :user, content: 'Retained.')
+      history.tombstone_item(conversation_id: conversation_id, item_id: removed[:id])
+      seed_messages(messages: [message(role: :user, content: 'Pending question.')])
+
+      _, action, result = tool_turn(number: 1, result: 'First result.')
+      _, other_action, other = tool_turn(number: 2, result: 'Second result.')
+      parallel = action.with(tool_calls: action.tool_calls + other_action.tool_calls)
+      current = shape == :result_only ? [result] : [parallel, other, result]
+      turn = executor_for(messages: current, history_mode: :delta)
+      FakeProvider.with_scenario(:text) { turn.call }
+      sent = FakeProvider.calls.last.fetch(:messages)
+      expect(sent.map(&:role)).to eq(%i[user assistant user] + current.map(&:role))
+      expect(sent.take(3).map(&:text)).to eq(['Prior question.', 'Prior answer.', 'Retained.'])
+      expect(sent.drop(3).map(&:tool_call_id)).to eq(current.map(&:tool_call_id))
+      expect(turn.request.messages).to eq(current)
+      expect(stored_messages.count { |row| row[:content] == 'Retained.' }).to eq(1)
+    end
+  end
+
+  %i[unmatched duplicate mixed replay].each do |shape|
+    it "does not attach stored dialogue to a #{shape} result packet" do
+      seed_messages(messages: [message(role: :user, content: 'Earlier.'), message(role: :assistant, content: 'Answer.')])
+      _, action, result = tool_turn(number: 1, result: 'Result.')
+      current = case shape
+                when :unmatched then [action, result.with(tool_call_id: 'other')]
+                when :duplicate then [result, result]
+                when :mixed then [result, message(role: :user, content: 'Pending.')]
+                when :replay then [result]
+                end
+      turn = executor_for(messages: current, history_mode: shape == :replay ? :replay : :delta)
+      FakeProvider.with_scenario(:text) { turn.call }
+      expect(FakeProvider.calls.last.fetch(:messages).map(&:role)).to eq(current.map(&:role))
+    end
+  end
+
+  %i[replay delta].each do |mode|
+    it "keeps the earlier reply when a singleton repeats the same question in #{mode} mode" do
+      question = message(role: :user, content: 'Any changes?')
+      seed_messages(messages: [question, message(role: :assistant, content: 'No updates yet.')])
+      turn = executor_for(messages: [question], history_mode: mode)
+      FakeProvider.with_scenario(:text) { turn.call }
+      sent = FakeProvider.calls.last.fetch(:messages)
+      expect(sent.map(&:role)).to eq(%i[user assistant user])
+      expect(sent.map(&:text)).to eq(['Any changes?', 'No updates yet.', 'Any changes?'])
+    end
+  end
+
+  it 'replays an earlier answered question while omitting an equal pending note already supplied' do
+    question = message(role: :user, content: 'Any changes?')
+    seed_messages(messages: [question, message(role: :assistant, content: 'No updates yet.')])
+    Legion::LLM::Inference::Conversation.append(conversation_id, role: :user, content: question.text)
+    turn = executor_for(messages: [question])
+    FakeProvider.with_scenario(:text) { turn.call }
+    sent = FakeProvider.calls.last.fetch(:messages)
+    expect(sent.map(&:text)).to eq(['Any changes?', 'No updates yet.', 'Any changes?'])
+  end
+
   it 'preserves same-name client tool calls, ordered arguments and result linkage across full replay' do
     calls = %w[first second].map do |suffix|
       Legion::Extensions::Llm::Canonical::ToolCall.build(id: "call-#{suffix}", name: 'read_file', arguments: { path: "#{suffix}.rb" }, source: :client)
@@ -187,7 +283,10 @@ RSpec.describe Legion::LLM::Inference::Executor, 'history reconciliation' do
         end
         expect(answer.stop[:reason]).to eq(:end_turn)
         dispatched = FakeProvider.calls.last.fetch(:messages)
-        projected = dispatched.find { |row| row.role == (mode == :full ? :tool : :system) }
+        expect(dispatched.select { |row| row.role == :system }.map(&:text).join).not_to include('[TRUNCATED:')
+        expect(dispatched.reject { |row| row.role == :system }.map(&:role)).to eq(%i[user assistant tool assistant user])
+        projected = dispatched.find { |row| row.role == :tool }
+        expect(projected.tool_call_id).to eq('call_fake_legion')
         expect(projected.text).to include("#{result[0, 64]}\n\n[TRUNCATED:")
         expect(dispatched.map(&:text).join).not_to include('original-tail')
         expect(later.request.messages[2].text).to eq(result) if mode == :full

@@ -194,7 +194,10 @@ module Legion
               binding[:client_prompt_id] = entry[:client_prompt_id].dup.freeze if entry[:client_prompt_id]
               binding[:delivered_answer_id] = entry[:delivered_answer_id].dup.freeze if entry[:origin] == :input && entry[:delivered_answer_id]
               binding[:delivered_prompt_id] = entry[:delivered_prompt_id].dup.freeze if entry[:origin] == :generated && entry[:delivered_prompt_id]
-              @has_server_replies = true if binding[:delivered_prompt_id] && entries[@by_id.size - 1]&.dig(:origin) == :generated
+              if binding[:delivered_prompt_id] && entry[:server_start_id]
+                binding[:server_start_id] = entry[:server_start_id].dup.freeze
+                @has_server_replies = true
+              end
               if binding[:delivered_prompt_id] && entry[:answer_bytes]
                 binding[:answer_bytes] = entry[:answer_bytes]
                 binding[:displayed_signature] = entry[:displayed_signature].dup.freeze if entry[:displayed_signature]
@@ -291,22 +294,34 @@ module Legion
           # question, action name or arguments. Client handoffs have their
           # own pending-result checks and are not generated server rounds.
           def matching_server_turn?(messages:, answer:, reply_index:, signatures: nil, **)
-            start = @by_id[answer[:delivered_prompt_id]]
-            finish = @by_id[answer[:message_id]]
-            return true unless start && finish && finish > start + 1
-            return true unless ((start + 1)...finish).all? { |slot| @entries[slot][:origin] == :generated }
-            return false unless reply_index.positive?
+            return true unless answer[:server_start_id]
+
+            bindings = delivered_exchange(answer: answer)
+            return false unless bindings && reply_index.positive?
 
             # A verified text-only rendering can omit the typed tool rows.
-            width = messages[reply_index - 1].role == :user ? 1 : finish - start
+            width = messages[reply_index - 1].role == :user ? 1 : bindings.length - 1
             return false if reply_index < width
 
             width.times.all? do |offset|
               index = reply_index - width + offset
               digest = signatures ? signatures[index] : self.class.signature(message: messages[index])
-              @entries[start + offset][:signature] == digest
+              bindings[offset][:signature] == digest
             end
           end
+
+          # Regeneration can insert another attempt after the same prompt.
+          # Restore only the generated rows that belonged to this delivery.
+          def delivered_exchange(answer:, **)
+            prompt = @by_id[answer[:delivered_prompt_id]]
+            first = @by_id[answer[:server_start_id]]
+            last = @by_id[answer[:message_id]]
+            return unless prompt && first && last && prompt < first && first < last
+            return unless ((prompt + 1)..last).all? { |slot| @entries[slot][:origin] == :generated }
+
+            [@entries[prompt], *@entries[first..last]]
+          end
+          private :delivered_exchange
 
           # Restore confirmed runs only when the original prompt, answer and
           # every generated row still exist in the visible scoped history.
@@ -322,13 +337,12 @@ module Legion
             pairs.sort_by { |_, range| range.first }.reverse_each do |id, (index, reply_index)|
               prompt = binding_for(message_id: id)
               answer = binding_for(message_id: prompt[:delivered_answer_id])
-              first = @by_id.fetch(id)
-              last = @by_id.fetch(answer[:message_id])
-              next unless last > first + 1 && @entries[(first + 1)..last].all? { |row| row[:origin] == :generated }
+              bindings = delivered_exchange(answer: answer)
+              next unless bindings
 
               indexed ||= history.to_h { |row| [row[:id], row] }
               supplied = reply_index > index + 1 || (answer[:rendered_signature] && self.class.rendered_signature(message: messages[reply_index]) == answer[:rendered_signature])
-              rows = visible_exchange(bindings: @entries[first..last], indexed: indexed, supplied: supplied)
+              rows = visible_exchange(bindings: bindings, indexed: indexed, supplied: supplied)
               next unless rows&.any? { |row| row[:role] == :tool }
 
               unless matching_server_turn?(messages: messages, answer: answer, reply_index: reply_index, signatures: signatures)
@@ -346,7 +360,7 @@ module Legion
               restored ||= messages.dup
               if block_given?
                 rows.each_with_index do |row, offset|
-                  yield(@entries[first + offset][:signature], row[:id]) if row[:role] == :tool
+                  yield(bindings[offset][:signature], row[:id]) if row[:role] == :tool
                 end
               end
               restored[index + 1, reply_index - index] = rows.drop(1).map do |row|
@@ -588,10 +602,13 @@ module Legion
               delivered[:answer_bytes] = answer_bytes
               delivered[:displayed_signature] = displayed_signature.dup.freeze if displayed_signature && !answer[:rendered_signature]
             end
-            @has_server_replies = true unless latest_pair
+            position = @by_id.fetch(prompt_id)
+            unless latest_pair
+              delivered[:server_start_id] = entries.fetch(position + 1).fetch(:message_id)
+              @has_server_replies = true
+            end
             @delivered_answer = delivered.freeze
             updated = entries.dup
-            position = @by_id.fetch(prompt_id)
             updated[position] = entries[position].merge(delivered_answer_id: answer.fetch(:message_id)).freeze
             updated[@by_id.fetch(answer.fetch(:message_id))] = delivered
             @entries = updated.freeze

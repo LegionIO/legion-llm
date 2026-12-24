@@ -62,9 +62,10 @@ module Legion
           def estimate_input_tokens
             injected_system = @cached_injected_system || Legion::LLM::Inference::EnrichmentInjector.inject(
               system:      @request.system,
-              enrichments: @enrichments || {}
+              enrichments: @stored_dialogue ? system_enrichments : @enrichments || {}
             )
-            ContextAccounting.estimate_message_tokens(@request.messages) + @gaia_turn_tokens.to_i +
+            prior = @stored_dialogue ? ContextAccounting.estimate_message_tokens(trim_oversized_tool_results_pure(@stored_dialogue)) : 0
+            ContextAccounting.estimate_message_tokens(@request.messages) + prior + @gaia_turn_tokens.to_i +
               ContextAccounting.estimate_text_tokens(injected_system)
           end
         end

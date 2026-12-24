@@ -101,6 +101,7 @@ module Legion
 
             canonical_class = Legion::Extensions::Llm::Canonical::Message
             input = validate_canonical_messages(messages, canonical_class)
+            submission = scoped_submission(conversation_id: conversation_id, submission: submission, input: input)
             attach_context = turn_context&.for_prompt?(conversation_id: conversation_id, message: input.last)
             generated = validate_canonical_messages(generated_messages, canonical_class)
             validate_canonical_message(assistant_message, canonical_class) if assistant_message
@@ -117,7 +118,7 @@ module Legion
             with_record(conversation_id, create: true) do |record|
               record[:replay_mutex].synchronize do
                 state = record[:write_monitor].synchronize { record[:replay_state] } # rubocop:disable Legion/Framework/MutexNestedSync -- fixed replay -> payload lock order
-                matches = history_mode == :replay ? state.align(signatures: input_signatures, messages: input) : []
+                matches = replay_matches(state: state, input: input, signatures: input_signatures, history_mode: history_mode, submission: submission)
                 matches_by_input = matches.to_h
                 matched_ids = matches.map { |(_, journal_index)| state.entries[journal_index][:message_id] }
                 new_input = []
@@ -138,8 +139,10 @@ module Legion
                   signature = assistant_signature unless input.empty?
                   generated_bindings << { message_id: prepared_assistant[:id], signature:, origin: signature ? :generated : :opaque }
                 end
-                bind_submission!(conversation_id: conversation_id, submission: submission, input: input,
-                                 matches_by_input: matches_by_input, input_bindings: input_bindings, generated_bindings: generated_bindings)
+                if submission
+                  bind_submission!(submission: submission, input: input, matches_by_input: matches_by_input,
+                                   input_bindings: input_bindings, generated_bindings: generated_bindings)
+                end
                 next_state = state.merge(input_bindings:, matches:, generated_bindings:, client_calls: client_calls, client_results: client_results)
                 new_generated = prepared_generated + (prepared_assistant ? [prepared_assistant] : [])
                 record[:write_monitor].synchronize do # rubocop:disable Legion/Framework/MutexNestedSync -- fixed replay -> payload lock order
@@ -856,13 +859,31 @@ module Legion
             detached(message)
           end
 
+          def scoped_submission(conversation_id:, submission:, input:, **)
+            return unless conversation_id.is_a?(HistoryKey) && input.last&.role == :user
+
+            submission if submission.is_a?(String) && submission.match?(/\A[0-9a-f]{64}\z/)
+          end
+
+          # A user message preceded only by system instructions can be a
+          # distinct occurrence. Repeating a complete conversation instead
+          # regenerates its last answer, even with a fresh transport ID.
+          def replay_matches(state:, input:, signatures:, history_mode:, submission:, **)
+            return [] unless history_mode == :replay
+
+            matches = state.align(signatures: signatures, messages: input)
+            return matches unless submission && matches.last&.first == input.length - 1
+            return matches unless input[...-1].all? { |row| row.role == :system }
+
+            prior = state.entries.fetch(matches.last.last)[:submission]
+            matches.pop if prior && prior != submission
+            matches
+          end
+
           # Generation precedes the Rack write. Keep the association
           # even if the result never reaches the client. An older,
           # re-sent prompt retains its original submission.
-          def bind_submission!(conversation_id:, submission:, input:, matches_by_input:, input_bindings:, generated_bindings:, **)
-            return unless submission.is_a?(String) && submission.match?(/\A[0-9a-f]{64}\z/)
-            return unless conversation_id.is_a?(HistoryKey) && input.last&.role == :user
-
+          def bind_submission!(submission:, input:, matches_by_input:, input_bindings:, generated_bindings:, **)
             input_bindings.last[:submission] = submission unless matches_by_input.key?(input.length - 1)
             generated_bindings.each { |item| item[:submission] = submission }
           end

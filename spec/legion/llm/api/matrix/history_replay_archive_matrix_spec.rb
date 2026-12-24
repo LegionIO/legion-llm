@@ -364,7 +364,10 @@ RSpec.describe '[matrix] history replay and confirmed archival', type: :request 
       systems = call[:messages].select { |message| message.role == :system }.map(&:text)
       expect(systems.size).to eq(1)
       expect(systems.first.scan('Keep these caller instructions.').size).to eq(1)
-      expect(systems.count { |text| text.include?('prior question') && text.include?('prior answer') }).to eq(1)
+      expect(systems.first).not_to include('prior question', 'prior answer')
+      dialogue = call[:messages].reject { |row| row.role == :system }
+      expect(dialogue.take(2).map { |row| [row.role, row.text] }).to eq([[:user, 'prior question'], [:assistant, 'prior answer']])
+      expect(dialogue.count { |row| row.text == 'prior answer' }).to eq(1)
     end
   ensure
     MatrixHelper.unregister_legion_tool!

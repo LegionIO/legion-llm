@@ -65,15 +65,18 @@ RSpec.describe 'Exact replay of a delivered server tool transcript' do
     MatrixHelper.restore_started_state!
   end
 
-  def render(messages:, owner: person, scenario: :text, in_reply_to: nil, request_id: nil, tools: nil, **)
+  def render(messages:, owner: person, scenario: :text, in_reply_to: nil, request_id: nil, tools: nil, previous_response_id: nil, instructions: nil, history_mode: 'replay', **)
     caller = double('verified request', to_caller_hash: { requested_by: owner })
     allow(Legion::Identity::Request).to receive(:from_env).and_return(caller)
-    payload = { model: MatrixHelper::FAKE_MODEL, messages: messages, conversation_id: thread_id, history_mode: 'replay', stream: stream }
+    payload = { model: MatrixHelper::FAKE_MODEL, messages: messages, conversation_id: thread_id, history_mode: history_mode, stream: stream }
     payload[:tools] = tools if tools
     payload[:max_tokens] = 128 if path == '/v1/messages'
     if path == '/v1/responses'
       payload[:input] = payload.delete(:messages)
       payload.delete(:conversation_id)
+      payload.delete(:history_mode) if previous_response_id
+      payload[:previous_response_id] = previous_response_id if previous_response_id
+      payload[:instructions] = instructions if instructions
     end
     payload.merge!(in_reply_to: in_reply_to, request_id: request_id).compact!
     callbacks = []
@@ -88,7 +91,9 @@ RSpec.describe 'Exact replay of a delivered server tool transcript' do
       body.each { |part| bytes << part }
       body.close if body.respond_to?(:close)
       expect(status).to eq(200)
-      reply_ids << if stream
+      reply_ids << if stream && path == '/v1/responses'
+                     MatrixHelper.parse_sse(bytes).filter_map { |_, event| event&.dig(:response, :id) }.last
+                   elsif stream
                      MatrixHelper.parse_sse(bytes).filter_map { |_, event| event&.dig(:id) }.first
                    else
                      result = Legion::JSON.load(bytes)
@@ -225,6 +230,15 @@ RSpec.describe 'Exact replay of a delivered server tool transcript' do
         frames.find { |row| row[:type] == 'response.completed' }.dig(:response, :output)
       end
 
+      it 'keeps an actual new multi-message delta when only the last user wording repeats' do
+        render(messages: [first], request_id: 'first').last.call
+        new_pair = [{ role: 'user', content: 'Added context' }, { role: 'assistant', content: 'Added answer' }]
+        render(messages: [*new_pair, first], request_id: 'second', previous_response_id: reply_ids.last).last.call
+        visible = history.messages(history_key)
+        expect(visible.map { |row| row[:role] }).to eq(%i[user assistant user assistant user assistant])
+        expect(visible.select { |row| row[:role] == :user }.map { |row| row[:content] }).to eq([first[:content], 'Added context', first[:content]])
+      end
+
       %i[exact arguments question result].each do |change|
         it "checks the whole generated exchange, change=#{change}" do
           items, finish = render(messages: [first], scenario: :server_tool_legion)
@@ -252,6 +266,35 @@ RSpec.describe 'Exact replay of a delivered server tool transcript' do
               Legion::LLM::Tools::Progress.report(message: "Checking sources\n")
               Legion::LLM::Tools::Progress.report(message: "Review complete\n")
               original.call(**args)
+            end
+          end
+
+          [false, true].each do |cold|
+            it "keeps the actual answer across two full Responses continuations and a delta, cold=#{cold}" do
+              items, finish = render(messages: [first], scenario: :server_tool_legion, instructions: 'Initial rule.')
+              finish.call
+              expect(items.count { |item| item[:phase] == 'commentary' }).to eq(2)
+              expect(reply_ids.last).to be_a(String)
+              history.reset! if cold
+              prior = [first, *items, second]
+              output, finish = render(messages: prior, previous_response_id: reply_ids.last, request_id: 'second-request', instructions: 'Changed rule.')
+              finish.call
+              expect(FakeProvider.calls.last.fetch(:messages).first.text).to include('Changed rule.')
+              expect(FakeProvider.calls.last.fetch(:messages).first.text).not_to include('Initial rule.')
+              third = { role: 'user', content: 'What is the next check?' }
+              render(messages: [*prior, *output, third], previous_response_id: reply_ids.last, request_id: 'third-request').last.call
+              fourth = { role: 'user', content: 'Explain the check.' }
+              render(messages: [fourth], previous_response_id: reply_ids.last, request_id: 'fourth-request').last.call
+              delivered = FakeProvider.calls.last.fetch(:messages)
+              expect(delivered.map(&:text).join).not_to include('Initial rule.', 'Changed rule.', 'Checking sources', 'Review complete')
+              visible = delivered.reject { |row| row.role == :system }
+              expect(visible.map(&:role)).to eq(%i[user assistant tool assistant user assistant user assistant user])
+              expect(visible.fetch(2).text).to eq('echo:ping')
+              expect(visible.fetch(3).text).to eq('tool result observed: ping')
+              expect(visible.select { |row| row.role == :user }.map(&:text)).to eq([first, second, third, fourth].map { |row| row[:content] })
+              expect(history.messages(history_key).count { |row| row[:role] == :tool }).to eq(1)
+              expect(dialogue.fetch(1)).to eq(cold ? [] : displayed_pair)
+              expect(MatrixHelper::FakeLegionEcho).to have_received(:call).once
             end
           end
 
@@ -372,6 +415,171 @@ RSpec.describe 'Exact replay of a delivered server tool transcript' do
     blocks = [text[0...10], text[10..]].map { |part| { type: 'text', text: part } }
     follow_up(text: blocks)
     expect(observed).to eq([first[:content], second[:content]])
+  end
+
+  %i[question answer].each do |shared|
+    it "keeps an earlier confirmed pair when a shorter replay repeats only its #{shared}" do
+      next_prompt = shared == :question ? first : second
+      outputs = ['First answer.', shared == :answer ? 'First answer.' : 'Another answer.', 'Current reply.']
+      allow(FakeProvider::Fixtures).to receive(:text_response).and_wrap_original do |original, model|
+        original.call(model).with(text: outputs.shift)
+      end
+      earlier, finish = render(messages: [first], request_id: 'first-delivery')
+      finish.call
+      later, finish = render(messages: [next_prompt], request_id: 'second-delivery')
+      finish.call
+      current = { role: 'user', content: 'A different question.' }
+      render(messages: [next_prompt, { role: 'assistant', content: later }, current], request_id: 'third-delivery').last.call
+      visible = FakeProvider.calls.last.fetch(:messages).reject { |row| row.role == :system }
+      expect(visible.map(&:role)).to eq(%i[user assistant user assistant user])
+      expect(visible.map(&:text)).to eq([first[:content], earlier, next_prompt[:content], later, current[:content]])
+    end
+  end
+
+  it 'retains just the latest unconfirmed answer on subsequent turns without granting delivery credit' do
+    outputs = ['First reply.', 'Second reply.', 'Next reply.', 'Last reply.']
+    allow(FakeProvider::Fixtures).to receive(:text_response).and_wrap_original do |original, model|
+      original.call(model).with(text: outputs.shift)
+    end
+    2.times { render(messages: [first], request_id: 'interrupted').last.call(error: Errno::EPIPE.new) }
+    render(messages: [second], request_id: 'other').last.call
+    expect(dialogue.last).to be_empty
+    current = { role: 'user', content: 'Another question.' }
+    render(messages: [current], request_id: 'last').last.call
+    visible = FakeProvider.calls.last.fetch(:messages).reject { |row| row.role == :system }
+    expect(visible.map(&:text)).to eq([first[:content], 'Second reply.', second[:content], 'Next reply.', current[:content]])
+    expect(dialogue.last.map { |row| row[:content] } & ['First reply.', 'Second reply.']).to be_empty
+  end
+
+  it 'uses the same unconfirmed client-tool answer after a later turn has replaced the pending handoff' do
+    tools = [{ type: 'function', function: { name: 'fixture_probe', parameters: { type: 'object', properties: {} } } }]
+    action = FakeProvider::Fixtures.tool_call(name: 'fixture_probe', args: {}, id: 'client-1')
+    allow(FakeProvider::Fixtures).to receive(:tool_single_response).and_wrap_original do |original, model|
+      original.call(model).with(tool_calls: [action])
+    end
+    output = ['First reply.', 'Second reply.', 'Next reply.', 'Last reply.']
+    allow(FakeProvider::Fixtures).to receive(:text_response).and_wrap_original do |original, model|
+      original.call(model).with(text: output.shift)
+    end
+    render(messages: [first], tools: tools, request_id: 'ask', scenario: :tool_single).last.call
+    supplied = [first, { role: 'assistant', tool_calls: [{ type: 'function', id: action.id, function: { name: action.name, arguments: '{}' } }] },
+                { role: 'tool', tool_call_id: action.id, content: 'Result.' }]
+    2.times { render(messages: supplied, tools: tools, request_id: 'result').last.call(error: Errno::EPIPE.new) }
+    render(messages: [second], request_id: 'next').last.call
+    expect(dialogue.last).to be_empty
+    render(messages: [{ role: 'user', content: 'Continue.' }], request_id: 'last').last.call
+    sent = FakeProvider.calls.last.fetch(:messages).reject { |row| row.role == :system }
+    expect(sent.map(&:role)).to eq(%i[user assistant tool assistant user assistant user])
+    expect(sent.map(&:text).drop(2)).to eq(['Result.', 'Second reply.', second[:content], 'Next reply.', 'Continue.'])
+  end
+
+  context 'when native messages begin with a system instruction' do
+    let(:path) { '/api/llm/inference' }
+
+    %i[completed duplicate incomplete].each do |shape|
+      it "separates a genuine new message from #{shape} client results in a delta" do
+        render(messages: [first], request_id: 'earlier').last.call
+        history.append(history_key, role: :user, content: 'Attached note.')
+        result = { role: :tool, tool_call_id: 'one', content: 'First result.' }
+        other = result.merge(tool_call_id: shape == :duplicate ? 'one' : 'two', content: 'Second result.')
+        other[:status] = 'in_progress' if shape == :incomplete
+        render(messages: [result, other, second], request_id: 'new', history_mode: 'delta').last.call
+        sent = FakeProvider.calls.last.fetch(:messages).reject { |row| row.role == :system }
+        prefix = shape == :completed ? [first[:content], 'Hello there.', 'Attached note.'] : []
+        expect(sent.map(&:text)).to eq(prefix + ['First result.', 'Second result.', second[:content]])
+        expect(sent.flat_map { |row| Array(row.tool_calls) }).to be_empty
+        expect(observed).to eq([first[:content], second[:content]])
+        expect(dialogue.last).to be_empty
+      end
+    end
+
+    [%i[server_tool_legion server_tool_legion], %i[server_tool_legion text], %i[text server_tool_legion]].each do |original, retry_kind|
+      it "restores only the delivered #{original} after a failed #{retry_kind} regeneration" do
+        system = { role: 'system', content: 'Keep the original instruction.' }
+        seed = { role: 'user', content: 'Set the baseline.' }
+        render(messages: [system, seed], request_id: 'seed').last.call
+        allow(MatrixHelper::FakeLegionEcho).to receive(:call).and_return('Initial result.', 'Other result.')
+        accepted, finish = render(messages: [system, first], request_id: 'attempt', scenario: original)
+        finish.call
+        render(messages: [system, first], request_id: 'attempt', scenario: retry_kind).last.call(error: Errno::EPIPE.new)
+        render(messages: [system, first, { role: 'assistant', content: accepted }, second], request_id: 'follow').last.call
+        sent = FakeProvider.calls.last.fetch(:messages)
+        expected = original == :text ? %i[system user assistant user assistant user] : %i[system user assistant user assistant tool assistant user]
+        expect(sent.map(&:role)).to eq(expected)
+        expect(sent.select { |row| row.role == :tool }.map(&:text)).to eq(original == :text ? [] : ['Initial result.'])
+        expect(sent.first.text).not_to include('Other result.')
+      end
+    end
+
+    %i[delivered interrupted earlier_reply_removed no_followup_id].each do |mode|
+      it "keeps one server result with the right answer after a retry (#{mode})" do
+        system = { role: 'system', content: 'Keep the original instruction.' }
+        allow(MatrixHelper::FakeLegionEcho).to receive(:call).and_return('Result one.', 'Result two.')
+        outputs = ['First reply.', 'Second reply.']
+        allow(FakeProvider::Fixtures).to receive(:server_tool_legion_response).and_wrap_original do |original, model|
+          response = original.call(model)
+          Array(response.tool_calls).any? ? response : response.with(text: outputs.shift)
+        end
+        render(messages: [system, first], request_id: 'first-contact', scenario: :server_tool_legion).last.call
+        delivered = mode != :interrupted
+        render(messages: [system, first], request_id: 'first-contact', scenario: :server_tool_legion).last.call(error: delivered ? nil : Errno::EPIPE.new)
+        if mode == :earlier_reply_removed
+          old = history.messages(history_key).find { |row| row[:role] == :assistant && row[:content] == 'First reply.' }
+          history.tombstone_item(conversation_id: history_key, item_id: old.fetch(:id))
+        end
+        render(messages: [system, second], request_id: mode == :no_followup_id ? nil : 'next-contact').last.call
+        visible = FakeProvider.calls.last.fetch(:messages)
+        expect(visible.map(&:role)).to eq(%i[system user assistant tool assistant user])
+        expect(visible[3].text).to eq(delivered ? 'Result two.' : 'Result one.')
+        expect(visible[4].text).to eq(delivered ? 'Second reply.' : 'First reply.')
+        expect(history.messages(history_key).count { |row| row[:role] == :tool }).to eq(2)
+      end
+    end
+
+    it 'keeps both identical contacts while excluding repeat deliveries of one submission' do
+      system = { role: 'system', content: 'Keep the original instruction.' }
+      first_answer, finish = render(messages: [system, first], request_id: 'first-contact')
+      finish.call
+      render(messages: [system, first], request_id: 'second-contact').last.call
+      expect(history.messages(history_key).count { |row| row[:role] == :user }).to eq(2)
+      render(messages: [system, first], request_id: 'second-contact').last.call
+      retry_rows = FakeProvider.calls.last.fetch(:messages)
+      expect(retry_rows.map(&:role)).to eq(%i[system user assistant user])
+      expect(retry_rows.drop(1).map(&:text)).to eq([first[:content], first_answer, first[:content]])
+
+      render(messages: [system, second], request_id: 'third-contact').last.call
+      visible = FakeProvider.calls.last.fetch(:messages)
+      expect(visible.map(&:role)).to eq(%i[system user assistant user assistant user])
+      expect(visible.drop(1).map(&:text)).to eq([first[:content], first_answer, first[:content], first_answer, second[:content]])
+    end
+
+    it 'preserves a confirmed earlier exchange when the replayed answer repeats' do
+      system = { role: 'system', content: 'Keep the original instruction.' }
+      earlier, finish = render(messages: [system, first], request_id: 'first-delivery')
+      finish.call
+      later, finish = render(messages: [system, second], request_id: 'second-delivery')
+      finish.call
+      expect(earlier).to eq(later)
+      current = { role: 'user', content: 'Another question.' }
+      render(messages: [system, second, { role: 'assistant', content: later }, current], request_id: 'third-delivery').last.call
+      visible = FakeProvider.calls.last.fetch(:messages)
+      expect(visible.map(&:role)).to eq(%i[system user assistant user assistant user])
+      expect(visible.first.text.scan(system[:content]).size).to eq(1)
+      expect(visible.drop(1).map(&:text)).to eq([first[:content], earlier, second[:content], later, current[:content]])
+    end
+  end
+
+  it 'does not inject a deleted server result through a retained tool summary' do
+    history.create_conversation(history_key)
+    render(messages: [first], scenario: :server_tool_legion).last.call
+    saved = history.read_sticky_state(history_key).fetch(:tool_call_history)
+    expect(saved.first[:result_signature]).to match(/\A[0-9a-f]{64}\z/)
+    result = history.messages(history_key).find { |row| row[:role] == :tool }
+    history.tombstone_item(conversation_id: history_key, item_id: result.fetch(:id))
+    render(messages: [second], request_id: 'fresh-turn').last.call
+    sent = FakeProvider.calls.last.fetch(:messages)
+    expect(sent.map(&:text).join).not_to include('echo:ping', 'Tools used in this conversation')
+    expect(sent.reject { |row| row.role == :system }.map(&:role)).to eq([:user])
   end
 
   it 'omits a duplicate sticky summary after a verified replay while leaving stored summaries intact' do

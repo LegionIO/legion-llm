@@ -81,7 +81,7 @@ module Legion
                 tools:           tool_declarations,
                 caller:          effective_caller,
                 conversation_id: conversation,
-                metadata:        origin,
+                metadata:        body[:previous_response_id] ? origin.merge(external_refs: { previous_response: body[:previous_response_id] }) : origin,
                 stream:          streaming,
                 cache:           { strategy: :default, cacheable: true },
                 **controls

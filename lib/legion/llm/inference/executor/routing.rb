@@ -83,10 +83,11 @@ module Legion
             # The baseline, history and optional guidance all occupy context.
             # Keep this projection separate from caller-owned input and audit.
             @cached_injected_system = Legion::LLM::Inference::EnrichmentInjector.inject(
-              system: @request.system, enrichments: @enrichments, gaia_prompt: @gaia_projection&.dig(:content) || @gaia_handoff&.profile
+              system: @request.system, enrichments: system_enrichments, gaia_prompt: @gaia_projection&.dig(:content) || @gaia_handoff&.profile
             )
             @gaia_injected_system = @cached_injected_system if @gaia_projection
             messages = @human_identity || @gaia_handoff ? gaia_turn_messages(messages: @request.messages) : @request.messages
+            messages = @stored_dialogue + messages if @stored_dialogue&.any?
             # A full client replay already trims older tool results at
             # dispatch. Select a lane for the same canonical projection.
             messages = trim_oversized_tool_results_pure(messages) if messages.any? { |row| tool_result_message?(row) }

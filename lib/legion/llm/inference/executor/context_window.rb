@@ -10,7 +10,8 @@ module Legion
         # @request.id for log lines and @resolved_offering_metadata via resolved_context_window.
         module ContextWindow
           def native_dispatch_messages
-            messages = apply_conversation_breakpoint(@request.messages)
+            input = @stored_dialogue&.any? ? @stored_dialogue + @request.messages : @request.messages
+            messages = apply_conversation_breakpoint(input)
             rejected = messages.count { |m| empty_assistant_message?(m) }
             if rejected.positive?
               log.warn "[llm][executor] action=strip_empty_assistants request_id=#{@request.id} removed=#{rejected}"
@@ -239,7 +240,180 @@ module Legion
             end
           end
 
-          # Stored results reach the provider as prior conversation text.
+          # This projection is for dispatch only. Intake, attribution and
+          # storage continue to use the unmodified request.
+          def stored_dialogue(history:, state:, **)
+            return [] unless dialogue_input?
+
+            history.slice_after { |row| row[:role].to_s == 'assistant' && Array(row[:tool_calls]).empty? }.flat_map do |rows|
+              start = rows.rindex { |row| row[:role].to_s == 'user' }
+              next [] unless start
+
+              complete = rows.last[:role].to_s == 'assistant'
+              notes = stored_notes(rows: complete ? rows.take(start) : rows, state: state, complete: complete)
+              next notes unless complete
+
+              notes + stored_exchange(rows: rows.drop(start), state: state)
+            end
+          end
+          private :stored_dialogue
+
+          # Result-only deltas may continue a conversation without echoing
+          # the caller's action. Retain independent prior speech, never
+          # manufacture the missing action or qualify a GAIA handoff here.
+          def dialogue_input?
+            first = @request.messages.index { |message| message.role != :system }
+            return false unless first
+            return true if @request.messages[first].role == :user
+            return false unless @request.history_mode == :delta
+
+            rows = @request.messages.drop(first)
+            # The verified submission identifies only the final human
+            # message. It cannot authorize the preceding tool returns.
+            if rows.first.role == :tool && rows.last.role == :user && @history_submission
+              rows = rows[...-1]
+              return false unless rows.all? { |row| (row.status == :created || row.status.to_s == 'completed') && !row.text.to_s.strip.empty? }
+            end
+            return false unless rows.last.role == :tool
+            return complete_tool_rounds?(messages: rows) if rows.first.role == :assistant
+            return false unless rows.all? { |row| row.role == :tool && !row.tool_call_id.to_s.strip.empty? && Array(row.tool_calls).empty? }
+
+            rows.map(&:tool_call_id).uniq.size == rows.size
+          end
+          private :dialogue_input?
+
+          # An attached item has its own explicit main-chain flag even
+          # without an assistant answer. Ordinary consecutive user rows
+          # also stay in order before the exchange that answered them.
+          def stored_notes(rows:, state:, complete:, **)
+            rows.reverse_each.take_while { |row| row[:role].to_s == 'user' }.reverse.filter_map do |row|
+              next unless complete || row[:sidechain] == false
+              next if row[:sidechain] || row[:agent_id] || row[:tool_call_id] || Array(row[:tool_calls]).any? || row[:content].nil?
+
+              binding = state&.binding_for(message_id: row[:id])
+              next if binding && (binding[:delivered_answer_id] || binding[:submission])
+
+              Legion::Extensions::Llm::Canonical::Message.build(**row.slice(:role, :content, :name))
+            end
+          end
+          private :stored_notes
+
+          def stored_exchange(rows:, state:, **)
+            return [] unless rows.all? { |row| %w[user assistant tool].include?(row[:role].to_s) && !row[:sidechain] && !row[:agent_id] }
+
+            # Deletion and dedup can make unrelated rows adjacent.
+            prompt = state&.binding_for(message_id: rows.first[:id])
+            answer = state&.binding_for(message_id: rows.last[:id])
+            return [] if prompt&.dig(:delivered_answer_id) && prompt[:delivered_answer_id] != rows.last[:id]
+            return [] if answer&.dig(:delivered_prompt_id) && answer[:delivered_prompt_id] != rows.first[:id]
+
+            messages = rows.map do |row|
+              Legion::Extensions::Llm::Canonical::Message.build(**row.slice(:role, :content, :name, :tool_call_id, :tool_calls))
+            end
+            complete_dialogue?(messages: messages) ? messages : []
+          end
+          private :stored_exchange
+
+          def complete_dialogue?(messages:, **)
+            return false if [messages.first, messages.last].any? { |row| row.tool_call_id || Array(row.tool_calls).any? || row.content.nil? }
+
+            complete_tool_rounds?(messages: messages[1...-1])
+          end
+          private :complete_dialogue?
+
+          def complete_tool_rounds?(messages:, **)
+            pending = {}
+            messages.each do |message|
+              if message.role == :tool
+                call = pending.delete(message.tool_call_id)
+                return false unless call && (!message.name || message.name == call.name) && Array(message.tool_calls).empty?
+
+                next
+              end
+              return false unless message.role == :assistant && pending.empty? && !message.tool_call_id
+
+              calls = Array(message.tool_calls)
+              return false if calls.empty?
+
+              calls.each do |call|
+                return false if call.id.to_s.strip.empty? || pending.key?(call.id)
+
+                pending[call.id] = call
+              end
+            end
+            pending.empty?
+          end
+          private :complete_tool_rounds?
+
+          def system_enrichments
+            return @enrichments unless @stored_dialogue && @enrichments.key?('context:conversation_history')
+
+            notes = @enrichments['context:conversation_history'].select { |row| row[:role].to_s == 'system' }
+            @enrichments.merge('context:conversation_history' => notes)
+          end
+          private :system_enrichments
+
+          def restore_delivered_tools(state:, history:, **)
+            return unless state && !@incomplete_server_history && @request.messages.size >= 3
+
+            refs = @request.metadata[:external_refs]
+            previous = refs.is_a?(Hash) ? refs[:previous_response] : nil
+            continuing = @request.history_mode == :delta && previous.is_a?(String) && !previous.strip.empty?
+            linked = continuing && state.delivered_reply?(response_id: previous)
+            repeated = continuing && @history_submission && state.delivered_answer&.dig(:submission) == @history_submission
+            restore_confirmed_tools(state: state, history: history) if (@request.history_mode == :replay && @turn_origin) || linked || repeated
+            @replayed_continuation = echoed_continuation?(state: state, linked: linked) if continuing
+          end
+          private :restore_delivered_tools
+
+          def restore_confirmed_tools(state:, history:, **)
+            progress = Set.new
+            restored = state.restored_tool_messages(messages: @request.messages, history: history, accepted_progress: progress) do |signature, id|
+              @replayed_tool_results ||= Hash.new(0)
+              @replayed_tool_results[signature] += 1
+              (@replayed_result_ids ||= Set.new) << id
+            end
+            @replayed_progress_ids = progress if progress.any?
+            @request = @request.with(messages: restored) if restored && !restored.equal?(@request.messages)
+          end
+          private :restore_confirmed_tools
+
+          # An incremental request sometimes echoes the exact reply it follows.
+          # Do not mistake a real new delta for a replay based on one repeated line.
+          def echoed_continuation?(state:, linked:, **)
+            prior = journal_input[...-1]
+            return false unless prior.size >= 2 && prior.first.role == :user && prior.last.role == :assistant && @request.messages.last.role == :user
+
+            signatures = prior.map { |message| Legion::LLM::Inference::Conversation::ReplayState.signature(message: message) }
+            matches = state.align(signatures: signatures, messages: prior)
+            return false unless matches.size == prior.length
+
+            answer = state.entries.fetch(matches.last.last)
+            return false unless answer[:origin] == :generated
+            return false if linked && !state.delivered_answer.equal?(answer)
+
+            question = prior.rindex { |message| message.role == :user }
+            prompt_position = matches.fetch(question).last
+            if answer[:delivered_prompt_id]
+              return state.active_answer(entry: answer).equal?(answer) &&
+                     state.entries.fetch(prompt_position)[:message_id] == answer[:delivered_prompt_id]
+            end
+
+            # After a restart there may be no delivery proof. Exact copies of
+            # the latest locally generated exchange can still be deduplicated
+            # without giving that exchange any admission or delivery credit.
+            state.entries.last.equal?(answer) && prompt_position + prior.length - question == state.entries.size
+          end
+          private :echoed_continuation?
+
+          # Progress items remain on the submitted turn. The text-only history
+          # must never turn one into an assistant answer on the next request.
+          def journal_input
+            @request.messages.reject { |message| message.role == :assistant && message.metadata.key?(:progress_item_id) }
+          end
+          private :journal_input
+
+          # Retain the original result for clients and tool replay checks.
           # Limit the projection after ID matching, leaving source rows and
           # the completed MCP transcript intact for clients and curation.
           def projected_history_results(history:, **)

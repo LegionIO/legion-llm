@@ -32,7 +32,7 @@ module Legion
               @gaia_suppressed_tool_names = nil
               clear_native_tool_catalog
             end
-            @cached_injected_system ||= Legion::LLM::Inference::EnrichmentInjector.inject(system: @request.system, enrichments: @enrichments)
+            @cached_injected_system ||= Legion::LLM::Inference::EnrichmentInjector.inject(system: @request.system, enrichments: system_enrichments)
             injected_system = @cached_injected_system
 
             record_system_accounting(injected_system) if withdrawn || @native_tool_loop_round.to_i.zero?

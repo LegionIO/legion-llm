@@ -778,7 +778,11 @@ module Legion
                 content = canonicalize_content_parts(parts)
                 content = content.to_s if content && !content.is_a?(Array)
                 message = { role: role, content: content }.compact
-                message[:metadata] = { progress_item_id: item[:id] } if item[:phase] == 'commentary' && emitted_progress_item?(item: item, text: content)
+                if role == 'assistant' && %w[commentary reasoning].include?(item[:phase].to_s)
+                  # Keep all submitted items visible on the current request.
+                  # Only exact, fully rendered progress can carry a replay ID.
+                  message[:metadata] = { progress_item_id: (item[:id] if emitted_progress_item?(item: item, text: content)) }
+                end
                 messages << message
               end
             end
