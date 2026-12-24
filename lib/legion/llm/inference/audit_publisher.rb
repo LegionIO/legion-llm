@@ -74,6 +74,7 @@ module Legion
           event[:route_attempts] = attempts.size
           event[:route_attempt_details] = attempts unless attempts.empty?
           event[:escalation_chain] = hash_value(routing, :escalation_chain) if hash_value(routing, :escalation_chain)
+          event.merge!(execution_references(request: request, execution_id: response.request_id, context: event[:message_context]))
           event[:request_content_hash] = request_digest
           event[:response_content_hash] = content_hash(msg_content)
           provider_metrics = extract_provider_metrics(provider_payload)
@@ -205,6 +206,16 @@ module Legion
             Legion::LLM::AuditProjection.mark_projection(capture: capture, reason: :message_limit)
           end
           retained.map(&:to_h)
+        end
+
+        # Keep the established request ID on events and transport headers.
+        # The exchange identifies one execution across both publications.
+        def execution_references(request:, execution_id:, context: nil, **)
+          return {} unless execution_id && request.caller.is_a?(Hash) && request.caller[:path]
+
+          public_id = request.id == request.conversation_id ? execution_id : request.id
+          context ||= { conversation_id: request.conversation_id }.compact
+          { request_id: public_id, exchange_id: execution_id, message_context: context.merge(request_id: public_id, exchange_id: execution_id) }
         end
 
         def build_message_context(request:, response:)

@@ -627,10 +627,9 @@ module Legion
         end
 
         def fleet_message_context
-          {
-            request_id:      @execution_request_id || @request.id,
-            conversation_id: @request.conversation_id
-          }.compact
+          return { request_id: @request.id, conversation_id: @request.conversation_id }.compact unless @execution_request_id
+
+          Legion::LLM::Inference::AuditPublisher.execution_references(request: @request, execution_id: @execution_request_id).fetch(:message_context)
         end
 
         def next_route_idempotency_key

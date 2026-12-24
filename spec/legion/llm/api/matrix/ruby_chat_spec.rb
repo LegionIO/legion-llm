@@ -30,6 +30,25 @@ RSpec.describe 'Ruby chat through the canonical router' do
       allow(Legion::LLM::Inference::Steps::Metering).to receive(:publish_or_spool) { |event| meters << event }
     end
 
+    it 'links every pending client tool to the service response without creating history' do
+      events = Queue.new
+      allow(Legion::LLM::Audit).to receive(:emit_tools) { |event| events << event }
+      tool = Legion::LLM::Types::ToolDefinition.build(name: 'preview', source: { type: :client, executable: true })
+      pending = %w[first second].map { |id| FakeProvider::Fixtures.tool_call(name: tool.name, args: {}, id: id) }
+      answer = FakeProvider::Fixtures.text_response('fast-model').with(text: '', tool_calls: pending, stop_reason: :tool_use)
+      allow(FakeProvider::Fixtures).to receive(:chat_response).and_return(answer)
+
+      response = helper.llm_chat('Preview both.', caller: owner, tools: [tool], metadata: { client_tool_passthrough: true })
+      audits = pending.map { events.pop(timeout: 5) }
+
+      expect(response.conversation_id).to match(/\Aconv_[a-f0-9]+\z/)
+      expect(audits.map { |event| event.dig(:tool_call, :id) }).to contain_exactly('first', 'second')
+      (audits + prompts + meters).each do |event|
+        expect(event).to include(request_id: response.request_id, conversation_id: response.conversation_id)
+      end
+      expect(Legion::LLM::Inference::Conversation.messages(response.conversation_id)).to be_empty
+    end
+
     it 'shares one conversation ID across audit, metering and each returned response' do
       responses = [
         helper.llm_chat('First', caller: owner),

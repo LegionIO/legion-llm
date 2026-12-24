@@ -1,5 +1,13 @@
 # Legion LLM Changelog
 
+## [0.16.96] - 2026-12-24
+
+### Fixed
+- Forward the submitted or generated request ID through both synchronous native chat routes.
+- Use the same conversation on service tool events as the response, prompt and usage record. Keep service calls out of the conversational history.
+- Preserve the HTTP request ID in prompt, usage and tool events, their message context and the transport header. The existing exception for a client ID equal to its conversation ID still applies.
+- Upgrade Ledger consumers first to recognize matching exchange IDs on each HTTP execution. Prompt, usage, tool and failure publications share that exchange and keep it when the same event is redelivered. The Ruby client’s logical turn can still span several requests.
+
 ## [0.16.95] - 2026-12-24
 
 ### Fixed

@@ -12,7 +12,7 @@
 <p align="center">
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg">
   <img alt="Ruby" src="https://img.shields.io/badge/ruby-3.4%2B-CC342D.svg">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.16.95-informational.svg">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.16.96-informational.svg">
   <img alt="Tests" src="https://img.shields.io/badge/tests-3200%2B%20examples%20·%200%20failures-success.svg">
   <img alt="RuboCop" src="https://img.shields.io/badge/rubocop-0%20offenses-success.svg">
 </p>
@@ -1080,12 +1080,23 @@ ownership is settled. Server calls wait for the executor's activity events.
 
 ### Prompt audit capture
 
-When an HTTP client sends the same value for its request and conversation IDs,
-the proxy keeps that value on the client request. Ledger uses a separate
-server-generated exchange ID for each execution. The prompt audit, metering,
-tool events and fleet request share this ID, so replaying an event refers to the
-same execution while a later turn creates its own record. Distinct client
-request IDs keep their existing Ledger references.
+Upgrade all Ledger consumers to a version that recognizes matching
+`exchange_id` and `message_context.exchange_id` values before deploying
+this producer. Older consumers can collapse separately executed requests
+or reject their events when a client repeats an ID.
+
+The proxy preserves each distinct HTTP client request ID in `request_id`,
+`message_context.request_id` and the `x-legion-llm-request-id` header.
+When a client uses its conversation ID as its request ID, the event fields
+and header continue to carry the server exchange ID.
+
+The server assigns an exchange ID before preflight. The prompt, usage,
+tool and failure events carry it in both exchange fields. Fleet carries
+it in the message context. Use that ID to reference a specific parent
+execution. Provider retries and server tool rounds within the execution
+share the same ID, as do redeliveries. A separate HTTP submission gets
+its own ID even when it repeats a client tool result. Ruby callers without
+an HTTP path keep their existing request references.
 
 For a terminal failure, the audit and metering events distinguish a rejection
 before dispatch (`status: rejected`, `provider_submitted: false`) from an

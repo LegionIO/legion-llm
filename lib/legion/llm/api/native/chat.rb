@@ -101,10 +101,11 @@ module Legion
               else
                 log.debug("[llm][api][chat] action=sync_dispatch request_id=#{request_id}")
                 result = Legion::LLM.chat(
-                  message:  message,
-                  model:    model,
-                  provider: provider,
-                  caller:   build_server_caller(source: 'api', path: request.path, env: env)
+                  message:    message,
+                  model:      model,
+                  provider:   provider,
+                  request_id: request_id,
+                  caller:     build_server_caller(source: 'api', path: request.path, env: env)
                 )
                 if result.is_a?(Legion::LLM::Inference::Response)
                   raw_msg  = result.message

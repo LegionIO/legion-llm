@@ -170,12 +170,10 @@ module Legion
           @warnings = []
           @timestamps = { received: Time.now }
           @raw_response = nil
-          # Some HTTP clients repeat the thread ID as the request ID for
-          # every submission. Allocate this execution's exchange before
-          # preflight so all its records share one key, including retries.
-          if request.caller.is_a?(Hash) && request.caller[:path] && request.conversation_id && request.id == request.conversation_id
-            @execution_request_id = Legion::LLM::Inference::Tracing.exchange_id
-          end
+          # HTTP clients can reuse a request ID across retries and tool
+          # continuations. Keep it on the wire. Give each execution one
+          # stable Ledger reference, including preflight and provider retries.
+          @execution_request_id = Legion::LLM::Inference::Tracing.exchange_id if request.caller.is_a?(Hash) && request.caller[:path]
           @exchange_id = @execution_request_id
           @discovered_tools = []
           @triggered_tools = []
@@ -1031,9 +1029,8 @@ module Legion
           audits = @deferred_tool_audits.dup
           @deferred_tool_audits.clear
 
-          request_id      = @execution_request_id || @request.id
-          conversation_id = @request.conversation_id
-          exchange_id     = @exchange_id
+          references = { request_id: @request.id, conversation_id: @request.conversation_id || @response_conversation_id, exchange_id: @exchange_id }
+          references.merge!(Legion::LLM::Inference::AuditPublisher.execution_references(request: @request, execution_id: @execution_request_id))
           caller_data     = @request.caller
           classification  = @request.classification
           tracing         = @tracing
@@ -1041,11 +1038,9 @@ module Legion
           Concurrent::Promises.future do
             audits.each do |audit|
               event = {
-                request_id:      request_id,
-                conversation_id: conversation_id,
-                exchange_id:     exchange_id,
-                tool_name:       audit[:tc_name],
-                tool_call:       {
+                **references,
+                tool_name:      audit[:tc_name],
+                tool_call:      {
                   id:          audit[:tc_id],
                   name:        audit[:tc_name],
                   source:      audit[:source],
@@ -1054,12 +1049,12 @@ module Legion
                   started_at:  audit[:started_at],
                   finished_at: audit[:finished_at]
                 }.compact,
-                result:          audit[:result_str]&.[](0, result_limit),
-                caller:          caller_data,
-                classification:  classification,
-                tracing:         tracing,
-                timestamp:       audit[:finished_at] || audit[:started_at],
-                request_type:    'tool'
+                result:         audit[:result_str]&.[](0, result_limit),
+                caller:         caller_data,
+                classification: classification,
+                tracing:        tracing,
+                timestamp:      audit[:finished_at] || audit[:started_at],
+                request_type:   'tool'
               }.compact
               Legion::LLM::Audit.emit_tools(event)
             rescue StandardError => e
@@ -1248,6 +1243,7 @@ module Legion
             context_accounting: finalize_context_accounting.merge(accounting ? accounting[:context] : {}),
             **routing, **outcome
           )
+          event.merge!(Legion::LLM::Inference::AuditPublisher.execution_references(request: @request, execution_id: @execution_request_id))
           @meter_publication_started = true
           Steps::Metering.publish_or_spool(event)
           flush_deferred_tool_audits

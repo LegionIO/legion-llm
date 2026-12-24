@@ -44,6 +44,7 @@ module Legion
               wall_clock_ms:      ((now - @timestamps.fetch(:received)) * 1000).round,
               recorded_at:        now.iso8601
             }.compact
+            fields.merge!(Legion::LLM::Inference::AuditPublisher.execution_references(request: @request, execution_id: @execution_request_id))
             return fields unless submitted
 
             # Provider exception messages and tool arguments may contain input.
@@ -61,7 +62,7 @@ module Legion
 
           def emit_failed_prompt(details:, usage:)
             @audit_publication_started = true
-            event = details.merge(timestamp: Time.now.utc, finish_reason: 'error', message_context: details.slice(:request_id, :conversation_id))
+            event = details.merge(timestamp: Time.now.utc, finish_reason: 'error', message_context: details[:message_context] || details.slice(:request_id, :conversation_id))
             event[:tokens] = usage unless usage.empty?
             if details[:provider_submitted] && !metering_capture_privacy_blocked?
               capture = Legion::LLM::AuditProjection.capture_metadata(message_count: @request.messages.size)
