@@ -379,6 +379,12 @@ module Legion
 
         def step_idempotency; end
 
+        # Service calls skip conversation setup. Keep the audit, meter and
+        # returned response together without opening conversation history.
+        def response_conversation_id
+          @response_conversation_id ||= @request.conversation_id || "conv_#{SecureRandom.hex(8)}"
+        end
+
         def step_conversation_uuid
           if @request.conversation_id
             Thread.current[:legion_log_conv_id] = @request.conversation_id
@@ -386,7 +392,7 @@ module Legion
             return
           end
 
-          new_id = "conv_#{SecureRandom.hex(8)}"
+          new_id = response_conversation_id
           @request = @request.with(conversation_id: new_id)
           Thread.current[:legion_log_conv_id] = new_id
           log.debug "[llm][executor] action=step_conversation_uuid generated=#{new_id}"
@@ -1180,7 +1186,7 @@ module Legion
             wall_clock_ms:      wall_clock_ms,
             cost_usd:           cost_usd,
             request_id:         @execution_request_id || @request.id,
-            conversation_id:    @request.conversation_id,
+            conversation_id:    response_conversation_id,
             correlation_id:     @tracing&.dig(:correlation_id),
             caller:             @request.caller,
             identity:           metering_identity,
@@ -1548,7 +1554,7 @@ module Legion
 
           Response.build(
             request_id:      @request.id,
-            conversation_id: @request.conversation_id || "conv_#{SecureRandom.hex(8)}",
+            conversation_id: response_conversation_id,
             message:         msg,
             routing:         build_response_routing,
             tokens:          build_response_tokens,

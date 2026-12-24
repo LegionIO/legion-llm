@@ -36,7 +36,7 @@ module Legion
             now = Time.now.utc
             fields = {
               request_id:         @execution_request_id || @request.id,
-              conversation_id:    @request.conversation_id,
+              conversation_id:    @request.conversation_id || @response_conversation_id,
               request_type:       'chat',
               status:             submitted ? 'failed' : 'rejected',
               provider_submitted: submitted,

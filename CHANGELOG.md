@@ -1,5 +1,10 @@
 # Legion LLM Changelog
 
+## [0.16.94] - 2026-12-24
+
+### Fixed
+- Use one conversation ID for the prompt audit, metering record and response of a single service call. Preserve explicit conversation IDs and the existing history policy.
+
 ## [0.16.93] - 2026-12-24
 
 ### Fixed

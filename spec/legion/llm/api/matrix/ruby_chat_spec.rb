@@ -21,6 +21,30 @@ RSpec.describe 'Ruby chat through the canonical router' do
 
   after { MatrixHelper.restore_started_state! }
 
+  context 'when a service request skips conversation setup' do
+    let(:prompts) { [] }
+    let(:meters) { [] }
+
+    before do
+      allow(Legion::LLM::Audit).to receive(:emit_prompt) { |event| prompts << event }
+      allow(Legion::LLM::Inference::Steps::Metering).to receive(:publish_or_spool) { |event| meters << event }
+    end
+
+    it 'shares one conversation ID across audit, metering and each returned response' do
+      responses = [
+        helper.llm_chat('First', caller: owner),
+        helper.llm_chat('Second', caller: owner) { |_chunk| nil },
+        helper.llm_chat('Third', caller: owner, conversation_id: 'chosen')
+      ]
+      ids = responses.map(&:conversation_id)
+      expect(ids).to match([a_string_matching(/\Aconv_[a-f0-9]+\z/), a_string_matching(/\Aconv_[a-f0-9]+\z/), 'chosen'])
+      expect(ids.uniq.size).to eq(3)
+      expect(prompts.map { |event| event.fetch(:conversation_id) }).to eq(ids)
+      expect(meters.map { |event| event.fetch(:conversation_id) }).to eq(ids)
+      expect(prompts.map { |event| event.fetch(:request_id) }).to eq(meters.map { |event| event.fetch(:request_id) })
+    end
+  end
+
   def publish(provider:, instance:, tier:, weight:, **)
     draft = SsotV3SnapshotFactory.offering_draft(
       model: "#{instance}-model", tier: tier, supported: %i[chat stream_chat],
