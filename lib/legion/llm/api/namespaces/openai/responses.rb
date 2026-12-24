@@ -50,10 +50,10 @@ module Legion
                 reply = Legion::LLM::API::OpenAI::Reply.new(request_id: request_id, caller: server_caller, origin: origin, client_id: env['HTTP_X_CLIENT_REQUEST_ID'])
                 inference_request = translator.build_inference_request(canonical_request, request_id: request_id, origin: origin, server_caller: server_caller)
 
-                log.info('[llm][api][namespaces][openai][responses] action=accepted ' \
-                         "request_id=#{request_id} model=#{model} stream=#{streaming}")
+                log.info("[llm][api][namespaces][openai][responses] action=accepted request_id=#{request_id} model=#{model} stream=#{streaming}")
 
                 executor = Legion::LLM::Inference::Executor.new(inference_request)
+                executor.client_closed = env['puma.connection_closed?'] if env['puma.connection_closed?']
 
                 if streaming
                   # SSOT v3 §19: select + acquire the exact lane BEFORE opening SSE

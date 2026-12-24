@@ -33,7 +33,7 @@ RSpec.describe 'Tool call identity and execution receipts', type: :request do
     allow(FakeProvider::Fixtures).to receive(:server_tool_legion_response).and_return(*responses)
   end
 
-  def submit(stream:, messages: [human], scenario: :server_tool_legion, responses: false)
+  def submit(stream:, messages: [human], scenario: :server_tool_legion, responses: false, client_closed: nil)
     definition = { name: 'fixture_lookup', description: 'Fixture', parameters: { type: 'object', properties: { city: { type: 'string' } } } }
     payload = if responses
                 { model: MatrixHelper::FAKE_MODEL, input: human[:content], stream: stream, tools: [definition.merge(type: 'function')] }
@@ -44,7 +44,7 @@ RSpec.describe 'Tool call identity and execution receipts', type: :request do
     FakeProvider.with_scenario(scenario) do
       Rack::MockRequest.new(MatrixHelper.app_class).post(
         path, input: Legion::JSON.dump(payload), 'CONTENT_TYPE' => 'application/json',
-        'HTTP_ACCEPT' => stream ? 'text/event-stream' : 'application/json'
+        'HTTP_ACCEPT' => stream ? 'text/event-stream' : 'application/json', 'puma.connection_closed?' => client_closed
       )
     end
   end
@@ -64,6 +64,49 @@ RSpec.describe 'Tool call identity and execution receipts', type: :request do
   end
 
   [false, true].each do |stream|
+    it "shares the server call budget across rounds and still hands off a client action, stream=#{stream}" do
+      rounds([server('first', 'one')], [server('second', 'two'), server('skipped', 'three'), client])
+      text = Legion::Settings.with_overlay(llm: { tools: { max_calls_per_turn: 2 } }) { handoff(stream: stream) }
+      expect(text).to include("result (first):\necho:one", "result (second):\necho:two")
+      expect(text).not_to include('skipped', 'echo:three')
+      expect(MatrixHelper::FakeLegionEcho).to have_received(:call).twice
+    end
+
+    it "keeps only completed receipts when the provider asks for more work after the cap, stream=#{stream}" do
+      rounds([server('first', 'one')], [server('skipped', 'two')], [server('never', 'three')])
+      response = Legion::Settings.with_overlay(llm: { tools: { max_calls_per_turn: 1 } }) do
+        submit(stream: stream, responses: true)
+      end
+      expect(FakeProvider.calls.size).to eq(2)
+      expect(MatrixHelper::FakeLegionEcho).to have_received(:call).once
+      expect(response.body).to include('echo:one')
+      expect(response.body).not_to include('echo:two', 'echo:three')
+    end
+
+    it "retains unlimited server calls when the cap is disabled, stream=#{stream}" do
+      rounds([server('first', 'one')], [server('second', 'two'), client])
+      text = Legion::Settings.with_overlay(llm: { tools: { max_calls_per_turn: 0 } }) { handoff(stream: stream) }
+      expect(text).to include('echo:one', 'echo:two')
+      expect(MatrixHelper::FakeLegionEcho).to have_received(:call).twice
+    end
+
+    [false, true].each do |batch|
+      it "stops before another dispatch when the host confirms a closed client, batch=#{batch}, stream=#{stream}" do
+        closed = false
+        allow(MatrixHelper::FakeLegionEcho).to receive(:call).and_wrap_original do |original, **args|
+          closed = true
+          original.call(**args)
+        end
+        first = [server('first', 'one')]
+        first << server('skipped', 'two') if batch
+        rounds(first, [server('never', 'three')])
+        response = submit(stream: stream, client_closed: -> { closed })
+        expect(response.body).not_to include('echo:two', 'echo:three')
+        expect(FakeProvider.calls.size).to eq(1)
+        expect(MatrixHelper::FakeLegionEcho).to have_received(:call).once
+      end
+    end
+
     it "preserves a client handoff reusing a completed server ID, stream=#{stream}" do
       rounds([server(client.id, 'first')], [client.with(source: nil)])
       text = handoff(stream: stream)

@@ -118,6 +118,8 @@ RSpec.describe 'Canonical server-tool continuation on provider retry', type: :re
 
       before do
         Legion::Settings[:llm][:system_baseline] = nil
+        # The configured preview itself must exceed both narrower lanes.
+        Legion::Settings[:llm][:tools][:result_max_dispatch_chars] = 18_000
         allow(MatrixHelper::FakeLegionEcho).to receive(:call).and_return('x' * 18_000)
       end
 

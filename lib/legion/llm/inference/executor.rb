@@ -42,6 +42,7 @@ module Legion
         attr_reader :request, :profile, :timeline, :tracing, :enrichments,
                     :audit, :warnings, :discovered_tools, :confidence_score
         attr_accessor :tool_event_handler
+        attr_writer :client_closed
 
         # Only the renderer knows the exact assistant text delivered to the
         # client. The target contains identifiers, independent of advice credit.

@@ -408,7 +408,7 @@ module Legion
             deferred_entries = registry_tool_snapshot[:deferred]
             deferred_entries.each do |entry|
               definition = Types::ToolDefinition.from_registry_entry(entry)
-              next unless requested.include?(definition.name)
+              next unless requested.include?(definition.name) || requested.include?(entry[:name].to_s.tr('.', '_'))
               next if gaia_tool_suppressed?(definition.name)
               next if injected_names.include?(definition.name)
 

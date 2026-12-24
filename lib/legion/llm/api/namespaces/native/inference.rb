@@ -106,6 +106,7 @@ module Legion
                 log.debug("[llm][api][namespaces][inference] action=pipeline_setup duration_ms=#{setup_ms} request_id=#{request_id}")
 
                 executor = Legion::LLM::Inference::Executor.new(pipeline_request)
+                executor.client_closed = env['puma.connection_closed?'] if env['puma.connection_closed?']
 
                 if streaming
                   preflight = executor.stream_preflight!

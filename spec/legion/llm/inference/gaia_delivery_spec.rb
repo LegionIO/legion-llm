@@ -176,6 +176,47 @@ RSpec.describe Legion::LLM::Inference::Executor, 'GAIA provider handoff', :ssot_
       expect(executor.delivery_receipt.dig(:applied, :adjustment_ids)).to eq(%w[prompt preference context])
     end
 
+    context 'with a prepared answer to an explicit request' do
+      let(:terminal) { { role: 'user', content: 'Show the prepared checklist.' } }
+      let(:draft) { "  Verificación 🌎\n1. Probar el lector.\n2. Probar la reversión.  \n" }
+      let(:work) do
+        { adjustment_id: 'draft', field: 'context', source: :mind, kind: 'artifact', scope: 'project-a',
+          lifetime: :turn, replayable: false, requested: true, goal_id: 'goal', fact_id: 'need' }
+      end
+
+      before do
+        selected[:adjustments] << work
+        selected[:adjustment_ids] << 'draft'
+        advice[:partner_context_items] << { kind: 'artifact', id: 'draft', text: draft }
+      end
+
+      it 'separates prepared work from history on the actual user block and preserves the exact bytes' do
+        executor.call
+        turn = provider_messages.first.last
+        expect(turn.role).to eq(:user)
+        expect(turn.content.first.text).to eq(terminal[:content])
+        expect(turn.content.last.text).to include('Prior context.', 'The current task is a review.')
+        expect(turn.content.last.text).to end_with("Prepared work. This is a proposed answer, awaiting human review.\n#{draft}")
+        expect(provider_messages.first.first.text).not_to include(draft)
+        expect(executor.delivery_receipt.dig(:applied, :adjustment_ids)).to eq(%w[prompt preference context draft])
+        projection = Legion::LLM::Inference::EnrichmentInjector.gaia_projection(
+          advisory: advice, identity: 'person-a', conversation_id: 'conversation-a', context_key: 'project-a'
+        )
+        expect(projection[:replay_block].text).not_to include(draft)
+        expect(projection[:turn_adjustment_ids]).not_to include('draft')
+      end
+
+      [{ requested: false }, { requested: nil }, { source: :tool }, { replayable: true }, { lifetime: :profile },
+       { scope: 'other' }, { kind: 'fact' }, { goal_id: nil }, { fact_id: nil }].each do |change|
+        it "withholds the draft and its receipt when #{change}" do
+          work.merge!(change)
+          executor.call
+          expect(provider_messages.first.map(&:text).join).not_to include('Verificación', 'Prepared work.')
+          expect(executor.delivery_receipt.dig(:applied, :adjustment_ids)).to eq(%w[prompt preference context])
+        end
+      end
+    end
+
     it 'preserves structured text parts and does not issue turn credit during streaming preflight' do
       parts = [{ type: 'text', text: 'Please review ' }, { type: 'text', text: 'the proposed change.' }]
       current = Legion::Extensions::Llm::Canonical::Message.build(role: :user, content: parts)

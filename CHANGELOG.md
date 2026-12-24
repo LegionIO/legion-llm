@@ -8,6 +8,11 @@
 
 ### Fixed
 - Keep the established bond profile on a verified retry without crediting a second delivery. Preserve the current suggestion across a matching tool handoff and deduplicate the same submission in later conversation history.
+- On a cold start, offer one earlier human input only when GAIA can verify it in the same scope. Reject sidechain and commentary rows consistently on admission and replay.
+- Keep complete server tool results in the client response and history. Apply the existing dispatch text limit to subsequent provider calls and distinguish long names with a stable suffix.
+- Separate prepared work requested for this turn from prior context, keeping its content and provenance distinct.
+- Apply the configured server call budget across all tool rounds. Check for a client disconnect before continuing when the server supplies that signal.
+- Include turn guidance in the actual context size while keeping the original client workload for preferred model ranges.
 
 ## [0.16.89] - 2026-12-23
 

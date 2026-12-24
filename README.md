@@ -12,7 +12,7 @@
 <p align="center">
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg">
   <img alt="Ruby" src="https://img.shields.io/badge/ruby-3.4%2B-CC342D.svg">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.16.89-informational.svg">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.16.90-informational.svg">
   <img alt="Tests" src="https://img.shields.io/badge/tests-3200%2B%20examples%20·%200%20failures-success.svg">
   <img alt="RuboCop" src="https://img.shields.io/badge/rubocop-0%20offenses-success.svg">
 </p>
@@ -242,6 +242,17 @@ cached OpenAI Chat system text. History reduction applies leading-thinking remov
 and `tools.result_max_dispatch_chars` to both strings and annotated text blocks;
 surviving blocks retain their metadata and media remain in order. The tool-result
 cap is shared across text blocks in a message, not applied separately to each block.
+The same setting limits each completed server tool result on provider
+continuations and replacement attempts. Previews contain up to that many
+characters followed by a truncation notice. Set the limit to zero to leave
+the result intact. A request that still exceeds the selected context fails
+the ordinary dispatch check. Clients and the conversation journal keep the
+complete result and its original call ID.
+
+For a tool name longer than the provider's 64-character limit, the proxy
+keeps a readable prefix and a stable digest suffix. Registry lookup and named
+selection use the same projection. A valid name of 64 characters or fewer
+keeps its spelling.
 
 `Router.new(request:, operation:, body_model:, **)` creates one Router for the
 logical request. Its included `Routing::Requirements` module initializes required
@@ -791,6 +802,16 @@ a fresh key for the next one. Without a submission ID or a verified reply
 reference, a replayed transcript needs one new user message after the last
 assistant reply in that principal's in-memory history. The proxy skips learning
 from ambiguous replays, including transcripts it cannot match after a restart.
+When a new submission carries its own ID after a restart, a compatible GAIA
+can request one earlier human message from the same replay. The proxy offers
+only the immediately preceding question for independent verification against
+GAIA's retained proof. This fallback requires an empty local journal and
+excludes assistant answers, tools and deleted conversations. The earlier
+question cannot earn a new observation.
+The same eligibility rules apply to current and earlier messages. Worker
+names, sidechains, refusal fields, commentary and user reasoning fragments
+exclude a row from learning without changing what the client sends to the
+model.
 For example, a client resuming a long conversation can send
 `Idempotency-Key: submission-42` on the new question and reuse that value on
 its network retry. A session identifier alone applies to the whole conversation.

@@ -42,7 +42,7 @@ module Legion
         # A new lane continues this request after the last completed server
         # round. Only the assistant/tool suffix belongs in the checkpoint.
         def start_native_tool_loop
-          progress = @native_tool_progress ||= { provider: @resolved_provider, generated: [], executed: {}, round: 0, failures: 0 }
+          progress = @native_tool_progress ||= { provider: @resolved_provider, generated: [], executed: {}, calls: 0, round: 0, failures: 0 }
           input = native_dispatch_messages.filter_map do |message|
             author = message.provider || progress[:provider]
             author.to_s == @resolved_provider.to_s ? message : transferable_message(message: message)
@@ -53,7 +53,7 @@ module Legion
           # Retain completed rounds only. A partially assembled batch must
           # never supply an assistant call without its results to history.
           @generated_tool_messages = generated
-          [input + generated, progress[:round], progress[:executed]]
+          [input + trim_oversized_tool_results(generated), progress[:round], progress[:executed]]
         end
 
         def complete_native_tool_round!(messages:, results:, round:, **)
@@ -69,7 +69,11 @@ module Legion
           completed = messages.last(results.size + 1)
           completed.each { |message| progress[:generated] << [@resolved_provider, message] }
           @generated_tool_messages.concat(completed)
-          @router&.record_tool_round!(messages: completed.filter_map { |message| transferable_message(message: message) })
+          # The client, journal and retry checkpoint retain complete results.
+          # Only the provider continuation and its routing bound use previews.
+          projected = trim_oversized_tool_results(completed)
+          messages[-completed.length, completed.length] = projected
+          @router&.record_tool_round!(messages: projected.filter_map { |message| transferable_message(message: message) })
           progress[:round] = round
           failed = results.all? { |entry| entry[:result][:status] == :error }
           progress[:failures] = failed ? progress[:failures] + 1 : 0
@@ -107,6 +111,7 @@ module Legion
           log.debug "[llm][executor] action=native_tool_loop.enter max_rounds=#{max_rounds} messages=#{messages.size}"
 
           while round <= max_rounds
+            ensure_client_connected!
             @native_tool_loop_round = round
             result = dispatch_provider_request(capability: :chat, operation: :chat, messages: messages)
             return result.with(tool_calls: []) if incomplete_tool_stop?(result.stop_reason)
@@ -161,12 +166,16 @@ module Legion
                 return client_passthrough_tool_loop_result(result, client_calls, round)
               end
 
-              messages << native_assistant_tool_message(result, legion_calls)
               execute, deferred = split_tool_calls_by_cap(legion_calls, round)
+              return client_passthrough_tool_loop_result(result, client_calls, round) if execute.empty?
+
+              messages << native_assistant_tool_message(result, legion_calls)
               round_results = []
 
               batch = execute.size > 1 ? {} : nil
               execute.each do |tool_call|
+                ensure_client_connected!
+                @native_tool_progress[:calls] += 1
                 call_result = dispatch_native_tool_call(tool_call, round, batch: batch)
                 round_results << { tool_call: tool_call, result: call_result }
                 messages << native_tool_result_message(tool_call, call_result)
@@ -204,6 +213,7 @@ module Legion
           log.debug "[llm][executor] action=native_streaming_tool_loop.enter max_rounds=#{max_rounds} messages=#{messages.size}"
 
           while round <= max_rounds
+            ensure_client_connected!
             @native_tool_loop_round = round
             result = dispatch_tool_stream(messages: messages, &)
             return result.with(tool_calls: []) if incomplete_tool_stop?(result.stop_reason)
@@ -248,12 +258,16 @@ module Legion
                 return client_passthrough_tool_loop_result(result, client_calls, round)
               end
 
-              messages << native_assistant_tool_message(result, legion_calls)
               execute, deferred = split_tool_calls_by_cap(legion_calls, round)
+              return client_passthrough_tool_loop_result(result, client_calls, round) if execute.empty?
+
+              messages << native_assistant_tool_message(result, legion_calls)
               round_results = []
 
               batch = execute.size > 1 ? {} : nil
               execute.each do |tool_call|
+                ensure_client_connected!
+                @native_tool_progress[:calls] += 1
                 call_result = dispatch_native_tool_call(tool_call, round, batch: batch, &)
                 round_results << { tool_call: tool_call, result: call_result }
                 messages << native_tool_result_message(tool_call, call_result)
@@ -289,13 +303,28 @@ module Legion
         # The API namespace translator converts Responses API format to canonical;
         # the provider adapter handles the wire format internally.
 
+        # The host owns the request lifetime. Never infer a disconnect from
+        # model latency or use a probe supplied in client data.
+        def ensure_client_connected!
+          return unless @client_closed&.call == true
+
+          log.info("[llm][native_tool_loop] action=client_disconnected round=#{@native_tool_progress[:round]} calls=#{@native_tool_progress[:calls]}")
+          raise Legion::LLM::PipelineError.new('Client disconnected before dispatch', step: :tool_calls)
+        end
+
+        # The checkpoint survives a lane retry. Count attempted server calls,
+        # including errors, but never deferred work or client-owned actions.
         def split_tool_calls_by_cap(tool_calls, round)
           max_per_turn = Legion::Settings[:llm][:tools][:max_calls_per_turn]
-          return [tool_calls, []] unless max_per_turn.positive? && tool_calls.size > max_per_turn
+          return [tool_calls, []] unless max_per_turn.positive?
+
+          used = @native_tool_progress[:calls]
+          remaining = [max_per_turn - used, 0].max
+          return [tool_calls, []] if tool_calls.size <= remaining
 
           log.warn "[llm][native_tool_loop] action=cap_per_turn round=#{round} " \
-                   "total=#{tool_calls.size} limit=#{max_per_turn} deferred=#{tool_calls.size - max_per_turn}"
-          [tool_calls.first(max_per_turn), tool_calls[max_per_turn..]]
+                   "requested=#{tool_calls.size} attempted=#{used} limit=#{max_per_turn} deferred=#{tool_calls.size - remaining}"
+          [tool_calls.first(remaining), tool_calls.drop(remaining)]
         end
 
         def log_native_tool_loop_result(result, round, action:)
@@ -313,7 +342,7 @@ module Legion
         def deferred_tool_call_result(tool_call)
           {
             status:      :error,
-            result:      "Tool call deferred: too many concurrent tool calls this turn. Please retry #{tool_call.name} on your next turn.",
+            result:      "Tool call deferred: the server call limit for this turn has been reached. Please retry #{tool_call.name} on your next turn.",
             duration_ms: 0
           }
         end
@@ -367,6 +396,10 @@ module Legion
         end
 
         def normalize_native_tool_choice(choice)
+          if choice.to_s.length > Legion::LLM::Types::TOOL_NAME_MAX_LENGTH
+            name = Legion::LLM::Types::ToolDefinition.sanitize_tool_name(choice)
+            return name if native_dispatch_tools.key?(name.to_sym)
+          end
           return choice if choice.is_a?(Symbol)
 
           choice.to_s

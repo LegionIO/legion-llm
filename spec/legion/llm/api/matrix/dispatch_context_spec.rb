@@ -76,6 +76,36 @@ RSpec.describe 'Canonical context and optional tools through the native endpoint
     end
 
     [false, true].each do |stream|
+      it "keeps injected turn bytes out of the preference band and inside the actual dispatch limit, stream=#{stream}" do
+        principal = { type: :human, principal_id: 'fixture-owner' }
+        stub_const('Legion::Identity::Request', Class.new)
+        allow(Legion::Identity::Request).to receive(:from_env).and_return(double(to_caller_hash: { requested_by: principal }))
+        stub_const('Legion::Gaia', Module.new)
+        allow(Legion::Gaia).to receive(:started?).and_return(true)
+        allow(Legion::Gaia).to receive(:excluded_turn?).and_return(false)
+        allow(Legion::Gaia).to receive(:observe_turn).and_return(observed: true, context_key: 'project')
+        allow(Legion::Gaia).to receive(:advisory_current?).and_return(true)
+        allow(Legion::Gaia).to receive(:observe_from_pipeline)
+        Legion::Settings[:llm][:gaia][:advisory_enabled] = true
+        note = '界' * 400
+        adjustment = { adjustment_id: 'note', field: 'context', kind: 'fact', lifetime: :turn, scope: 'project' }
+        allow(Legion::Gaia).to receive(:advise).and_return(
+          advisory_id: 'review', selected: { context_key: 'project', adjustment_ids: ['note'], adjustments: [adjustment] },
+          partner_context_items: [{ id: 'note', kind: 'fact', text: note }]
+        )
+
+        [1982, 1983].each do |size|
+          response = routed_reply(stream: stream, baseline_size: 1024, instructions: 'c' * size)
+          expect(response.status).to eq(200), response.body
+          expect(calls.last[:messages].last.text).to include('What is 2+2?', note)
+        end
+        expect(calls.map { |row| row[:instance] }).to eq(%w[small wide])
+        expect(routed_reply(stream: stream, baseline_size: 5259).status).to eq(200)
+        expect(calls.last[:instance]).to eq('wide')
+        expect(routed_reply(stream: stream, baseline_size: 5259, pin: 'small').status).to eq(400)
+        expect(calls.size).to eq(3)
+      end
+
       it "ranks by caller size while retaining server instructions, stream=#{stream}" do
         expect(routed_reply(stream: stream, baseline_size: 4465).status).to eq(200)
         expect(calls.map { |call| call[:instance] }).to eq(['small'])

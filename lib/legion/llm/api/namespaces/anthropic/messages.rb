@@ -56,6 +56,7 @@ module Legion
                        "messages=#{canonical_request.messages.size} tools=#{canonical_request.tools.size} stream=#{streaming}")
 
               executor = Legion::LLM::Inference::Executor.new(inference_request)
+              executor.client_closed = env['puma.connection_closed?'] if env['puma.connection_closed?']
               conv_id = inference_request.conversation_id
 
               if streaming

@@ -168,6 +168,7 @@ module Legion
           # exact human text. Tool rounds append to that same unmodified input.
           def gaia_turn_messages(messages:, **)
             @gaia_turn_tokens = 0
+            @gaia_turn_bytes = 0
             @gaia_replayed_count = 0
             prompt = @gaia_handoff ? @request.messages.fetch(@client_results.fetch(:prompt_index)) : @human_message
             return messages unless prompt && (@gaia_handoff || prompt.equal?(@request.messages.last))
@@ -213,6 +214,7 @@ module Legion
             content = Legion::Extensions::Llm::Canonical::ContentBlock.text(content) if content.is_a?(String)
             annotated = message.with(content: [*Array(content), block])
             accounting = Legion::LLM::Inference::ContextAccounting
+            @gaia_turn_bytes += block.text.bytesize
             @gaia_turn_tokens += accounting.estimate_text_tokens(annotated.text) - accounting.estimate_text_tokens(message.text)
             annotated
           end

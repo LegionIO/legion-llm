@@ -57,6 +57,7 @@ module Legion
                            "messages=#{canonical_request.messages.size} tools=#{canonical_request.tools.size}")
 
                   executor = Legion::LLM::Inference::Executor.new(inference_request)
+                  executor.client_closed = env['puma.connection_closed?'] if env['puma.connection_closed?']
 
                   if streaming
                     # SSOT v3 §19: select + acquire the exact lane BEFORE opening SSE

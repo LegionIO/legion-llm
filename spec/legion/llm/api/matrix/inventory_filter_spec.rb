@@ -96,12 +96,13 @@ RSpec.describe 'Tool inventory through the execution proxy', type: :request do
     let(:arguments) { {} }
     let(:entries) do
       Array.new(400) do |index|
-        { name: "sample_#{index}", description: 'x' * 320, extension: 'lex-probe', runner: 'jobs',
+        { name: "sample_#{index}", description: 'ø界🌒' * 110, extension: 'lex-probe', runner: 'jobs',
           function: "call_#{index}", deferred: true }
       end
     end
 
-    it 'retains the complete result on both sides of the continuation' do
+    it 'retains the complete result on both sides when the configured dispatch limit is disabled' do
+      Legion::Settings[:llm][:tools][:result_max_dispatch_chars] = 0
       reply = send_request(messages: false, stream: true)
       payload = tool_payload(reply: reply, messages: false, stream: true)
       catalog = Legion::JSON.load(payload)
@@ -112,9 +113,32 @@ RSpec.describe 'Tool inventory through the execution proxy', type: :request do
     end
 
     context 'when the result exceeds the remaining pinned context' do
-      let(:window) { 180_000 }
+      # Reserve room for the tool schemas, continuation instruction, preview
+      # and Messages' 128k output budget. The complete inventory cannot fit.
+      let(:window) { 200_000 }
 
-      it 'reports the execution once and ends with an error without dispatching the oversized follow-up' do
+      [false, true].product([false, true]).each do |messages, stream|
+        it "preserves the complete client result but bounds the tool continuation, Messages=#{messages}, stream=#{stream}" do
+          limit = 600
+          Legion::Settings[:llm][:tools][:result_max_dispatch_chars] = limit
+          reply = send_request(messages: messages, stream: stream)
+          payload = tool_payload(reply: reply, messages: messages, stream: stream)
+          expect(payload.bytesize).to be > window
+          catalog = Legion::JSON.load(payload)
+          expect(catalog.fetch(:settings_extensions_tools).map { |row| row[:name] }).to eq(entries.map { |entry| entry[:name] })
+          expect(catalog[:settings_extensions_tools].last[:description]).to eq(entries.last[:description])
+          expect(special).to have_received(:dispatch).once
+          expect(FakeProvider.calls.size).to eq(2)
+          call, result = FakeProvider.calls.last.fetch(:messages).last(2)
+          expect(result.tool_call_id).to eq(call.tool_calls.first.id)
+          expect(result.text).to start_with("#{payload[0, limit]}\n\n[TRUNCATED:")
+          expect(result.text).not_to include(entries.last[:name])
+          expect(result.text).to be_valid_encoding
+        end
+      end
+
+      it 'still rejects an oversized follow-up with the limit disabled' do
+        Legion::Settings[:llm][:tools][:result_max_dispatch_chars] = 0
         reply = send_request(messages: false, stream: true)
         frames = MatrixHelper.parse_sse(reply.body).map(&:last)
         expect(frames.count { |frame| frame[:type] == 'response.mcp_call.completed' }).to eq(1)

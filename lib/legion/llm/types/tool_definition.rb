@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require 'digest/sha2'
 require 'legion/extensions/llm/canonical/tool_definition'
 
 module Legion
@@ -56,7 +57,12 @@ module Legion
         def self.sanitize_tool_name(raw)
           name = raw.to_s.tr('.', '_')
           name = name.gsub(/[^a-zA-Z0-9_-]/, '')
-          name = name[0, TOOL_NAME_MAX_LENGTH] if name.length > TOOL_NAME_MAX_LENGTH
+          if name.length > TOOL_NAME_MAX_LENGTH
+            # Registry names often share the entire prefix. Keep a stable
+            # suffix for the function, independent of catalogue order.
+            suffix = Digest::SHA256.hexdigest(raw.to_s)[0, 16]
+            name = "#{name[0, TOOL_NAME_MAX_LENGTH - suffix.length - 1]}_#{suffix}"
+          end
           name.empty? ? 'tool' : name
         end
 

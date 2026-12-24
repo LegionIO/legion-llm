@@ -52,9 +52,9 @@ module Legion
         requirements_initialize(request: request, operation: operation, body_model: body_model)
 
         # Preferred ranges describe the caller's workload. Eligibility and
-        # dispatch still account for the complete system prompt on every lane.
+        # dispatch still include every system and turn addition on every lane.
         caller_system = options.fetch(:caller_system, request.system)
-        @injected_system_bytes = requirements_text_bytes(request.system) - requirements_text_bytes(caller_system)
+        @injected_context_bytes = requirements_text_bytes(request.system) - requirements_text_bytes(caller_system) + options.fetch(:injected_turn_bytes, 0)
 
         # Attempt state (absorbed from inference/routing_session.rb — D9).
         @exclusions       = []
@@ -298,7 +298,7 @@ module Legion
           routing_seed:                @routing_seed,
           routing_affinities:          [],
           affinity_strength_bps:       @affinity_strength_bps,
-          context_budget:              @dispatch_context_floor - @injected_system_bytes,
+          context_budget:              @dispatch_context_floor - @injected_context_bytes,
           preferred_context_range_for: ->(lane) { preferred_context_range_for(lane: lane) }
         )
       end

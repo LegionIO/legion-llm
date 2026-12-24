@@ -202,6 +202,22 @@ RSpec.describe Legion::LLM::Inference::Steps::HumanTurn do
     end
   end
 
+  it 'uses the same eligibility rules on the current user and on an earlier message before translation loses markers' do
+    markers = [{ sidechain: true }, { metadata: { sidechain: true } }, { phase: 'commentary' }, { phase: 'reasoning' },
+               { name: 'review-worker' }, { refusal: 'Unavailable.' }, { reasoning_content: 'internal' }, { thinking: 'internal' }]
+    markers.each do |fields|
+      [message.merge(fields), message.merge(content: [{ type: 'text', text: message[:content], **fields }])].each do |item|
+        body = { messages: [item], request_id: 'independent', conversation_id: thread_id }
+        marker = described_class.origin(body: body, current: item, env: {})
+        expect(marker).to be_empty
+        build_executor(messages: [message], metadata: marker).step_human_turn
+      end
+    end
+    expect(observations).to be_empty
+    build_executor(messages: [message.merge(sidechain: false)], body: { request_id: 'fresh' }).step_human_turn
+    expect(observations).to contain_exactly(include(content: message[:content]))
+  end
+
   it 'allows client flags to veto, including nested protected scopes and agent headers' do
     cases = [{ metadata: { payload: { private: true } } }, { metadata: { tags: ['partner:other'] } },
              { metadata: { entries: [{ quoted: true }] } }, { metadata: { access_scope: 'local' } },
@@ -386,6 +402,66 @@ RSpec.describe Legion::LLM::Inference::Steps::HumanTurn do
         observations << turn
         contexts << history.call(**limits)
         { observed: true }
+      end
+    end
+
+    context 'when GAIA explicitly requests one human candidate after restart' do
+      let(:limits) { { max_messages: 1, max_bytes: message[:content].bytesize, cold_human: true } }
+      let(:fresh) { { request_id: 'new-action' } }
+
+      it 'offers only the prior human input for scoped validation without observing the replay or returning assistant content' do
+        prior = message.merge(content: "<system-reminder>Machine note.</system-reminder>\n#{message[:content]}")
+        executor = build_executor(messages: [prior, answer, follow_up], body: fresh)
+        executor.step_human_turn
+        expect(observations).to contain_exactly(include(content: follow_up[:content], cold_human: true))
+        expect(contexts).to eq([[message]])
+        expect(contexts.first).to be_frozen
+        expect(contexts.first.first[:content]).to be_frozen
+        expect(executor.request.messages.first.text).to eq(prior[:content])
+      end
+
+      it 'preserves warm callback behavior and rejects an unproven current turn, a delta or a request over budget' do
+        replay = [message, answer, follow_up]
+        build_executor(messages: replay).step_human_turn
+        expect(observations).to be_empty
+        build_executor(messages: replay, body: fresh, history_mode: :delta).step_human_turn
+        limits[:max_bytes] -= 1
+        build_executor(messages: replay, body: fresh).step_human_turn
+        limits.merge!(max_bytes: 256, max_messages: 2)
+        build_executor(messages: replay, body: fresh).step_human_turn
+        limits.delete(:cold_human)
+        limits[:max_messages] = 1
+        build_executor(messages: replay, body: fresh).step_human_turn
+        expect(contexts).to eq([[], [], [], []])
+      end
+
+      it 'rejects raw flags, changed text and intervening tool rows even if translation removed them' do
+        mixed = [{ type: 'text', text: message[:content] }, { type: 'tool_result', tool_use_id: 'fixture', content: 'tool output' }]
+        variants = [
+          [message.merge(metadata: { private: true }), answer],
+          [message.merge(generated: true), answer],
+          [message.merge(name: 'helper'), answer],
+          [message.merge(content: 'Changed question.'), answer],
+          [message.merge(content: mixed), answer],
+          [message, { role: :tool, tool_call_id: 'fixture', content: 'Tool output.' }, answer],
+          [message, answer.merge(tool_calls: [{ id: 'fixture', name: 'lookup', arguments: {} }])]
+        ]
+        variants.each do |rows|
+          body = fresh.merge(conversation_id: thread_id, messages: rows + [follow_up])
+          marker = described_class.origin(body: body, current: follow_up, env: {})
+          build_executor(messages: [message, answer, follow_up], metadata: marker).step_human_turn
+        end
+        expect(contexts).to eq(Array.new(variants.length) { [] })
+      end
+
+      it 'never overrides a local journal or a deleted conversation' do
+        replay = [message, answer, follow_up]
+        key = journal.history_key(request: build_executor.request)
+        journal.append(key, role: :user, content: 'Existing input.')
+        build_executor(messages: replay, body: fresh).step_human_turn
+        journal.tombstone_conversation(conversation_id: key)
+        build_executor(messages: replay, body: fresh).step_human_turn
+        expect(contexts).to eq([[], []])
       end
     end
 

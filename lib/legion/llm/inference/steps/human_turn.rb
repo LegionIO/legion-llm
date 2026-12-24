@@ -20,7 +20,7 @@ module Legion
           NON_HUMAN_HEADERS = %w[HTTP_X_OPENAI_SUBAGENT HTTP_X_CLAUDE_CODE_AGENT_ID HTTP_X_CLAUDE_CODE_PARENT_AGENT_ID
                                  HTTP_X_LEGION_AGENT_ID HTTP_X_LEGION_PARENT_AGENT_ID].freeze
           EXCLUSIONS = %i[quoted forwarded document attachment attachments generated regenerated system_generated replay replayed sensitive
-                          tool_call_id tool_result tool_calls function_call background internal agent agent_id subagent parent_agent_id
+                          tool_call_id tool_result tool_calls function_call background sidechain internal agent agent_id subagent parent_agent_id
                           task_id test contains_phi contains_pii human_turn].freeze
           NESTED_FIELDS = %i[caller classification metadata client_metadata context extra].freeze
           private_constant :NON_HUMAN_HEADERS, :EXCLUSIONS, :NESTED_FIELDS
@@ -208,8 +208,11 @@ module Legion
             def prior_messages(items:, block_separator:, **)
               return unless items && items.size > 1
 
-              lambda do
-                items.reverse_each.lazy.drop(1).with_index.filter_map do |item, index|
+              lambda do |cold_human: false, **|
+                # A cold request must never search through tool or hidden
+                # rows for a plausible earlier question.
+                rows = cold_human ? items.last(3) : items
+                rows.reverse_each.lazy.drop(1).with_index.filter_map do |item, index|
                   next unless item.is_a?(Hash) && %w[user assistant].include?(item[:role].to_s)
                   next if Array(item[:tool_calls]).any?
                   next :non_answer if item[:role].to_s == 'assistant' && %w[reasoning commentary].include?(item[:phase].to_s) && item[:type].to_s == 'message'
@@ -222,11 +225,7 @@ module Legion
                   end
 
                   role = item[:role].to_sym
-                  hidden = item.values_at(:name, :refusal, :sidechain).any?
-                  hidden ||= role == :user && item.values_at(:reasoning, :reasoning_content, :thinking, :redacted_thinking).any?
-                  hidden ||= item[:phase] && item[:phase].to_s != 'final_answer'
-                  text = original_text(current: item, block_separator: block_separator, role: role) unless hidden
-                  [role, text]
+                  [role, original_text(current: item, block_separator: block_separator, role: role)]
                 end
               end.freeze
             end
@@ -234,6 +233,7 @@ module Legion
             def original_text(current:, block_separator:, role: :user, **)
               return current if current.is_a?(String)
               return unless current.is_a?(Hash) && current[:role].to_s == role.to_s
+              return if non_dialogue?(fields: current, role: role)
               return if excluded?(fields: role == :assistant ? current.except(:role) : current)
               return if current[:type] && current[:type].to_s != 'message'
 
@@ -246,10 +246,20 @@ module Legion
                 next if role == :assistant && part.is_a?(Hash) && %w[thinking redacted_thinking server_tool_use server_tool_result].include?(part[:type].to_s)
 
                 return nil unless part.is_a?(Hash) && types.include?(part[:type].to_s)
+                return nil if non_dialogue?(fields: part, role: role)
                 return nil unless part[:text].is_a?(String) && !excluded?(fields: part)
 
                 part[:text]
               end.join(block_separator)
+            end
+
+            # A translated user role alone cannot make a worker, reasoning
+            # fragment or commentary human. Use the same rule on replay.
+            def non_dialogue?(fields:, role:, **)
+              return true if fields.values_at(:name, :refusal).any?
+              return true if fields[:phase] && fields[:phase].to_s != 'final_answer'
+
+              role == :user && fields.values_at(:reasoning, :reasoning_content, :thinking, :redacted_thinking).any?
             end
 
             def excluded?(fields:, envelope: false)
@@ -351,8 +361,10 @@ module Legion
                 "exchange_id=#{exchange} occurrence=#{occurrence.first} input_bytes=#{content.bytesize} reminder_removed=#{stripped}"
             end
             @human_observation = Legion::Gaia.observe_turn(identity: identity, conversation_id: conversation, exchange_id: exchange,
-                                                           event_key: key, content: content, project: project, in_reply_to: reply) do |max_messages:, max_bytes:, **|
-              dialogue = recent_turns(origin: origin, conversation: conversation, linked: linked, max_messages: max_messages, max_bytes: max_bytes)
+                                                           event_key: key, content: content, project: project, in_reply_to: reply,
+                                                           cold_human: true) do |max_messages:, max_bytes:, cold_human: false, **|
+              dialogue = recent_turns(origin: origin, conversation: conversation, linked: linked, max_messages: max_messages,
+                                      max_bytes: max_bytes, cold_human: cold_human)
               previous = dialogue.length
               dialogue
             end
@@ -546,8 +558,9 @@ module Legion
 
           # A rendered answer can clarify a reference only alongside its
           # exact admitted user prompt. Neither becomes a new observation.
-          def recent_turns(origin:, conversation:, linked:, max_messages:, max_bytes:, **)
-            return [] unless max_messages.is_a?(Integer) && max_messages >= 2 && max_bytes.is_a?(Integer) && max_bytes.positive?
+          def recent_turns(origin:, conversation:, linked:, max_messages:, max_bytes:, cold_human: false, **)
+            return [] unless max_messages.is_a?(Integer) && max_bytes.is_a?(Integer) && max_bytes.positive?
+            return [] unless max_messages >= 2 || (cold_human == true && max_messages == 1)
             return [] if !linked.nil? && linked != conversation
             return [] unless conversation && conversation == origin.conversation && conversation == @request.conversation_id
 
@@ -555,6 +568,11 @@ module Legion
             return [] unless key.is_a?(Legion::LLM::Inference::Conversation::HistoryKey)
 
             state = Legion::LLM::Inference::Conversation.replay_state(conversation_id: key)
+            if cold_human == true
+              return [] if max_messages != 1 || state || Legion::LLM::Inference::Conversation.tombstoned?(conversation_id: key)
+
+              return cold_human_candidate(origin: origin, max_bytes: max_bytes)
+            end
             return [] unless state&.delivered_answer
             return [] if origin.reply && !state.delivered_reply?(response_id: origin.reply)
 
@@ -590,6 +608,26 @@ module Legion
             return [] if turns.empty? || Legion::LLM::Inference::Conversation.tombstoned?(conversation_id: key, item_ids: ids, snapshot: state)
 
             turns.reverse.drop_while { |row| row[:role] == :assistant }.freeze
+          end
+
+          # GAIA must independently match this single candidate against its
+          # scoped prior input. No assistant text is eligible after restart.
+          def cold_human_candidate(origin:, max_bytes:, **)
+            return [] unless @request.history_mode == :replay && origin.submission && !origin.reply && origin.history
+            return [] unless @request.messages.size >= 3
+
+            user, answer = @request.messages[-3, 2]
+            return [] unless user.role == :user && answer.role == :assistant
+            return [] if [user, answer].any? { |row| row.name || row.tool_call_id || Array(row.tool_calls).any? }
+
+            reply, input = origin.history.call(cold_human: true).first(2)
+            return [] unless reply.is_a?(Array) && reply.first == :assistant && reply.last.is_a?(String) && !reply.last.strip.empty?
+            return [] unless input.is_a?(Array) && input.first == :user && input.last.is_a?(String) && input.last == user.text
+
+            content = dialogue_text(text: input.last)
+            return [] unless content&.valid_encoding? && content.bytesize.between?(1, max_bytes) && !content.strip.empty?
+
+            [{ role: :user, content: content.dup.freeze }.freeze].freeze
           end
 
           def recent_messages(origin:, state:, **)

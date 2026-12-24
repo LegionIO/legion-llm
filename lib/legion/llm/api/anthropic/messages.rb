@@ -60,6 +60,7 @@ module Legion
               )
 
               executor = Legion::LLM::Inference::Executor.new(pipeline_request)
+              executor.client_closed = env['puma.connection_closed?'] if env['puma.connection_closed?']
               model = body[:model]
 
               if streaming

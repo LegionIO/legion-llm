@@ -217,6 +217,8 @@ RSpec.describe 'Reported provider usage across submissions', type: :request do
   it 'keeps the last submitted instance when a replacement cannot fit the tool result' do
     SsotV3SnapshotFactory.reset!
     Legion::Settings[:llm][:system_baseline] = nil
+    # Keep the full fixture larger than the available dispatch budget.
+    Legion::Settings[:llm][:tools][:result_max_dispatch_chars] = 12_000
     [['primary', 8192, 200], ['spare', 16_000, 100]].each do |instance, limit, weight|
       draft = SsotV3SnapshotFactory.offering_draft(
         model: MatrixHelper::FAKE_MODEL, tier: :direct, supported: %i[chat],
