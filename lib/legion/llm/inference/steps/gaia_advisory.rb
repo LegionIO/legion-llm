@@ -174,7 +174,12 @@ module Legion
             return messages unless prompt && (@gaia_handoff || prompt.equal?(@request.messages.last))
 
             current = @gaia_handoff ? @gaia_handoff.block : @gaia_projection&.dig(:turn_block)
-            prior = gaia_replayed_turns
+            # A singleton delta can omit the entire dialogue. Work from
+            # the retained canonical rows, never a text summary or the
+            # current question in isolation.
+            originals = @request.messages
+            originals = @stored_dialogue + originals if @verified_dialogue&.dig(:stored)
+            prior = gaia_replayed_turns(originals: originals)
             return messages unless current || prior.any?
 
             anchor = messages.rindex { |message| message.role == :user }
@@ -185,7 +190,7 @@ module Legion
               # Dispatch may trim a prefix, drop assistant or tool rows and
               # add a cache marker. Match the surviving user suffix, checking
               # the complete canonical row, never just a text or client ID.
-              inputs = @request.messages.each_index.select { |index| @request.messages[index].role == :user }
+              inputs = originals.each_index.select { |index| originals[index].role == :user }
               projected.each_index.reverse_each do |index|
                 row = messages[index]
                 next unless row.role == :user
@@ -194,7 +199,7 @@ module Legion
                 block = prior[original_index]
                 next unless block && index < anchor
 
-                original = @request.messages.fetch(original_index)
+                original = originals.fetch(original_index)
                 next unless same_gaia_input?(row: row, original: original)
 
                 projected[index] = gaia_annotated_message(message: row, block: block)
@@ -222,9 +227,9 @@ module Legion
           # Historical blocks are optional, owner-authorized and live only on
           # the original replayed user row. Never flatten one into the system
           # transcript used by delta clients or count it as a new adjustment.
-          def gaia_replayed_turns(**)
-            return {} if @incomplete_server_history
-            return {} unless @request.history_mode == :replay && @request.messages.length > 1
+          def gaia_replayed_turns(originals:, **)
+            return {} if @incomplete_server_history || originals.length < 2
+            return {} unless @request.history_mode == :replay || (@verified_dialogue && @gaia_advisory_reference)
             return {} unless Legion::Settings[:llm][:gaia][:advisory_enabled] == true
             # Optional GAIA hosts predating turn-scoped guidance cannot
             # reauthorize a past projection.
@@ -236,7 +241,7 @@ module Legion
             exchange = scope ? scope[:exchange_id] : @human_exchange_id
             return {} unless context && (scope || @human_conversation_id == @request.conversation_id)
 
-            messages = scope ? @request.messages.take(@client_results.fetch(:prompt_index) + 1) : @request.messages
+            messages = scope ? originals.take(@client_results.fetch(:prompt_index) + 1) : originals
             current = scope ? scope[:advisory_id] : @gaia_advisory_reference&.dig(:advisory_id)
             current = nil if @gaia_advisory_reference&.dig(:delivered)
             conversation = Legion::LLM::Inference::Conversation
@@ -244,7 +249,8 @@ module Legion
             # Fetch a single owner view only after an exact delivered pair
             # matches. The next submission always gets a fresh decision.
             authorized = nil
-            conversation.turn_contexts(conversation_id: key, messages: messages, history_mode: @request.history_mode) do |reference|
+            conversation.turn_contexts(conversation_id: key, messages: messages, history_mode: @request.history_mode,
+                                       verified_dialogue: @verified_dialogue) do |reference|
               next false unless reference[:identity] == owner && reference[:context_key] == context
               next false unless reference[:conversation_id] == @request.conversation_id && reference[:exchange_id] != exchange
 

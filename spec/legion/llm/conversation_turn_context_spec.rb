@@ -95,6 +95,30 @@ RSpec.describe Legion::LLM::Inference::Conversation, 'turn context' do
     expect(contexts { true }).to eq(0 => guidance.block)
   end
 
+  it 'requires an unchanged journal between the delta history read and its display' do
+    store
+    verified = { state: described_class.replay_state(conversation_id: key), stored: true }
+    options = { conversation_id: key, messages: replay, history_mode: :delta, verified_dialogue: verified }
+    expect(described_class.turn_contexts(**options) { true }).to eq(0 => guidance.block)
+    store(messages: replay, context: nil)
+    expect(described_class.turn_contexts(**options) { true }).to be_empty
+  end
+
+  it 'matches the confirmed suffix even when incremental submissions include copies of earlier answers' do
+    store
+    next_note = context_for(text: 'Second hint', fields: reference.merge(exchange_id: 'second'))
+    store(messages: replay, context: next_note, history_mode: :delta)
+    third = message(role: :user, content: 'Which report documents this decision?')
+    third_turn = [*replay, answer, third]
+    store(messages: third_turn, context: nil, history_mode: :delta)
+    verified = { state: described_class.replay_state(conversation_id: key), stored: false }
+    options = { conversation_id: key, history_mode: :delta, verified_dialogue: verified }
+    full = [*third_turn, answer, follow_up]
+    notes = described_class.turn_contexts(messages: full, **options) { true }
+    expect(notes).to eq(0 => guidance.block, 2 => next_note.block)
+    expect(described_class.turn_contexts(messages: replay, **options) { true }).to be_empty
+  end
+
   it 'keeps repeated prompts distinct and does not promote a continuation into a user turn' do
     store
     repeated = [prompt, answer, prompt]

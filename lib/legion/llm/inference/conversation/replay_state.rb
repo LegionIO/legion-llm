@@ -193,15 +193,17 @@ module Legion
               binding[:submission] = entry[:submission].dup.freeze if entry[:submission]
               binding[:client_prompt_id] = entry[:client_prompt_id].dup.freeze if entry[:client_prompt_id]
               binding[:delivered_answer_id] = entry[:delivered_answer_id].dup.freeze if entry[:origin] == :input && entry[:delivered_answer_id]
-              binding[:delivered_prompt_id] = entry[:delivered_prompt_id].dup.freeze if entry[:origin] == :generated && entry[:delivered_prompt_id]
-              if binding[:delivered_prompt_id] && entry[:server_start_id]
-                binding[:server_start_id] = entry[:server_start_id].dup.freeze
-                @has_server_replies = true
-              end
-              if binding[:delivered_prompt_id] && entry[:answer_bytes]
-                binding[:answer_bytes] = entry[:answer_bytes]
-                binding[:displayed_signature] = entry[:displayed_signature].dup.freeze if entry[:displayed_signature]
-                binding[:progress_signature] = entry[:progress_signature].dup.freeze if entry[:progress_signature]
+              if entry[:origin] == :generated && entry[:delivered_prompt_id]
+                %i[delivered_prompt_id response_digest server_start_id].each do |field|
+                  binding[field] = entry[field].dup.freeze if entry[field]
+                end
+                @has_server_replies = true if binding[:server_start_id]
+                if entry[:answer_bytes]
+                  binding[:answer_bytes] = entry[:answer_bytes]
+                  %i[displayed_signature progress_signature].each do |field|
+                    binding[field] = entry[field].dup.freeze if entry[field]
+                  end
+                end
               end
               if entry[:rendered_signature] && entry[:origin] == :generated
                 binding[:rendered_signature] = entry[:rendered_signature].dup.freeze
@@ -261,16 +263,63 @@ module Legion
 
           # A trimmed replay can align a repeated question to its first
           # occurrence. Only the delivered answer identifies the right one.
-          def replayed_prompts(messages:, **)
+          def replayed_prompts(messages:, delta: nil, **)
+            return {} if delta && !delta_parent?(delta: delta)
+
             signatures = messages.map { |message| self.class.signature(message: message) }
-            confirmed_exchanges(messages: messages, signatures: signatures).each_with_object({}) do |(id, (index, reply_index)), result|
+            positions = delivered_suffix_positions(signatures: signatures, retry_submission: delta[:retry_submission]) if delta && !delta[:stored]
+            pairs = confirmed_exchanges(messages: messages, signatures: signatures, reply_positions: positions)
+            pairs.each_with_object({}) do |(id, (index, reply_index)), result|
               answer = binding_for(message_id: binding_for(message_id: id)[:delivered_answer_id])
               result[id] = index if matching_server_turn?(messages: messages, answer: answer, reply_index: reply_index, signatures: signatures)
             end
           end
 
-          def confirmed_exchanges(messages:, signatures:, **)
-            aligned = align(signatures: signatures, messages: messages).to_h
+          # Only an authenticated retry may look behind the attempts for
+          # its own submission. A failed write has no confirmed binding.
+          # Retain only a digest of the wire ID on the confirmed binding.
+          def delta_parent?(delta:, **)
+            submission = delta[:retry_submission]
+            parent = delivered_answer
+            if submission && latest_pair&.last&.dig(:submission) == submission
+              parent = entries.reverse_each.find do |entry|
+                entry[:delivered_prompt_id] && entry[:submission] != submission && active_answer(entry: entry).equal?(entry)
+              end
+            elsif submission && entries.any? { |entry| entry[:submission] == submission }
+              return false
+            end
+            return false unless parent
+
+            !delta[:parent_digest] || parent[:response_digest] == delta[:parent_digest]
+          end
+          private :delta_parent?
+
+          # An incremental client can echo the whole thread repeatedly.
+          # Input copies in the journal are not generated answers. Match
+          # plain pairs backwards against consecutive confirmed deliveries,
+          # then apply the same ambiguity and tool checks as a full replay.
+          def delivered_suffix_positions(signatures:, retry_submission:, **)
+            index = signatures.length
+            return {} if index.odd?
+
+            positions = {}
+            entries.reverse_each do |answer|
+              break if index.zero?
+              next unless answer[:delivered_prompt_id] && active_answer(entry: answer).equal?(answer)
+              next if retry_submission && answer[:submission] == retry_submission
+
+              prompt = binding_for(message_id: answer[:delivered_prompt_id])
+              return {} unless prompt[:signature] == signatures[index - 2] && answer[:signature] == signatures[index - 1]
+
+              positions[index - 1] = position_for(message_id: answer[:message_id])
+              index -= 2
+            end
+            index.zero? ? positions : {}
+          end
+          private :delivered_suffix_positions
+
+          def confirmed_exchanges(messages:, signatures:, reply_positions: nil, **)
+            aligned = reply_positions || align(signatures: signatures, messages: messages).to_h
             answers = {}
             prompt = nil
             messages.each_with_index do |message, index|
@@ -624,6 +673,7 @@ module Legion
           # shares both frozen indexes and every untouched entry.
           def bind_delivery(answer:, prompt_id:, response_digest:, answer_bytes:, displayed_signature:, progress_signature:, **)
             delivered = answer.merge(delivered_prompt_id: prompt_id.dup.freeze)
+            delivered[:response_digest] = response_digest.dup.freeze if response_digest
             delivered[:progress_signature] = progress_signature.dup.freeze if progress_signature
             # A narrated stream can confirm its visible suffix for dialogue
             # without admitting a new signature into replay reconciliation.
@@ -642,7 +692,7 @@ module Legion
             updated[@by_id.fetch(answer.fetch(:message_id))] = delivered
             @entries = updated.freeze
             @latest_pair = [binding_for(message_id: latest_pair.first[:message_id]), delivered].freeze if latest_pair
-            @response_digest = response_digest&.dup&.freeze
+            @response_digest = delivered[:response_digest]
             freeze
           end
 

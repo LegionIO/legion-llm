@@ -511,18 +511,20 @@ RSpec.describe Legion::LLM::Inference::Executor, 'GAIA provider handoff', :ssot_
       let(:question) { { role: 'user', content: 'How do we confirm that?' } }
       let(:replay) { [terminal, { role: 'assistant', content: 'A visible answer.' }, question] }
 
-      def message_request(messages:, id:, history_mode: :replay, **)
-        body = { request_id: id, conversation_id: thread, messages: messages }
+      def message_request(messages:, id:, history_mode: :replay, previous: nil, **)
+        body = { request_id: id, conversation_id: thread, messages: messages, previous_response_id: previous }.compact
         admission = Legion::LLM::Inference::Steps::HumanTurn.origin(body: body, env: {}, current: messages.last)
+        admission[:external_refs] = { previous_response: previous } if previous
         Legion::LLM::Inference::Request.build(messages: messages, conversation_id: thread, history_mode: history_mode, system: 'Caller system.',
                                               caller: caller_data, metadata: admission, tokens: { max: 64 }, tools: [], tool_choice: { mode: :none })
       end
 
-      def deliver_answer(run:, **)
+      def deliver_answer(run:, response_id: nil, **)
         answer = run.call.message.fetch(:content)
         target = run.rendered_reply_target(plain: true)
         signature = Legion::LLM::Inference::Conversation::ReplayState.legacy_signature(attributes: { role: :assistant, content: answer })
-        Legion::LLM::Inference::Conversation.record_rendered_reply(**target, answer_digest: signature)
+        digest = Digest::SHA256.hexdigest(response_id) if response_id
+        Legion::LLM::Inference::Conversation.record_rendered_reply(**target, answer_digest: signature, response_digest: digest)
       end
 
       before do
@@ -530,7 +532,7 @@ RSpec.describe Legion::LLM::Inference::Executor, 'GAIA provider handoff', :ssot_
         allow(Legion::Gaia).to receive(:advisory_current?).with(advisory_id: 'advice-a', identity: 'person-a', conversation_id: thread,
                                                                 exchange_id: 'first', context_key: 'project-a').and_return(true)
         allow(authority).to receive(:turn_contexts).and_return(approved)
-        deliver_answer(run: executor)
+        deliver_answer(run: executor, response_id: 'reply-first')
         allow(Legion::Gaia).to receive(:advise).and_return({})
       end
 
@@ -607,6 +609,76 @@ RSpec.describe Legion::LLM::Inference::Executor, 'GAIA provider handoff', :ssot_
         expect(provider_messages.last.last.content).to eq(question[:content])
         expect(later.delivery_receipt).to be_nil
         expect(authority).not_to have_received(:turn_contexts)
+      end
+
+      context 'when GAIA also authorizes the current delta' do
+        let(:active) do
+          profile = selected[:adjustments].first.merge(adjustment_id: 'profile-b')
+          { context_key: 'project-a', adjustment_ids: ['profile-b'], adjustments: [profile] }
+        end
+
+        before do
+          allow(Legion::Gaia).to receive(:response_conversation).and_return(thread)
+          allow(Legion::Gaia).to receive(:advise).and_return(advice.slice(:system_prompt).merge(advisory_id: 'advice-b', selected: active))
+          allow(Legion::Gaia).to receive(:advisory_current?).with(
+            advisory_id: 'advice-b', identity: 'person-a', conversation_id: thread, exchange_id: 'second', context_key: 'project-a'
+          ).and_return(true)
+        end
+
+        %i[stored echoed].product([nil, 'reply-first'], [false, true]).each do |prefix, previous, interrupted|
+          it "retains only the #{prefix} predecessor through retries with parent #{previous.inspect} and interruption #{interrupted}" do
+            input = prefix == :stored ? [question] : replay
+            delta = message_request(messages: input, id: 'second', history_mode: :delta, previous: previous)
+            later = described_class.new(delta)
+            deliver_answer(run: later, response_id: 'reply-second')
+            sent = provider_messages.last
+            expect(sent.first.text).to eq(provider_messages.first.first.text)
+            expect(sent.map(&:role)).to eq(%i[system user assistant user])
+            expect(sent[1].content).to eq(provider_messages.first.last.content)
+            expect(sent.last.content).to eq(question[:content])
+            expect(later.delivery_receipt.dig(:applied, :adjustment_ids)).to eq(['profile-b'])
+            expect(later.request.history_mode).to eq(:delta)
+            key = Legion::LLM::Inference::Conversation.history_key(request: later.request)
+            expect(Legion::LLM::Inference::Conversation.raw_messages(key).inspect).not_to include('Lead with the highest risk.')
+            expect(authority).to have_received(:turn_contexts).with(
+              identity: 'person-a', context_key: 'project-a', conversation_id: thread, current_advisory_id: 'advice-b'
+            ).twice
+
+            observation.replace(reason: :duplicate, same_turn: true, context_key: 'project-a')
+            active[:delivered] = true
+            allow(Legion::Gaia).to receive(:advisory_current?).with(hash_including(delivered: true)).and_return(true)
+            3.times do |index|
+              repeated = described_class.new(delta)
+              interrupted && index == 1 ? repeated.call : deliver_answer(run: repeated, response_id: 'reply-second')
+              expect(provider_messages.last.map(&:text)).to eq(sent.map(&:text))
+              expect(repeated.delivery_receipt).to be_nil
+            end
+            expect(Legion::Gaia).to have_received(:observe_from_pipeline).twice
+            wrong = message_request(messages: input, id: 'second', history_mode: :delta, previous: 'reply-second')
+            described_class.new(wrong).call
+            expect(provider_messages.last.map(&:text).join).not_to include('Lead with the highest risk.')
+          end
+        end
+
+        %i[edited doubled].each do |variant|
+          it "never associates a note with an #{variant} delta prefix" do
+            input = variant == :edited ? [terminal, replay[1].merge(content: 'Edited.'), question] : replay.take(2) + replay
+            later = described_class.new(message_request(messages: input, id: 'second', history_mode: :delta))
+            later.call
+            expect(provider_messages.last.map(&:text).join).not_to include('Lead with the highest risk.')
+            expect(authority).not_to have_received(:turn_contexts)
+          end
+        end
+
+        it 'drops restored notes after a withdrawal between preflight and dispatch' do
+          request = message_request(messages: [question], id: 'second', history_mode: :delta)
+          later = described_class.new(request.with(stream: true))
+          later.stream_preflight!
+          expect(authority).to have_received(:turn_contexts).once
+          allow(authority).to receive(:turn_contexts).and_return({})
+          later.call_stream { |_chunk| nil }
+          expect(provider_messages.last.select { |row| row.role == :user }.map(&:content)).to eq([terminal[:content], question[:content]])
+        end
       end
 
       it 'keeps a cache-marked earlier user occurrence separate from a repeated current question' do

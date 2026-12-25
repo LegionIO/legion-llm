@@ -457,6 +457,7 @@ module Legion
           end
           record_history_archive(accounting: projection[:archive]) if projection[:archive]
           state = Legion::LLM::Inference::Conversation.replay_state(conversation_id: conv_id) if conv_id.is_a?(Legion::LLM::Inference::Conversation::HistoryKey)
+          @delta_snapshot = state if @request.history_mode == :delta && @turn_origin
           restore_delivered_tools(state: state, history: projection[:messages])
           history = reject_client_resent_history(projection[:messages], state: state)
           @enrichments['context:conversation_history'] = projected_history_results(history: history)

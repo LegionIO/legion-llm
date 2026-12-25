@@ -404,6 +404,7 @@ module Legion
             @human_message = message
             @human_advisory_message = message.with(content: content) if stripped
             @human_project = project
+            @verified_dialogue = verified_delta_dialogue(origin:, conversation:, linked:) if @request.history_mode == :delta
             @human_plain_text = origin.plain_text && @request.response_format.is_a?(Hash) && @request.response_format[:type].to_s == 'text'
           rescue IOError, SystemCallError => e
             reason = :io_error
@@ -680,6 +681,36 @@ module Legion
             return [] unless content&.valid_encoding? && content.bytesize.between?(1, max_bytes) && !content.strip.empty?
 
             [{ role: :user, content: content.dup.freeze }.freeze].freeze
+          end
+
+          # A delta can restore the local transcript or include an exact
+          # copy of it. Only the display projection can use this evidence.
+          # The journal still ingests deltas according to the caller's mode.
+          def verified_delta_dialogue(origin:, conversation:, linked:, **)
+            return unless conversation && conversation == origin.conversation && conversation == @request.conversation_id
+            return if linked && linked != conversation
+
+            return unless @delta_snapshot
+
+            stored = @request.messages.one?
+            rows = stored ? @stored_dialogue : @request.messages[...-1]
+            return unless rows&.any? && rows.size.even? && rows.each_with_index.all? do |row, index|
+              row.role == (index.even? ? :user : :assistant) && !row.name && !row.tool_call_id && Array(row.tool_calls).empty?
+            end
+            return unless stored == origin.history.nil?
+
+            # Preserve the raw provenance check even if translation removed
+            # a commentary phase, a worker tag or a non-message item.
+            unless stored
+              submitted = origin.history.call.take(rows.length + 1).to_a
+              return unless submitted.length == rows.length && rows.reverse_each.zip(submitted).all? do |row, raw|
+                raw.is_a?(Array) && raw.first == row.role && raw.last.is_a?(String) && raw.last == row.text
+              end
+            end
+
+            retry_id = @history_submission if @human_observation[:same_turn] == true
+            parent = Digest::SHA256.hexdigest(origin.reply).freeze if origin.reply
+            { state: @delta_snapshot, stored: stored, retry_submission: retry_id, parent_digest: parent }.freeze
           end
 
           def recent_messages(origin:, state:, **)

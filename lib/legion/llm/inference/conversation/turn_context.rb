@@ -62,15 +62,21 @@ module Legion
 
         class << self
           # Replay only exact earlier input occurrences from this caller's
-          # journal. A delta has no replay prefix, even when its text repeats.
-          def turn_contexts(conversation_id:, messages:, history_mode:, **)
-            return {} unless conversation_id.is_a?(Legion::LLM::Inference::Conversation::HistoryKey) && history_mode == :replay && block_given?
+          # journal. A delta also requires the exact journal that validated
+          # its restored or echoed dialogue on this request.
+          def turn_contexts(conversation_id:, messages:, history_mode:, verified_dialogue: nil, **)
+            return {} unless conversation_id.is_a?(Legion::LLM::Inference::Conversation::HistoryKey) && block_given?
+            return {} unless history_mode == :replay || (history_mode == :delta && verified_dialogue.is_a?(Hash))
             return {} if messages.size < 2
 
             state, known = turn_context_snapshot(conversation_id: conversation_id)
             return {} unless known&.any?
+            return {} if verified_dialogue && !verified_dialogue[:state].equal?(state)
 
-            matched = state.replayed_prompts(messages: messages).select do |id, _|
+            # A supplied transcript must be the complete suffix of live
+            # deliveries. A restored prefix already passed local curation.
+            replayed = state.replayed_prompts(messages: verified_dialogue ? messages[...-1] : messages, delta: verified_dialogue)
+            matched = replayed.select do |id, _|
               known[id]&.answer_id && known[id].answer_id == state.binding_for(message_id: id)[:delivered_answer_id]
             end
             return {} if matched.empty?

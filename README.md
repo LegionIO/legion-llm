@@ -923,7 +923,12 @@ receive a new rollback instruction.
 
 The proxy binds that block to the original prompt and a verified delivery.
 On a full replay, a still-authorized note can appear at the same historical
-position. It receives no second credit. A pending client tool handoff must
+position. A delta with a current scoped GAIA selection can retain a note
+on a plain question and answer restored from local history. An echoed
+transcript must match the latest confirmed exchanges in order. A retry
+rechecks the original parent and skips its own earlier attempts. These notes
+affect only the messages sent to the provider. Delta ingestion is unchanged,
+and replay earns no second credit. A pending client tool handoff must
 match the corresponding request, tool calls and results before it can
 continue the original work. A suggested check for the current answer can
 remain on the original user block through these pending rounds. It expires

@@ -1,5 +1,10 @@
 # Legion LLM Changelog
 
+## [0.16.106] - 2026-12-24
+
+### Fixed
+- Keep approved GAIA notes on the original question when a delta restores an intact exchange or echoes confirmed replies. Count them in the routing budget and recheck permission at dispatch. Keep the original parent across repeated and interrupted replies without a second delivery credit.
+
 ## [0.16.105] - 2026-12-24
 
 ### Fixed

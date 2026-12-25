@@ -86,8 +86,8 @@ module Legion
               system: @request.system, enrichments: system_enrichments, gaia_prompt: @gaia_projection&.dig(:content) || @gaia_handoff&.profile
             )
             @gaia_injected_system = @cached_injected_system if @gaia_projection
-            messages = @human_identity || @gaia_handoff ? gaia_turn_messages(messages: @request.messages) : @request.messages
-            messages = @stored_dialogue + messages if @stored_dialogue&.any?
+            messages = @stored_dialogue&.any? ? @stored_dialogue + @request.messages : @request.messages
+            messages = gaia_turn_messages(messages: messages) if @human_identity || @gaia_handoff
             # A full client replay already trims older tool results at
             # dispatch. Select a lane for the same canonical projection.
             messages = trim_oversized_tool_results_pure(messages) if messages.any? { |row| tool_result_message?(row) }
