@@ -118,9 +118,18 @@ module Legion
             provider: kwargs[:provider],
             model:    kwargs[:model]
           }
+          routing.merge!(kwargs.slice(:instance, :instance_id, :provider_instance, :maximum_attempts).compact)
+          routing[:tier] = kwargs[:tier] if kwargs[:tier] && kwargs[:tier].to_s != 'auto'
+          generation = (kwargs[:generation] || {}).merge(
+            kwargs.slice(:temperature, :top_p, :top_k, :seed, :frequency_penalty, :presence_penalty).compact
+          )
+          tokens = kwargs[:tokens] || {}
+          tokens = tokens.merge(max: kwargs[:max_tokens]) unless kwargs[:max_tokens].nil?
+          format = kwargs[:schema] ? { type: :json_schema, schema: kwargs[:schema] } : kwargs[:response_format]
 
           extra = kwargs.except(
             :message, :messages, :model, :provider, :system,
+            :temperature, :top_p, :top_k, :seed, :frequency_penalty, :presence_penalty, :max_tokens, :schema,
             :tools, :tool_choice, :stream, :caller, :classification, :billing,
             :agent, :test, :tracing, :priority, :conversation_id, :history_mode,
             :request_id, :id, :generation, :thinking, :response_format,
@@ -136,13 +145,13 @@ module Legion
             tools:            kwargs.key?(:tools) ? kwargs[:tools] : nil,
             tool_choice:      kwargs[:tool_choice] || { mode: :auto },
             stream:           kwargs.fetch(:stream, false),
-            generation:       kwargs[:generation] || {},
+            generation:       generation,
             thinking:         kwargs[:thinking],
-            response_format:  kwargs[:response_format] || { type: :text },
+            response_format:  format || { type: :text },
             context_strategy: kwargs.fetch(:context_strategy, :auto),
             cache:            kwargs[:cache] || { strategy: :default, cacheable: true },
             fork:             kwargs[:fork],
-            tokens:           kwargs[:tokens],
+            tokens:           tokens,
             stop:             kwargs[:stop] || { sequences: [] },
             modality:         kwargs[:modality],
             hooks:            kwargs[:hooks],
@@ -192,7 +201,7 @@ module Legion
           instance = routing[:instance] || routing[:instance_id] || routing[:provider_instance]
           Legion::LLM::Routing::HeaderConstraints.from_internal(
             provider: routing[:provider], instance_id: instance, model: routing[:model],
-            tier: routing[:tier], maximum_attempts: nil, settings_snapshot: settings_snapshot
+            tier: routing[:tier], maximum_attempts: routing[:maximum_attempts], settings_snapshot: settings_snapshot
           )
         end
 
