@@ -92,7 +92,7 @@ RSpec.describe Legion::LLM::Inference::Steps::PostResponse do
           audit_event = { caller: service, response_content: 'answer' }
           allow(Legion::LLM::Inference::AuditPublisher).to receive(:publish).and_return(event: audit_event, status: status)
           observer = Legion::Gaia::AuditObserver.instance
-          expect(observer).to receive(:process_event).with(audit_event)
+          expect(observer).to receive(:process_event).with(event: audit_event)
           step = klass.new(request.with(caller: service))
 
           step.step_post_response

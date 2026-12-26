@@ -44,7 +44,7 @@ RSpec.describe Legion::LLM::Inference::Steps::GaiaAdvisory do
         stub_gaia(advisory: { valence: [0.8] })
 
         bond_registry = Module.new
-        allow(bond_registry).to receive(:partner?).with('agent:alpha').and_return(true)
+        allow(bond_registry).to receive(:partner?).with(identity: 'agent:alpha').and_return(true)
         stub_const('Legion::Gaia::BondRegistry', bond_registry)
       end
 
@@ -78,7 +78,7 @@ RSpec.describe Legion::LLM::Inference::Steps::GaiaAdvisory do
         stub_gaia(advisory: { valence: [0.5] })
 
         bond_registry = Module.new
-        allow(bond_registry).to receive(:partner?).with('agent:alpha').and_return(false)
+        allow(bond_registry).to receive(:partner?).with(identity: 'agent:alpha').and_return(false)
         stub_const('Legion::Gaia::BondRegistry', bond_registry)
       end
 
