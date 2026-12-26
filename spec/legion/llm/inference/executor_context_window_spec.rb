@@ -24,9 +24,22 @@ RSpec.describe Legion::LLM::Inference::Executor, 'context window enforcement' do
     expect(executor.send(:history_dedup_key, row, pending: {})).to eq(%w[assistant check])
   end
 
-  it 'warns about incomplete tool JSON and preserves plain-text handling' do
-    expect(executor).to receive(:handle_exception).with(an_instance_of(Legion::JSON::ParseError), level: :warn, operation: :parse_tool_result)
-    expect(executor.send(:structured_tool_result?, content: '{"count":')).to be(false)
+  it 'debug-logs incomplete tool JSON without payload leakage and deduplicates it' do
+    state = described_class::ContextWindow::TOOL_RESULT_PROBE_LOG_STATE
+    state[:mutex].synchronize { state[:last_logged_at] = 0 }
+    logger = double('logger')
+    debug_messages = []
+    allow(executor).to receive(:log).and_return(logger)
+    allow(logger).to receive(:debug) { |message| debug_messages << message }
+    expect(executor).not_to receive(:handle_exception)
+
+    content = '[extensions-agentic/lex-mind-grow]'
+    expect(executor.send(:structured_tool_result?, content: content)).to be(false)
+    expect(executor.send(:structured_tool_result?, content: content)).to be(false)
+
+    expect(debug_messages.length).to eq(1)
+    expect(debug_messages.first).to include('action=parse_tool_result_probe_failed')
+    expect(debug_messages.first).not_to include('extensions-agentic/lex-mind-grow')
   end
 
   describe '#enforce_context_window' do
