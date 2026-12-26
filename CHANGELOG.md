@@ -1,6 +1,10 @@
 # Legion LLM Changelog
 
-## [0.16.109] - 2026-12-25
+## [0.16.110] - 2026-12-25
+
+### Fixed
+- Preserve flat token limits, provider instances and attempt limits through Ruby chat request normalization.
+
 
 ### Fixed
 - Forward chat generation and routing controls through the Ruby helper's canonical one-shot request.
