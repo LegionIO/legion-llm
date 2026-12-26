@@ -1042,7 +1042,7 @@ module Legion
             audits.each_with_index do |audit, position|
               event = {
                 **references,
-                tool_name:       audit[:tc_name],
+                tool_name:      audit[:tc_name],
                 tool_call:      {
                   id:          audit[:tc_id],
                   index:       position + 1,
@@ -1054,11 +1054,11 @@ module Legion
                   finished_at: audit[:finished_at]
                 }.compact,
                 result:         audit[:result_str]&.[](0, result_limit),
-                caller:          caller_data,
-                classification:  classification,
-                tracing:         tracing,
-                timestamp:       audit[:finished_at] || audit[:started_at],
-                request_type:    'tool'
+                caller:         caller_data,
+                classification: classification,
+                tracing:        tracing,
+                timestamp:      audit[:finished_at] || audit[:started_at],
+                request_type:   'tool'
               }.compact
               Legion::LLM::Audit.emit_tools(event)
             rescue StandardError => e
