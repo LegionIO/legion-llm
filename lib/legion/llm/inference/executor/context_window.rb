@@ -9,6 +9,12 @@ module Legion
         # context-window-aware compaction. Operates on the messages argument; reads
         # @request.id for log lines and @resolved_offering_metadata via resolved_context_window.
         module ContextWindow
+          # Shared dedupe state for the expected structured-tool-result probe
+          # failure so a probe storm across requests logs once per interval
+          # instead of once per request.
+          TOOL_RESULT_PROBE_LOG_INTERVAL_SECONDS = 60
+          TOOL_RESULT_PROBE_LOG_STATE = { mutex: ::Mutex.new, last_logged_at: 0 } # rubocop:disable Style/MutableConstant
+
           def native_dispatch_messages
             input = @stored_dialogue&.any? ? @stored_dialogue + @request.messages : @request.messages
             messages = apply_conversation_breakpoint(input)
@@ -565,9 +571,27 @@ module Legion
             value = Legion::JSON.parse(content, symbolize_names: false)
             value.is_a?(Hash) || value.is_a?(Array)
           rescue Legion::JSON::ParseError => e
-            handle_exception(e, level: :warn, operation: :parse_tool_result)
+            log_tool_result_probe_failure(error: e, content: content)
             false
           end
+
+          # A tool result that starts with [ or { is not guaranteed to be JSON, so a
+          # failed probe is an expected outcome. Log once per interval with only the
+          # error class and result size; the payload may contain filesystem paths
+          # and environment state and must not be logged.
+          def log_tool_result_probe_failure(error:, content:, **)
+            now = Time.now.to_i
+            state = TOOL_RESULT_PROBE_LOG_STATE
+            due = state[:mutex].synchronize do
+              interval_elapsed = now - state[:last_logged_at] >= TOOL_RESULT_PROBE_LOG_INTERVAL_SECONDS
+              state[:last_logged_at] = now if interval_elapsed
+              interval_elapsed
+            end
+            return unless due
+
+            log.debug "[llm][executor] action=parse_tool_result_probe_failed error=#{error.class.name} length=#{content.length}"
+          end
+          private :log_tool_result_probe_failure
 
           # A partial object could look authoritative after fields are dropped.
           # Send labelled excerpts as a JSON string instead. Measure the encoded

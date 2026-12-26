@@ -1,5 +1,10 @@
 # Legion LLM Changelog
 
+## [0.16.108] - 2026-12-26
+
+### Fixed
+- Demote expected structured-tool-result probe failures to a deduplicated debug message without payload or filesystem-path leakage.
+
 ## [0.16.107] - 2026-12-25
 
 ### Added
