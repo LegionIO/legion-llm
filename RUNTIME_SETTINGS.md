@@ -13,6 +13,8 @@ snapshot rather than rereading global configuration.
 | Settings group | Policy and units |
 | --- | --- |
 | `max_output_tokens` | Default output allowance of 64,000 tokens when the client omits a limit. Explicit client limits and operator overrides retain precedence. |
+| `budget.session_max_tokens` / `budget.session_warn_tokens` | Process-wide aggregate token thresholds. `nil` disables each threshold. |
+| `budget.session_exempt_instances` | Optional exact `{ provider:, instance_id: }` pairs that bypass only the session aggregate gate. Keep this list limited to approved local instances; it does not alter daily or paid-provider accounting. |
 | `daemon` | Health cache TTL and health/open/read/inference timeouts, in seconds. Per-call timeout wins. The daemon URL retains its existing cached-until-reset behavior. |
 | `context_curation` | Context target in tokens, recent-turn counts, exchange window in messages, result/preview/distillation/scan budgets in characters, command tail in lines. Existing archival policy is unchanged. |
 | `compressor` | Summary threshold in estimated tokens, input clipping multiplier in characters per token, summary budget ratio, dedup window in messages and minimum content in characters. These retain their existing compression-input meaning; generation uses the normal inference output budget. |

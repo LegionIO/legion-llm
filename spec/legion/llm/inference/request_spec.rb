@@ -157,6 +157,18 @@ RSpec.describe Legion::LLM::Inference::Request do
       expect(req.id).to eq('req_api_123')
       expect(req.extra).not_to have_key(:request_id)
     end
+
+    it 'maps flat generation and routing controls into the canonical request' do
+      request = described_class.from_chat_args(
+        message: 'hello', max_tokens: 65_536, provider: :vllm, instance: 'helios-0001', maximum_attempts: 2
+      )
+
+      expect(request.tokens).to include(max: 65_536)
+      expect(request.routing).to include(provider: :vllm, instance: 'helios-0001', maximum_attempts: 2)
+      expect(request.trusted_constraints.provider).to eq('vllm')
+      expect(request.trusted_constraints.instance_id).to eq('helios-0001')
+      expect(request.trusted_constraints.maximum_attempts).to eq(2)
+    end
   end
 
   %i[build from_chat_args].each do |entrypoint|

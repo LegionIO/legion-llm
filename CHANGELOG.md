@@ -1,5 +1,13 @@
 # Legion LLM Changelog
 
+## [0.16.107] - 2026-12-25
+
+### Added
+- Allow approved exact local provider instances to bypass the process-wide session token gate without changing paid-provider or daily limits.
+
+### Fixed
+- Replace the vulnerable `pdf-reader` runtime dependency with bounded Poppler `pdftotext` extraction for native PDF file reads.
+
 ## [0.16.106] - 2026-12-24
 
 ### Fixed

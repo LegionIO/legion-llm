@@ -3,7 +3,7 @@
 require 'securerandom'
 require 'open3'
 require 'time'
-require 'pdf-reader'
+require 'legion/llm/tools/special'
 require 'legion/cache/helper'
 require 'legion/logging/helper'
 require 'legion/llm/api/translators/openai_response'
@@ -156,13 +156,16 @@ module Legion
           end
 
           def read_pdf_text(path)
-            reader = ::PDF::Reader.new(path)
-            text = reader.pages.map(&:text).join("\n\n").strip
+            output, status = Legion::LLM::Tools::Special.run_process(
+              'pdftotext', ['-enc', 'UTF-8', '-nopgbrk', ::File.expand_path(path), '-']
+            )
+            raise IOError, "pdftotext exited #{status.exitstatus}: #{output.strip}" unless status.success?
+
+            text = output.to_s.dup.force_encoding('UTF-8').strip
             text.empty? ? 'PDF contained no extractable text.' : text
-          rescue LoadError => e
-            missing = e.respond_to?(:path) && e.path ? e.path : 'pdf-reader'
-            handle_exception(e, level: :warn, handled: true, operation: 'llm.api.client_tool.pdf_extract', missing: missing)
-            'PDF text extraction unavailable: missing pdf-reader gem.'
+          rescue Errno::ENOENT => e
+            handle_exception(e, level: :warn, handled: true, operation: 'llm.api.client_tool.pdf_extract', path: path)
+            'PDF text extraction unavailable: install Poppler (pdftotext) on the host.'
           rescue StandardError => e
             handle_exception(e, level: :warn, handled: true, operation: 'llm.api.client_tool.pdf_extract', path: path)
             "PDF text extraction failed: #{e.message}"

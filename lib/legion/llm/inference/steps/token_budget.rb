@@ -18,7 +18,7 @@ module Legion
                                                      session_total: session_total, session_limit: session_limit || 'none')
 
             check_input_cap(max_input) if max_input&.positive?
-            check_session_budget
+            check_session_budget unless session_budget_exempt?
             log_step_debug(:token_budget, :passed, max_input_tokens: max_input || 'none')
             @applied_signals[:envelope_keys] << 'token_budget:passed' if @applied_signals.is_a?(Hash)
           rescue Legion::LLM::TokenBudgetExceeded
@@ -29,6 +29,23 @@ module Legion
             handle_exception(e, level: :warn, operation: 'llm.pipeline.steps.token_budget')
           end
 
+          def session_budget_exempt?
+            entries = Legion::Settings.dig(:llm, :budget, :session_exempt_instances)
+            return false unless entries.is_a?(Array)
+
+            trusted = @request.trusted_constraints
+            provider = trusted&.provider
+            instance_id = trusted&.instance_id
+            return false if provider.nil? || instance_id.nil?
+
+            entries.any? do |entry|
+              next false unless entry.is_a?(Hash)
+
+              entry_provider = entry[:provider] || entry['provider']
+              entry_instance = entry[:instance_id] || entry['instance_id'] || entry[:instance] || entry['instance']
+              entry_provider.to_s == provider.to_s && entry_instance.to_s == instance_id.to_s
+            end
+          end
           private
 
           def check_input_cap(max_input)

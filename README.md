@@ -1530,7 +1530,7 @@ bundle exec rubocop -A
 | `legion-transport` (>= 1.4.31) | Encoded-payload validation and AMQP transport for fleet dispatch, metering, and audit |
 | `lex-knowledge` | Optional knowledge chunking integration when loaded |
 | `lex-llm` (>= 0.8.14) | Shared Canonical types, immutable `Routing::RequestRequirements`, Inventory/Selection contracts, canonical fleet controls, and streaming terminal preservation |
-| `pdf-reader` | PDF extraction support |
+| Poppler (`pdftotext`) | PDF text extraction support; install the host package separately |
 | `tzinfo` (>= 2.0) | IANA timezone conversion for schedule windows |
 
 Publish `lex-llm` 0.8.14 or later before releasing this version of `legion-llm`.
