@@ -46,6 +46,7 @@ module Legion
               entry_provider.to_s == provider.to_s && entry_instance.to_s == instance_id.to_s
             end
           end
+
           private
 
           def check_input_cap(max_input)
