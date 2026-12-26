@@ -1,6 +1,10 @@
 # Legion LLM Changelog
 
-## [0.16.108] - 2026-12-25
+## [0.16.109] - 2026-12-25
+
+### Fixed
+- Forward chat generation and routing controls through the Ruby helper's canonical one-shot request.
+
 
 ### Added
 - Allow approved exact local provider instances to bypass the process-wide session token gate without changing paid-provider or daily limits.
