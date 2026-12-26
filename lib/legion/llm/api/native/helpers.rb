@@ -6,6 +6,7 @@ require 'time'
 require 'legion/llm/tools/special'
 require 'legion/cache/helper'
 require 'legion/logging/helper'
+require 'legion/logging'
 require 'legion/llm/api/translators/openai_response'
 require 'legion/llm/api/client_translators/shared_extractors'
 require 'legion/llm/api/error_translator'
@@ -17,9 +18,7 @@ begin
   require 'legion/identity/request'
   require 'legion/identity/process'
 rescue LoadError => e
-  Object.new.extend(Legion::Logging::Helper).handle_exception(
-    e, level: :debug, handled: true, operation: 'llm.api.native.helpers.optional_identity_require'
-  )
+  Legion::Logging.debug("llm.api.native.helpers legion/identity not available: #{e.message}")
 end
 
 module Legion

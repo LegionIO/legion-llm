@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'legion/logging/helper'
+require 'legion/logging'
 require 'legion/llm/api/response_history'
 require 'legion/llm/types'
 require_relative '../publisher_identity'
@@ -10,9 +11,7 @@ begin
   require 'legion/identity/request'
   require 'legion/identity/process'
 rescue LoadError => e
-  Object.new.extend(Legion::Logging::Helper).handle_exception(
-    e, level: :debug, handled: true, operation: 'llm.api.shared_helpers.optional_identity_require'
-  )
+  Legion::Logging.debug("llm.api.shared_helpers legion/identity not available: #{e.message}")
 end
 
 module Legion

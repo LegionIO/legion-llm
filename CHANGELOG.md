@@ -1,5 +1,10 @@
 # Legion LLM Changelog
 
+## [0.16.110] - 2026-12-26
+
+### Fixed
+- Load logging before guarded identity requires so cold-worker rescue does not crash.
+
 ## [0.16.109] - 2026-12-26
 
 ### Fixed
