@@ -1,5 +1,10 @@
 # Legion LLM Changelog
 
+## [0.16.107] - 2026-12-25
+
+### Fixed
+- Replace the vulnerable `pdf-reader` runtime dependency with bounded Poppler `pdftotext` extraction for native PDF file reads.
+
 ## [0.16.51] - 2026-12-20
 
 ### Dependencies

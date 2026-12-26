@@ -31,19 +31,29 @@ RSpec.describe Legion::LLM::API::Native::ClientToolMethods do
       expect(host.send(:dispatch_client_tool, 'file_read', path: path)).to eq('Binary file detected, cannot read as text.')
     end
 
-    it 'extracts PDF text through pdf-reader' do
-      page = double('page', text: 'extracted text')
-      reader_class = Class.new do
-        define_method(:initialize) { |path| @path = path }
-      end
-      allow(reader_class).to receive(:new).and_return(double('reader', pages: [page]))
-      stub_const('PDF', Module.new)
-      stub_const('PDF::Reader', reader_class)
+    it 'extracts PDF text through pdftotext' do
+      allow(Legion::LLM::Tools::Special).to receive(:run_process).and_return(
+        ['extracted text', instance_double(Process::Status, success?: true, exitstatus: 0)]
+      )
 
       path = File.join(tmp_dir, 'doc.pdf')
       File.binwrite(path, '%PDF-1.7')
 
       expect(host.send(:dispatch_client_tool, 'file_read', path: path)).to eq('extracted text')
+      expect(Legion::LLM::Tools::Special).to have_received(:run_process).with(
+        'pdftotext', ['-enc', 'UTF-8', '-nopgbrk', File.expand_path(path), '-']
+      )
+    end
+
+    it 'reports missing Poppler instead of loading an in-process PDF parser' do
+      allow(Legion::LLM::Tools::Special).to receive(:run_process).and_raise(Errno::ENOENT)
+
+      path = File.join(tmp_dir, 'missing-poppler.pdf')
+      File.binwrite(path, '%PDF-1.7')
+
+      expect(host.send(:dispatch_client_tool, 'file_read', path: path)).to eq(
+        'PDF text extraction unavailable: install Poppler (pdftotext) on the host.'
+      )
     end
   end
 end

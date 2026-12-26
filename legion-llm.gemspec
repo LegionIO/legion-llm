@@ -40,7 +40,6 @@ Gem::Specification.new do |spec|
   spec.add_dependency 'legion-transport', '>= 1.4.31'
   spec.add_dependency 'lex-knowledge'
   spec.add_dependency 'lex-llm', '>= 0.8.14'
-  spec.add_dependency 'pdf-reader'
   spec.add_dependency 'sinatra-contrib', '>= 2.0'
   spec.add_dependency 'tzinfo', '>= 2.0'
 end
