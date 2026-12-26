@@ -3,7 +3,7 @@
 ## [0.16.107] - 2026-12-25
 
 ### Added
-- Allow approved exact local provider instances to bypass the process-wide session token gate without changing paid-provider or daily limits.
+- Allow approved exact local provider instances to bypass the process-wide session token gate while retaining input limits, paid-provider gates, and all usage accounting.
 
 ### Fixed
 - Replace the vulnerable `pdf-reader` runtime dependency with bounded Poppler `pdftotext` extraction for native PDF file reads.
