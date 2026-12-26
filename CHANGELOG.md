@@ -1,6 +1,11 @@
 # Legion LLM Changelog
 
 ## [0.16.108] - 2026-12-26
+## [0.16.109] - 2026-12-26
+
+### Fixed
+- Adopt keyword caller contracts for GAIA BondRegistry partner checks and AuditObserver event processing.
+
 
 ### Fixed
 - Demote expected structured-tool-result probe failures to a deduplicated debug message without payload or filesystem-path leakage.

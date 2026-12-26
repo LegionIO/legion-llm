@@ -440,7 +440,7 @@ module Legion
               log_step_debug(:gaia_advisory, :partner_context_skipped, reason: :no_identity)
               return
             end
-            unless ::Legion::Gaia::BondRegistry.partner?(identity)
+            unless ::Legion::Gaia::BondRegistry.partner?(identity: identity)
               log_step_debug(:gaia_advisory, :partner_context_skipped, reason: :not_partner)
               return
             end

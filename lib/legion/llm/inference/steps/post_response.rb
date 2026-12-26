@@ -36,7 +36,7 @@ module Legion
               log_step_debug(:post_response, :gaia_audit_observer_skipped, reason: :human_turn)
             elsif defined?(Legion::Gaia::AuditObserver) && audit_event
               log_step_debug(:post_response, :notify_gaia_audit_observer)
-              Legion::Gaia::AuditObserver.instance.process_event(audit_event)
+              Legion::Gaia::AuditObserver.instance.process_event(event: audit_event)
             else
               log_step_debug(:post_response, :gaia_audit_observer_skipped, reason: audit_event ? :observer_unavailable : :no_audit_event)
             end
