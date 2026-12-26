@@ -88,16 +88,33 @@ RSpec.describe Legion::LLM::Inference::Steps::PostResponse do
 
       %i[spooled disabled dropped].each do |status|
         it "observes the built event locally even when transport is #{status}" do
-          audit_event = { caller: { requested_by: { identity: 'user:matt' } }, response_content: 'answer' }
+          service = { requested_by: { identity: 'service:fixture', type: :service } }
+          audit_event = { caller: service, response_content: 'answer' }
           allow(Legion::LLM::Inference::AuditPublisher).to receive(:publish).and_return(event: audit_event, status: status)
           observer = Legion::Gaia::AuditObserver.instance
-          expect(observer).to receive(:process_event).with(audit_event)
-          step = klass.new(request)
+          expect(observer).to receive(:process_event).with(event: audit_event)
+          step = klass.new(request.with(caller: service))
 
           step.step_post_response
 
           expect(step.timeline.events.last[:data]).to eq(status: status)
           expect(step.warnings).to be_empty
+        end
+      end
+
+      %i[human user].each do |type|
+        it "publishes the complete #{type} event without learning a routing or tool preference from it" do
+          caller = { requested_by: { type: type, principal_id: 'person-1' } }
+          input = request.with(caller: caller)
+          event = { caller: caller, routing: { model: 'automatic' }, tools_used: [{ name: 'automatic_tool' }], response_content: 'answer' }
+          expect(Legion::LLM::Inference::AuditPublisher).to receive(:publish).with(
+            request: input, response: an_instance_of(Legion::LLM::Inference::Response)
+          ).and_return(event: event, status: :published)
+          expect(Legion::Gaia::AuditObserver.instance).not_to receive(:process_event)
+          step = klass.new(input)
+          step.step_post_response
+          expect(step.timeline.events.last[:data]).to eq(status: :published)
+          expect(event).to include(caller: caller, routing: { model: 'automatic' }, tools_used: [{ name: 'automatic_tool' }], response_content: 'answer')
         end
       end
     end

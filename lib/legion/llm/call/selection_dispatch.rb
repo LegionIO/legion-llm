@@ -48,7 +48,7 @@ module Legion
         # Argument validation and protected-key extraction (programming errors)
         # happen BEFORE handle acquisition and the provider-error rescue, so an
         # ArgumentError never becomes a normalized provider failure.
-        def self.call(attempt_context:, arguments:, dispatch_lease: nil, &block)
+        def self.call(attempt_context:, arguments:, dispatch_lease: nil, on_submit: nil, **, &block)
           raise ArgumentError, 'arguments must be a Hash' unless arguments.is_a?(Hash)
 
           selection = attempt_context.selection
@@ -75,6 +75,7 @@ module Legion
           callable = lease.callable
 
           begin
+            on_submit&.call
             value = invocation.call(callable)
             raise consumer_error if consumer_error
 

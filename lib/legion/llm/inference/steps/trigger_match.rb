@@ -14,6 +14,8 @@ module Legion
           include Steps::Logging
 
           def step_trigger_match
+            return if @request.tools_disabled?
+
             start_time = ::Time.now
 
             text = extract_recent_text

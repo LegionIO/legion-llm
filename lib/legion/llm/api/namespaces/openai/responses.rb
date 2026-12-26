@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
 require 'legion/logging/helper'
+require 'legion/llm/api/openai/reply'
+require 'legion/llm/inference/steps/human_turn'
 require 'legion/llm/token_estimation'
 require 'legion/llm/api/namespaces/helpers'
 require 'legion/llm/api/client_translators/openai_responses'
@@ -39,19 +41,19 @@ module Legion
                 model = body[:model] || Legion::Settings[:llm][:default_model] || 'default'
                 streaming = canonical_request.stream
 
-                inference_request = translator.build_inference_request(
-                  canonical_request,
-                  request_id:    request_id,
-                  server_caller: build_server_caller(source: 'openai_responses', path: request.path, env: env)
-                )
-
-                log.info('[llm][api][namespaces][openai][responses] action=accepted ' \
-                         "request_id=#{request_id} model=#{model} stream=#{streaming}")
-
-                executor = Legion::LLM::Inference::Executor.new(inference_request)
-
                 canonical_format = Legion::LLM::API::DebugFormats.canonical_format?(env)
                 echo_request = Legion::LLM::API::DebugFormats.echo_request?(env)
+                current = (input.is_a?(Array) ? input.last : input) unless canonical_format || echo_request
+                origin = Legion::LLM::Inference::Steps::HumanTurn.origin(body: body, env: env, current: current, conversation: canonical_request.conversation_id)
+                server_caller = build_server_caller(source: 'openai_responses', path: request.path, env: env)
+                require_current_history!(conversation_id: canonical_request.conversation_id, requested_by: server_caller[:requested_by], input: input)
+                reply = Legion::LLM::API::OpenAI::Reply.new(request_id: request_id, caller: server_caller, origin: origin, client_id: env['HTTP_X_CLIENT_REQUEST_ID'])
+                inference_request = translator.build_inference_request(canonical_request, request_id: request_id, origin: origin, server_caller: server_caller)
+
+                log.info("[llm][api][namespaces][openai][responses] action=accepted request_id=#{request_id} model=#{model} stream=#{streaming}")
+
+                executor = Legion::LLM::Inference::Executor.new(inference_request)
+                executor.client_closed = env['puma.connection_closed?'] if env['puma.connection_closed?']
 
                 if streaming
                   # SSOT v3 §19: select + acquire the exact lane BEFORE opening SSE
@@ -61,19 +63,17 @@ module Legion
 
                   content_type 'text/event-stream'
                   headers 'Cache-Control' => 'no-cache', 'Connection' => 'keep-alive', 'X-Accel-Buffering' => 'no'
-                  stream do |out|
+                  rendered = stream do |out|
                     emitter = if canonical_format
                                 Legion::LLM::API::DebugFormats.canonical_event_emitter(out)
                               else
-                                translator.events_emitter(out, request_id: request_id, model: model)
+                                translator.events_emitter(out, request_id: reply.wire_id(executor: executor), model: model)
                               end
                     Legion::LLM::API::DebugFormats.emit_echo_request_sse(out, canonical_request) if echo_request
 
                     assembler = Legion::LLM::API::StreamAssembler.new(
-                      emitter:      emitter,
-                      request_id:   request_id,
-                      model:        model,
-                      initial_lane: preflight_lane || { id: 'unknown:pending' }
+                      emitter: emitter, request_id: reply.wire_id(executor: executor), source_request_id: request_id,
+                      model: model, initial_lane: preflight_lane || { id: 'unknown:pending' }
                     )
                     # N×N: Canonical streaming path — responses body is already
                     # translated to canonical form by the translator above.
@@ -86,6 +86,7 @@ module Legion
                       stream:            true,
                       started_at:        request_started_at
                     )
+                    reply.stream_finished!(assembler: assembler, emitter: emitter, executor: executor, env: env) unless canonical_format
                   rescue Legion::LLM::API::StreamAssembler::StreamClosed
                     # Client disconnected — caller treats as cancellation per G10.
                   rescue IOError, Errno::EPIPE
@@ -95,6 +96,7 @@ module Legion
                                         operation: 'llm.api.namespaces.openai.responses.stream', request_id: request_id)
                     out << Legion::LLM::API::ClientTranslators::OpenAIResponses.format_sse_event(event: 'error', payload: { type: 'server_error', message: e.message })
                   end
+                  Legion::LLM::API::ResponseDelivery.wrap(env: env, body: rendered)
                 else
                   # N×N: Canonical path — responses body is already translated
                   # to canonical form; executor is format-agnostic.
@@ -116,11 +118,11 @@ module Legion
                     response_headers.each { |k, v| headers k => v }
                     body_string
                   else
-                    formatted = translator.format_response(pipeline_response, request_id: request_id, model: model)
+                    formatted = translator.format_response(pipeline_response, request_id: reply.wire_id(executor: executor), model: model)
                     formatted = Legion::LLM::API::DebugFormats.attach_echo_request(formatted, canonical_request) if echo_request
                     content_type :json
                     status 200
-                    Legion::JSON.dump(formatted)
+                    reply.serialize(body: formatted, response: pipeline_response, executor: executor, env: env)
                   end
                 end
               rescue Legion::LLM::Errors::InvalidRequest => e

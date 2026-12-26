@@ -18,6 +18,21 @@ module Legion
         NONCONTRACT_GENERATION_KEYS = %i[top_p top_k frequency_penalty presence_penalty seed].freeze
         private_constant :CONTRACT_OPTION_KEYS, :NONCONTRACT_GENERATION_KEYS
 
+        attr_reader :submitted_attempts
+
+        # A preflight selection can be replaced before submission. Render only
+        # the submitted lane, including a receipt from an earlier tool round.
+        def submitted_model(tool_call: nil, **)
+          number = @submitted_attempts
+          if tool_call
+            entry = @pending_tool_history.find { |item| item[:typed_call].equal?(tool_call) }
+            return unless entry
+
+            number = entry.fetch(:submission)
+          end
+          @submission_lanes&.dig(number, :model)
+        end
+
         private
 
         def fleet_dispatch?
@@ -25,8 +40,13 @@ module Legion
         end
 
         def dispatch_provider_request(capability:, operation:, messages:, stream_block: nil)
-          @stream_observer&.provider_round_started if stream_block
           raw_options = native_dispatch_options
+          if stream_block && @stream_observer
+            declared = raw_options.fetch(:tools, {}).values.select { |definition| client_passthrough_source?(definition.source) }
+            deliver_tool_event do
+              @stream_observer.provider_round_started(client_tools: declared) { submitted_model }
+            end
+          end
           dispatch_messages, dispatch_options = if @current_attempt_context
                                                   project_dispatch_arguments(
                                                     messages: messages, options: raw_options
@@ -34,6 +54,7 @@ module Legion
                                                 else
                                                   [messages, raw_options]
                                                 end
+          stream_block = observe_stream_usage(consumer: stream_block) if stream_block
           if fleet_dispatch?
             fleet_operation = ssot_v3_fleet_operation(operation)
             log.debug "[llm][route_attempts] action=dispatch path=fleet provider=#{@resolved_provider} model=#{@resolved_model} operation=#{fleet_operation}"
@@ -48,6 +69,12 @@ module Legion
               raw_messages: messages, dispatch_options: dispatch_options,
               raw_dispatch_options: raw_options, stream_block: stream_block
             )
+          end.tap do |response|
+            # Measure the final round after projection. SSOT folds the system into
+            # these messages, while legacy dispatch keeps it in the options.
+            @submitted_text_tokens = ContextAccounting.estimate_message_tokens(dispatch_messages) +
+                                     ContextAccounting.estimate_text_tokens(dispatch_options[:system])
+            remember_usage(usage: response.usage) if response.is_a?(Legion::Extensions::Llm::Canonical::Response)
           end
         end
 
@@ -59,7 +86,7 @@ module Legion
         def dispatch_direct_request(capability:, operation:, messages:, raw_messages:,
                                     dispatch_options:, raw_dispatch_options:, stream_block: nil)
           idempotency_key = next_route_idempotency_key
-          enforce_final_context_budget!(raw_messages, raw_dispatch_options)
+          enforce_final_context_budget!(raw_messages, raw_dispatch_options) unless @current_attempt_context
 
           if @current_attempt_context
             return ssot_v3_direct_dispatch(
@@ -69,6 +96,7 @@ module Legion
             )
           end
 
+          mark_submission!
           result = Legion::LLM::Call::Dispatch.call(
             provider:   @resolved_provider,
             instance:   @resolved_instance,
@@ -87,15 +115,148 @@ module Legion
           )
           result
         rescue StandardError => e
-          record_route_attempt(
-            dispatch_path:   :direct,
-            operation:       operation,
-            status:          :failure,
-            idempotency_key: idempotency_key,
-            selected_lane:   nil,
-            failure_reason:  e.message
-          )
+          record_unfinished_attempt(error: e, dispatch_path: :direct, operation: operation, idempotency_key: idempotency_key)
           raise
+        end
+
+        def mark_submission!
+          @submitted_attempts = @submitted_attempts.to_i + 1
+          # A retry can move the request to another instance or model.
+          # Record the lane at submission even if it never reports usage.
+          @submission_accounting = nil
+          @submission_lanes ||= {}
+          @submission_lanes[@submitted_attempts] = {
+            provider: @resolved_provider, provider_instance: @resolved_instance,
+            model: @resolved_model, tier: @resolved_tier, pricing_model: metering_model_id
+          }.compact
+          if @human_identity || @client_results
+            # At submission, not preflight. Report only selected material
+            # verified on this attempt, never the system or dialogue around it.
+            log.unknown do
+              handoff = @gaia_handoff
+              projection = @gaia_projection
+              rendered = @gaia_rendered && (handoff || projection)
+              if rendered
+                profile = handoff ? handoff.profile : projection[:content]
+                turn = (handoff ? handoff.block : projection[:turn_block])&.text
+              end
+              profile_count = if profile
+                                handoff ? 1 : projection[:profile_count]
+                              else
+                                0
+                              end
+              turn_count = if turn
+                             handoff ? handoff.reference[:adjustment_ids].length : projection[:turn_count]
+                           else
+                             0
+                           end
+              exchange = handoff ? handoff.reference[:exchange_id] : @human_exchange_id
+              reason = rendered ? :selected : @gaia_projection_reason || :not_rendered
+              "[llm][gaia] action=projection status=submitted request_id=#{@request.id} conversation_id=#{@human_conversation_id || @request.conversation_id} " \
+                "exchange_id=#{exchange} attempt=#{@submitted_attempts} tool_round=#{@native_tool_loop_round.to_i} continuation=#{!handoff.nil?} " \
+                "reason=#{reason} profile_count=#{profile_count} turn_count=#{turn_count} replayed_turns=#{@gaia_replayed_count.to_i} " \
+                "guidance=#{Legion::JSON.dump({ profile: profile, turn: turn }.compact)}"
+            end
+          end
+          @submitted_attempts
+        end
+
+        def observe_stream_usage(consumer:)
+          lambda do |chunk|
+            remember_usage(usage: chunk.usage) if chunk.is_a?(Legion::Extensions::Llm::Canonical::Chunk) && chunk.usage
+            consumer.call(chunk)
+          end
+        end
+
+        def remember_usage(usage:)
+          return unless usage
+
+          # A provider can repeat cumulative counts on its usage and done
+          # chunks. Retain its latest report once for each actual submission.
+          counters = usage.to_h.slice(:input_tokens, :output_tokens, :thinking_tokens, :cache_read_tokens, :cache_write_tokens)
+          return if counters.empty?
+
+          @usage_by_submission ||= {}
+          (@usage_by_submission[@submitted_attempts] ||= {}).merge!(counters)
+        end
+
+        def metering_model_id
+          metadata = @resolved_offering_metadata
+          return @resolved_model unless metadata.is_a?(Hash)
+
+          metadata[:canonical_model_alias] || metadata['canonical_model_alias'] || @resolved_model
+        end
+
+        def submission_accounting
+          return unless @submission_lanes
+
+          @submission_accounting ||= reconcile_submissions
+        end
+
+        def reconcile_submissions
+          attempts = @submission_lanes.map do |number, lane|
+            tokens = @usage_by_submission&.fetch(number, nil)
+            path = @route_attempts[number - 1]&.fetch(:dispatch_path, nil)
+            row = lane.except(:pricing_model).merge(attempt_no: number, dispatch_path: path).compact
+            next row unless tokens
+
+            row.merge(tokens: tokens.dup, estimated_cost_usd: submission_cost(lane: lane, tokens: tokens)).compact
+          end
+          last = attempts.last.values_at(:provider, :provider_instance, :model)
+          terminal = attempts.select { |row| row.values_at(:provider, :provider_instance, :model) == last }
+          prices = attempts.filter_map { |row| row[:estimated_cost_usd] }
+          total_cost = prices.sum.round(6) if prices.size == attempts.size
+          context = {
+            usage_by_submission: attempts, reported_usage: reported_usage(submissions: attempts),
+            usage_complete: attempts.all? { |row| complete_usage?(tokens: row[:tokens]) },
+            estimated_cost_usd: total_cost
+          }.compact
+          # Ledger's flat metric identifies the responding lane. A mixed
+          # execution has no single provider to which its total can be billed.
+          { tokens: reported_usage(submissions: terminal), context: context, cost_usd: (total_cost if terminal.size == attempts.size) }
+        end
+
+        def complete_usage?(tokens:)
+          tokens&.key?(:input_tokens) && tokens.key?(:output_tokens)
+        end
+
+        def reported_usage(submissions:)
+          reports = submissions.filter_map { |row| row[:tokens] }
+          counts = {}
+          reports.each do |report|
+            report.each { |field, value| counts[field] = counts.fetch(field, 0) + value }
+          end
+          counts[:total_tokens] = counts[:input_tokens] + counts[:output_tokens] if reports.any? && reports.all? { |tokens| complete_usage?(tokens: tokens) }
+          counts
+        end
+
+        def submission_cost(lane:, tokens:)
+          return unless complete_usage?(tokens: tokens) && lane[:provider] && !lane[:pricing_model].to_s.empty?
+          return if tokens[:input_tokens].negative? || tokens[:output_tokens].negative?
+
+          if @submission_lanes.one?
+            actual = @audit.dig(:'provider:response', :data, :estimated_cost_usd)
+            return actual if actual.is_a?(Numeric) && actual.real? && actual.finite? && actual >= 0
+          end
+
+          Legion::LLM::Metering::Pricing.estimate(
+            model_id: lane[:pricing_model], input_tokens: tokens[:input_tokens], output_tokens: tokens[:output_tokens],
+            configured_only: true
+          )
+        rescue ArgumentError, TypeError, RangeError => e
+          handle_exception(e, level: :warn, operation: :estimate_submission_cost)
+          nil
+        end
+
+        # A normalized provider outcome already has an attempt. A rejected
+        # budget, invalid invocation or stale lease has none.
+        def record_unfinished_attempt(error:, dispatch_path:, operation:, idempotency_key:, selected_lane: nil)
+          return unless @submitted_attempts.to_i > @route_attempts.length
+
+          record_route_attempt(
+            dispatch_path: dispatch_path, operation: operation, status: :failure,
+            idempotency_key: idempotency_key, selected_lane: selected_lane, failure_reason: error.class.name
+          )
         end
 
         # SSOT v3 §15 — dispatch through SelectionDispatch using the AttemptContext
@@ -113,6 +274,7 @@ module Legion
             attempt_context: @current_attempt_context,
             arguments:       arguments,
             dispatch_lease:  @preflight_lease,
+            on_submit:       method(:mark_submission!),
             &stream_block
           )
           if sd_result.success?
@@ -165,13 +327,13 @@ module Legion
           idempotency_key = next_route_idempotency_key
           selected_lane = fleet_selected_lane(operation)
           log.info "[llm][route_attempts] action=fleet_dispatch provider=#{@resolved_provider} model=#{@resolved_model} lane=#{selected_lane} operation=#{operation}"
+          payload = fleet_dispatch_request(messages, idempotency_key, dispatch_options: dispatch_options)
+          mark_submission!
           result = Fleet::Dispatcher.dispatch(
             operation:       operation,
             routing_key:     selected_lane,
             message_context: fleet_message_context,
-            request:         fleet_dispatch_request(
-              messages, idempotency_key, dispatch_options: dispatch_options
-            )
+            request:         payload
           )
           if result[:success] == false || result['success'] == false
             failure_reason = result[:error] || result['error'] || 'fleet_error'
@@ -188,7 +350,9 @@ module Legion
           end
 
           response = normalize_fleet_result(result)
-          stream_fleet_response(stream_block, response) if stream_block
+          # Fleet returns a complete response before client delivery starts.
+          # A consumer failure cannot erase that submission or its usage.
+          remember_usage(usage: response.usage) if stream_block
           record_route_attempt(
             dispatch_path:   :fleet,
             operation:       operation,
@@ -196,7 +360,11 @@ module Legion
             idempotency_key: idempotency_key,
             selected_lane:   selected_lane
           )
+          stream_fleet_response(stream_block, response) if stream_block
           response
+        rescue StandardError => e
+          record_unfinished_attempt(error: e, dispatch_path: :fleet, operation: operation, idempotency_key: idempotency_key, selected_lane: selected_lane)
+          raise
         end
 
         # The v3 worker returns one collected Canonical::Response per fleet
@@ -311,12 +479,49 @@ module Legion
           }
         end
 
+        def dispatch_context_fits?(messages:, options:, **)
+          # At this point the system text has already been folded, and the
+          # effective tool catalogue reflects this exact selection.
+          projected = @request.with(system: nil, messages: messages, tools: options.fetch(:tools, {}).values)
+          state = @router.check_dispatch_context!(lane: @current_attempt_context.lane, request: projected)
+          %i[fits not_applicable].include?(state)
+        end
+
+        def enforce_projected_context!(messages:, options:, **)
+          return messages unless @router
+
+          if @active_json_results&.any?
+            complete = messages.map { |row| @active_json_results.fetch(row, row) }
+            return complete if dispatch_context_fits?(messages: complete, options: options)
+          end
+          return messages if dispatch_context_fits?(messages: messages, options: options)
+
+          outcome = Legion::Extensions::Llm::Routing::ProviderOutcome.new(
+            kind: :context_rejected, reason: 'projected request and reserved output exceed the selected context'
+          )
+          raise ssot_v3_provider_outcome_error(outcome)
+        end
+
         def project_dispatch_arguments(messages:, options:)
           system_text = options[:system].to_s
           # SSOT dispatch boundary: every SSOT message is canonical before it
           # reaches either dispatch branch (direct callable or fleet wire).
           canonical_messages = Legion::LLM::Inference::Request.canonicalize_messages(messages)
+          canonical_messages = gaia_turn_messages(messages: canonical_messages) if @human_identity || @gaia_handoff
           folded = fold_system_into_messages(messages: canonical_messages, system: system_text)
+          folded = enforce_projected_context!(messages: folded, options: options)
+          # A budget preview, echoed user text or historical note cannot
+          # establish that this attempt carried the selected projection.
+          if @gaia_projection || @gaia_handoff
+            profile = @gaia_handoff ? @gaia_handoff.profile : @gaia_projection[:content]
+            block = @gaia_handoff ? @gaia_handoff.block : @gaia_projection[:turn_block]
+            user = block ? folded.reverse_each.find { |row| row.role == :user } : nil
+            @gaia_rendered = (!profile || (folded.first&.role == :system && system_text.include?(profile) && folded.first.text.include?(profile))) &&
+                             (!block || (user&.content.is_a?(Array) && user.content.last.equal?(block)))
+            # A later tool round can lose permission to use the guidance, but
+            # its input still contains results from this protected round.
+            @protected_conversation_context = true if @gaia_rendered
+          end
           projected = options.slice(*CONTRACT_OPTION_KEYS)
           params = projected[:params]
           params_class = Legion::Extensions::Llm::Canonical::Params
@@ -422,10 +627,9 @@ module Legion
         end
 
         def fleet_message_context
-          {
-            request_id:      @request.id,
-            conversation_id: @request.conversation_id
-          }.compact
+          return { request_id: @request.id, conversation_id: @request.conversation_id }.compact unless @execution_request_id
+
+          Legion::LLM::Inference::AuditPublisher.execution_references(request: @request, execution_id: @execution_request_id).fetch(:message_context)
         end
 
         def next_route_idempotency_key
@@ -440,6 +644,7 @@ module Legion
           attempt = {
             provider:          @resolved_provider,
             provider_instance: @resolved_instance || :default,
+            tier:              @resolved_tier,
             model:             @resolved_model,
             offering_id:       @resolved_offering_id,
             operation:         operation,

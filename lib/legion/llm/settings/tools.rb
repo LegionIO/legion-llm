@@ -20,6 +20,7 @@ module Legion
             error_log_chars:           500,
             result_detail_chars:       100,
             result_max_dispatch_chars: 5_000,
+            preserve_active_json:      true,
             name_log_limit:            30,
             command_log_chars:         120,
             thinking_log_chars:        200,

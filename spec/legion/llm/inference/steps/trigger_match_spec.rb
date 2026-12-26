@@ -53,6 +53,19 @@ RSpec.describe Legion::LLM::Inference::Steps::TriggerMatch, tool_registry: true 
 
       before { register_tool_entries([tool_a.merge(deferred: true), tool_b.merge(deferred: true)]) }
 
+      it 'skips scanning and recording matches when tools are disabled' do
+        ['none', :none, { mode: :none }, { 'type' => 'none' }, { choice: 'none' }].each do |choice|
+          disabled = klass.new(Legion::LLM::Inference::Request.build(messages: messages, tool_choice: choice))
+          expect(disabled).not_to receive(:extract_recent_text)
+          expect(disabled).not_to receive(:log_trigger_match)
+          disabled.step_trigger_match
+          expect(disabled.triggered_tools).to be_empty
+          expect(disabled.enrichments).to be_empty
+          expect(disabled.timeline.events).to be_empty
+          expect(disabled.warnings).to be_empty
+        end
+      end
+
       it 'populates triggered_tools' do
         step.step_trigger_match
         expect(step.triggered_tools).not_to be_empty

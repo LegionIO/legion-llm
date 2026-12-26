@@ -17,7 +17,7 @@ module Legion
               return
             end
 
-            conv_id = @request.conversation_id
+            conv_id = Legion::LLM::Inference::Conversation.history_key(request: @request)
             unless conv_id
               log_step_debug(:skill_injector, :skipped, reason: :no_conversation_id)
               return

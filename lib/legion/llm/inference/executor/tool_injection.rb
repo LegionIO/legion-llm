@@ -15,16 +15,27 @@ module Legion
           include Legion::LLM::Inference::RegistryTools
 
           def native_dispatch_options
-            injected_system = if @native_tool_loop_round.to_i.positive?
-                                @cached_injected_system
-                              else
-                                @cached_injected_system = EnrichmentInjector.inject(
-                                  system:      @request.system,
-                                  enrichments: @enrichments
-                                )
-                              end
+            withdrawn = @gaia_advisory_reference && !gaia_guidance_current?
+            withdrawn ||= @gaia_handoff && !gaia_pending_handoff.equal?(@gaia_handoff)
+            if withdrawn
+              @gaia_projection_reason = :withdrawn
+              @gaia_replayed_count = 0
+              @gaia_handoff = nil
+              @gaia_turn_tokens = 0
+              @gaia_advisory_reference = nil
+              @gaia_projection = nil
+              @gaia_injected_system = nil
+              @cached_injected_system = nil
+              @gaia_rendered = false
+              @enrichments.delete('gaia:advisory')
+              @enrichments.delete('gaia:routing_hint')
+              @gaia_suppressed_tool_names = nil
+              clear_native_tool_catalog
+            end
+            @cached_injected_system ||= Legion::LLM::Inference::EnrichmentInjector.inject(system: @request.system, enrichments: system_enrichments)
+            injected_system = @cached_injected_system
 
-            record_system_accounting(injected_system) if @native_tool_loop_round.to_i.zero?
+            record_system_accounting(injected_system) if withdrawn || @native_tool_loop_round.to_i.zero?
 
             options = {
               system:            injected_system,
@@ -64,7 +75,7 @@ module Legion
             params = @request.generation.slice(*GENERATION_PARAMS)
             params[:max_tokens] = @request.tokens[:max]
             params[:stop_sequences] = @request.stop[:sequences] unless @request.stop[:sequences].empty?
-            format = @request.response_format
+            format = @request.dispatch_response_format
             params[:response_format] = format unless format.nil? || format[:type].to_s == 'text'
             options[:params] = Legion::Extensions::Llm::Canonical::Params.build(**params.compact)
           end
@@ -90,9 +101,30 @@ module Legion
           # passes non-Hash values through untouched, and the fleet wire
           # serializes via as_json.
           def native_dispatch_tools
+            return {} if @request.tools_disabled?
+
+            if @router && @current_attempt_context
+              status = @router.evaluate_capabilities(lane: @current_attempt_context.lane, required_capabilities: [:tools])
+              return {} unless status == :supported
+            end
+
             @native_dispatch_tools ||=
               native_tool_definitions.to_h { |tool| [tool.name.to_sym, canonical_tool_definition_for_dispatch(tool)] }
           end
+
+          # Rebuild only the selected catalogue and its authority maps. The
+          # completed executions and repeat guard belong to the whole request.
+          def clear_native_tool_catalog
+            # A replacement can omit tools entirely. Keep earlier injection
+            # events but clear the totals before projecting its catalogue.
+            @context_accounting[:tokens][:tool_definition_estimated_tokens] = 0
+            @context_accounting[:counts][:tool_definition_count] = 0
+            @native_dispatch_tools = nil
+            @native_tool_definitions = nil
+            @native_tool_source_map.clear
+            @injected_tool_map.clear
+          end
+          private :clear_native_tool_catalog
 
           def canonical_tool_definition_for_dispatch(tool)
             source = tool.source
@@ -342,6 +374,7 @@ module Legion
             inject_limit = registry_tool_limit
             registry_added = 0
 
+            names = registry_tool_snapshot.fetch(:names)
             always_entries = registry_tool_snapshot[:always_loaded]
             gaia_entries = gaia_advisory_tool_entries
             triggered_entries = @triggered_tools.any? ? Array(@triggered_tools) : []
@@ -355,7 +388,8 @@ module Legion
               break if inject_limit && registry_added >= inject_limit
 
               definition = if entry.is_a?(Hash) && entry[:name]
-                             Types::ToolDefinition.from_registry_entry(entry)
+                             registered = Legion::LLM::Types::ToolDefinition.from_registry_entry(entry)
+                             registered.with(name: names.fetch(entry[:name].to_s, registered.name))
                            else
                              Types::ToolDefinition.from_tool_class(entry)
                            end
@@ -379,8 +413,10 @@ module Legion
 
             deferred_entries = registry_tool_snapshot[:deferred]
             deferred_entries.each do |entry|
-              definition = Types::ToolDefinition.from_registry_entry(entry)
-              next unless requested.include?(definition.name)
+              name = registry_tool_snapshot.fetch(:names).fetch(entry.fetch(:name).to_s)
+              next unless requested.include?(name)
+
+              definition = Legion::LLM::Types::ToolDefinition.from_registry_entry(entry).with(name: name)
               next if gaia_tool_suppressed?(definition.name)
               next if injected_names.include?(definition.name)
 

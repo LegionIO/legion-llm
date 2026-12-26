@@ -4,10 +4,12 @@ require 'sinatra/base'
 require 'sinatra/extension'
 require 'sinatra/namespace'
 require 'legion/logging/helper'
+require 'legion/llm/api/anthropic/reply'
 require 'legion/llm/api/client_translators/anthropic_messages'
 require 'legion/llm/api/stream_assembler'
 require 'legion/llm/api/routing_error_mapper'
 require 'legion/llm/api/debug_formats'
+require 'legion/llm/inference/steps/human_turn'
 
 module Legion
   module LLM
@@ -31,11 +33,22 @@ module Legion
               request_id = canonical_request.id
               model = body[:model]
               streaming = canonical_request.stream
+              canonical_format = Legion::LLM::API::DebugFormats.canonical_format?(env)
+              echo_request = Legion::LLM::API::DebugFormats.echo_request?(env)
+
+              # Translation splits a user block around tool results. Only the
+              # original final message can establish a new human action.
+              current = body[:messages].last unless canonical_format || echo_request
+              conversation = Legion::LLM::API::ClientTranslators::AnthropicMessages.conversation_id(body: body, env: env)
+              server_caller = build_server_caller(source: 'anthropic_compat', path: request.path, env: env)
+              require_current_history!(conversation_id: conversation, requested_by: server_caller[:requested_by], input: body[:messages], dialect: :anthropic)
+              origin = Legion::LLM::Inference::Steps::HumanTurn.origin(body: body, env: env, current: current, conversation: conversation)
 
               inference_request = translator.build_inference_request(
                 canonical_request,
                 request_id:    request_id,
-                server_caller: build_server_caller(source: 'anthropic_compat', path: request.path, env: env),
+                origin:        origin,
+                server_caller: server_caller,
                 modality:      detect_modality(canonical_request.messages.map { |m| m.respond_to?(:to_h) ? m.to_h : m })
               )
 
@@ -43,26 +56,25 @@ module Legion
                        "messages=#{canonical_request.messages.size} tools=#{canonical_request.tools.size} stream=#{streaming}")
 
               executor = Legion::LLM::Inference::Executor.new(inference_request)
+              executor.client_closed = env['puma.connection_closed?'] if env['puma.connection_closed?']
               conv_id = inference_request.conversation_id
-
-              canonical_format = Legion::LLM::API::DebugFormats.canonical_format?(env)
-              echo_request = Legion::LLM::API::DebugFormats.echo_request?(env)
 
               if streaming
                 # SSOT v3 §19: select + acquire the exact lane BEFORE opening SSE.
                 # A routing rejection raises Errors::RoutingRejected here (rescued
                 # below → RoutingErrorMapper) instead of an SSE error after headers.
                 preflight_lane = executor.stream_preflight!
+                message_id = Legion::LLM::API::Anthropic::Reply.message_id(request: inference_request, client_id: env['HTTP_X_CLIENT_REQUEST_ID'], executor: executor)
 
                 content_type 'text/event-stream'
                 headers 'Cache-Control' => 'no-cache', 'Connection' => 'keep-alive',
                         'X-Accel-Buffering' => 'no', 'X-Legion-Conversation-Id' => conv_id
 
-                stream do |out|
+                rendered = stream do |out|
                   emitter = if canonical_format
                               Legion::LLM::API::DebugFormats.canonical_event_emitter(out)
                             else
-                              translator.events_emitter(out, request_id: request_id, model: model, conv_id: conv_id)
+                              translator.events_emitter(out, request_id: message_id || request_id, model: model, conv_id: conv_id)
                             end
                   Legion::LLM::API::DebugFormats.emit_echo_request_sse(out, canonical_request) if echo_request
 
@@ -84,16 +96,28 @@ module Legion
                     stream:            true,
                     started_at:        request_started_at
                   )
+                  if message_id && assembler.reply_rendered? && emitter.completed_response_id == message_id
+                    Legion::LLM::API::ResponseDelivery.rendered!(env: env, executor: executor, response_id: emitter.completed_response_id) do
+                      assembler.safe_replay_snapshot[:emitted_text]
+                    end
+                    digest = emitter.progress_digest
+                    Legion::LLM::API::ResponseDelivery.rendered_transcript!(env: env, executor: executor) { digest } if digest
+                  end
                 rescue Legion::LLM::API::StreamAssembler::StreamClosed
                   # Client disconnected — assembler logged the disconnect; treat as cancellation (G10).
                 rescue IOError, Errno::EPIPE
                   # Client disconnected mid-write before assembler caught it.
+                rescue Legion::LLM::LLMError => e
+                  handle_exception(e, level: :error, operation: 'llm.ns.anthropic.messages.stream', request_id: request_id)
+                  Legion::LLM::API::Anthropic::Reply.stream_error!(assembler: assembler, error: e)
                 rescue StandardError => e
                   handle_exception(e, level: :error, handled: false,
                                       operation: 'llm.ns.anthropic.messages.stream', request_id: request_id)
                 end
+                Legion::LLM::API::ResponseDelivery.wrap(env: env, body: rendered)
               else
                 pipeline_response = executor.call
+                message_id = Legion::LLM::API::Anthropic::Reply.message_id(request: inference_request, client_id: env['HTTP_X_CLIENT_REQUEST_ID'], executor: executor)
                 log_api_completion_summary(
                   namespace:         'anthropic',
                   request_id:        request_id,
@@ -112,13 +136,13 @@ module Legion
                   headers 'X-Legion-Conversation-Id' => conv_id
                   body_string
                 else
-                  formatted = translator.format_response(pipeline_response, model: model, request_id: request_id)
+                  formatted = translator.format_response(pipeline_response, model: model, request_id: message_id || request_id)
                   formatted = Legion::LLM::API::DebugFormats.attach_echo_request(formatted, canonical_request) if echo_request
 
                   headers 'X-Legion-Conversation-Id' => conv_id
                   content_type :json
                   status 200
-                  Legion::JSON.dump(formatted)
+                  Legion::LLM::API::Anthropic::Reply.serialize(body: formatted, response: pipeline_response, message_id: message_id, executor: executor, env: env)
                 end
               end
             rescue Legion::LLM::Errors::InvalidRequest => e

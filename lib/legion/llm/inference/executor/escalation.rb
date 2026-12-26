@@ -24,6 +24,7 @@ module Legion
           # provider/instance/model/tier/offering_id for this attempt.
           def populate_ssot_v3_resolved_state(attempt_context)
             sel = attempt_context.selection
+            clear_native_tool_catalog if @resolved_offering_id && @resolved_offering_id != sel.lane_id
             @resolved_provider     = sel.provider_family.to_sym
             @resolved_instance     = sel.instance_id.to_sym
             @resolved_model        = sel.model
@@ -70,6 +71,8 @@ module Legion
             raise Legion::LLM::Errors::RoutingRejected.new(rejection: attempts_exhausted_rejection)
           ensure
             @current_attempt_context = nil
+            @native_tool_progress = nil
+            @tool_output_error = nil
           end
 
           # Run one selected attempt through the exact callable. Returns a Phase 1
@@ -187,6 +190,8 @@ module Legion
             run_provider_call_ssot_v3_stream_loop(session: session, attempt_context: attempt_context, &)
           ensure
             @current_attempt_context = nil
+            @native_tool_progress = nil
+            @tool_output_error = nil
           end
 
           # Resolve the (router, attempt_context) pair for streaming dispatch.
@@ -203,18 +208,28 @@ module Legion
           # Bounded failover loop (no `loop do`/`retry`). Router bounds the
           # attempt count: next_attempt returns an attempts_exhausted Rejection
           # once maximum_attempts distinct targets are consumed.
-          def run_provider_call_ssot_v3_stream_loop(session:, attempt_context:, &)
+          def run_provider_call_ssot_v3_stream_loop(session:, attempt_context:, **)
             current = attempt_context
             while current
               populate_ssot_v3_resolved_state(current)
+              consumer_error = nil
               begin
-                execute_provider_request_stream(&)
+                execute_provider_request_stream do |chunk|
+                  yield chunk
+                rescue StandardError => e
+                  consumer_error = e
+                  raise
+                end
                 session.classify(
                   dispatch_result: Legion::LLM::Call::SelectionDispatch::Result.success(value: @raw_response),
                   attempt_context: current
                 )
                 return
               rescue StandardError => e
+                # The exact consumer exception ends delivery. A provider
+                # raising the same error class still follows normal retry.
+                raise if e.equal?(consumer_error)
+
                 current = ssot_v3_stream_handle_failure(error: e, session: session, attempt_context: current)
               end
             end
@@ -312,7 +327,6 @@ module Legion
             result = execute_native_tool_loop
             merge_response_offering_metadata(result.metadata) if result.respond_to?(:metadata)
             @raw_response = result
-            @tool_loop_messages = @last_tool_loop_messages if @last_tool_loop_messages
           end
 
           def record_provider_response
@@ -373,8 +387,20 @@ module Legion
           #   (3) daemon/programming errors (NoMethodError/ArgumentError) — internal_error?
           # Provider-agnostic: matches on exception family, never on provider name.
           def non_provider_failure?(err)
+            return true if @native_tool_progress&.[](:unexpected_tool)
+            return true if err.equal?(@tool_output_error)
+            return true if err.is_a?(Legion::LLM::PipelineError) && err.step == :tool_calls
+
             client_stream_error?(err) || sse_translation_error?(err) || internal_error?(err)
           end
+
+          def deliver_tool_event(**)
+            yield
+          rescue StandardError => e
+            @tool_output_error = e
+            raise
+          end
+          private :deliver_tool_event
 
           # SSOT v4 single engine (streaming). Preflight (Executor#stream_preflight!)
           # already selected + acquired the exact lane before SSE opened; this runs

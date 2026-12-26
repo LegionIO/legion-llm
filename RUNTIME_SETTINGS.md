@@ -13,6 +13,9 @@ snapshot rather than rereading global configuration.
 | Settings group | Policy and units |
 | --- | --- |
 | `max_output_tokens` | Default output allowance of 64,000 tokens when the client omits a limit. Explicit client limits and operator overrides retain precedence. |
+| `budget.session_max_tokens` / `budget.session_warn_tokens` | Process-wide aggregate token thresholds. `nil` disables each threshold. |
+| `budget.session_exempt_instances` | Default `[]`. Exact trusted `{ provider: 'vllm', instance_id: 'helios-0001' }` entries bypass only the session aggregate gate for that pinned instance. Unpinned and other-provider requests retain the gate; all usage accounting remains enabled. |
+| `budget.daily_max_tokens` | Reserved setting; no daily token enforcement consumer exists. |
 | `daemon` | Health cache TTL and health/open/read/inference timeouts, in seconds. Per-call timeout wins. The daemon URL retains its existing cached-until-reset behavior. |
 | `context_curation` | Context target in tokens, recent-turn counts, exchange window in messages, result/preview/distillation/scan budgets in characters, command tail in lines. Existing archival policy is unchanged. |
 | `compressor` | Summary threshold in estimated tokens, input clipping multiplier in characters per token, summary budget ratio, dedup window in messages and minimum content in characters. These retain their existing compression-input meaning; generation uses the normal inference output budget. |

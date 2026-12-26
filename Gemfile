@@ -7,12 +7,14 @@ gemspec
 legion_settings_path = File.expand_path('../legion-settings', __dir__)
 gem 'legion-settings', path: legion_settings_path if Dir.exist?(legion_settings_path)
 
-legion_mcp_path = File.expand_path('../legion-mcp', __dir__)
+legion_mcp_path = File.expand_path('.ci-dependencies/legion-mcp', __dir__)
+legion_mcp_path = File.expand_path('../legion-mcp', __dir__) unless File.file?(File.join(legion_mcp_path, 'legion-mcp.gemspec'))
 gem 'legion-mcp', path: legion_mcp_path if Dir.exist?(legion_mcp_path)
 
 group :test do
   # Archive regressions use the published Apollo implementation and an isolated SQLite store.
-  gem 'legion-apollo', '>= 0.5.13', require: false
+  gem 'legion-apollo', '>= 0.5.15', require: false
+  gem 'legion-data', '>= 1.11.12', require: false
   gem 'sequel'
   gem 'sqlite3', '>= 2.0'
 

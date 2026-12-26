@@ -1,9 +1,16 @@
 # frozen_string_literal: true
 
+require 'digest/sha2'
 require 'securerandom'
 require 'sinatra/base'
 require 'sinatra/namespace'
 require 'legion/logging/helper'
+require 'legion/llm/api/native/tool_handoff'
+require 'legion/llm/api/response_delivery'
+require 'legion/llm/api/stream_assembler'
+require 'legion/llm/inference/steps/human_turn'
+require 'legion/llm/inference/request'
+require 'legion/llm/inference/executor'
 require 'legion/llm/api/translators/openai_response'
 
 module Legion
@@ -16,6 +23,7 @@ module Legion
 
             def self.registered(ns_context) # rubocop:disable Metrics/AbcSize,Metrics/MethodLength,Metrics/CyclomaticComplexity,Metrics/PerceivedComplexity
               log.debug('[llm][api][namespaces][inference] registering routes')
+              ns_context.helpers Legion::LLM::API::Native::ToolHandoff
 
               ns_context.post '' do # rubocop:disable Metrics/BlockLength
                 require_llm!
@@ -40,17 +48,7 @@ module Legion
                        Legion::JSON.dump({ error: { code: 'invalid_messages', message: 'messages must be an array' } })
                 end
 
-                messages = messages.map do |message|
-                  next message unless message.is_a?(Hash) && message[:tool_calls].is_a?(Array)
-
-                  tool_calls = message[:tool_calls].map do |tool_call|
-                    tool_call.except(:function).merge(
-                      name:      openai_tool_call_name(tool_call),
-                      arguments: openai_tool_call_arguments(tool_call)
-                    )
-                  end
-                  message.merge(tool_calls: tool_calls)
-                end
+                messages = native_history(messages: messages)
 
                 unless raw_tools.nil? || raw_tools.is_a?(Array)
                   halt 400, { 'Content-Type' => 'application/json' },
@@ -65,31 +63,11 @@ module Legion
                   "has_tools=#{body.key?(:tools)} raw_tools_count=#{raw_tool_count}"
                 )
 
-                last_user = messages.select { |m| (m[:role] || m['role']).to_s == 'user' }.last
-                prompt    = (last_user || {})[:content] || (last_user || {})['content'] || ''
-
-                route_t0 = request_started_at
-
-                if defined?(Legion::Gaia) && Legion::Gaia.respond_to?(:started?) && Legion::Gaia.started? && prompt.to_s.length.positive?
-                  begin
-                    gaia_t0 = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC)
-                    frame = Legion::Gaia::InputFrame.new(
-                      content:      prompt,
-                      channel_id:   :api,
-                      content_type: :text,
-                      metadata:     { source_type: :human_direct, salience: 0.9 }
-                    )
-                    Legion::Gaia.ingest(frame)
-                    gaia_ms = ((::Process.clock_gettime(::Process::CLOCK_MONOTONIC) - gaia_t0) * 1000).round
-                    log.debug("[llm][api][namespaces][inference] action=gaia_ingest duration_ms=#{gaia_ms} request_id=#{request_id}")
-                  rescue StandardError => e
-                    handle_exception(e, level: :warn, handled: true, operation: 'llm.api.inference.gaia_ingest', request_id: request_id)
-                  end
-                end
-
-                streaming = body[:stream] == true && request.preferred_type.to_s.include?('text/event-stream')
                 effective_caller = build_server_caller(source: 'api', path: request.path, env: env,
                                                        caller_context: caller_context)
+                require_current_history!(conversation_id: conversation_id, requested_by: effective_caller[:requested_by], input: body[:messages], dialect: :native)
+                route_t0 = request_started_at
+                streaming = body[:stream] == true && request.preferred_type.to_s.include?('text/event-stream')
                 caller_summary = [effective_caller[:source], effective_caller[:path]].compact.join(':')
                 log.info(
                   "[llm][api][namespaces][inference] action=accepted request_id=#{request_id} " \
@@ -98,12 +76,10 @@ module Legion
                   "requested_tier=#{tier || 'auto'} requested_model=#{model || 'auto'} stream=#{streaming}"
                 )
 
-                require 'legion/llm/inference/request' unless defined?(Legion::LLM::Inference::Request)
-                require 'legion/llm/inference/executor' unless defined?(Legion::LLM::Inference::Executor)
-
                 extra = {}
-                extra[:tier] = tier.to_sym if tier
+                extra[:tier] = Legion::LLM::API::ClientTranslators::SharedExtractors.tier_hint(value: tier) unless tier.nil?
                 metadata = { requested_tools: requested_tools }
+                metadata.merge!(Legion::LLM::Inference::Steps::HumanTurn.native_origin(body: body, env: env))
                 metadata[:client_tool_passthrough] = client_tool_passthrough unless client_tool_passthrough.nil?
                 metadata[:client_tool_request_count] = tools.size if tools.any?
 
@@ -116,28 +92,35 @@ module Legion
                   system:          extract_system_text(body[:system]),
                   routing:         { provider: provider, model: model, instance: body[:instance] }.compact,
                   tools:           tool_declarations,
+                  thinking:        Legion::LLM::API::ClientTranslators::SharedExtractors.native_thinking(body: body),
                   caller:          effective_caller,
                   conversation_id: conversation_id,
                   history_mode:    body.fetch(:history_mode, :replay),
                   metadata:        metadata,
                   stream:          streaming,
                   cache:           { strategy: :default, cacheable: true },
-                  extra:           extra
+                  extra:           extra,
+                  **Legion::LLM::API::ClientTranslators::SharedExtractors.inference_controls(body: body, env: env, provider: provider, instance: body[:instance], model: model)
                 )
 
                 setup_ms = ((::Process.clock_gettime(::Process::CLOCK_MONOTONIC) - route_t0) * 1000).round
                 log.debug("[llm][api][namespaces][inference] action=pipeline_setup duration_ms=#{setup_ms} request_id=#{request_id}")
 
                 executor = Legion::LLM::Inference::Executor.new(pipeline_request)
+                executor.client_closed = env['puma.connection_closed?'] if env['puma.connection_closed?']
 
                 if streaming
+                  preflight = executor.stream_preflight!
                   content_type 'text/event-stream'
                   headers 'Cache-Control'     => 'no-cache',
                           'Connection'        => 'keep-alive',
                           'X-Accel-Buffering' => 'no'
 
-                  stream do |out|
+                  rendered = stream do |out|
                     full_text = +''
+                    evidence = Legion::LLM::API::StreamAssembler::DeliveryEvidence.new { executor.submitted_attempts if preflight }
+                    terminal = nil
+                    stream_failed = false
 
                     executor.tool_event_handler = lambda { |event|
                       case event[:type]
@@ -169,12 +152,17 @@ module Legion
                     }
 
                     pipeline_response = executor.call_stream do |chunk|
+                      text = chunk.type == :text_delta ? extract_text_content(chunk.delta) : ''
+                      evidence.record!(chunk: chunk, text: text)
                       case chunk.type
+                      when :done
+                        terminal = chunk.stop_reason.to_s
+                      when :error
+                        stream_failed = true
                       when :thinking_delta
-                        thinking = chunk.delta.to_s
+                        thinking = extract_text_content(chunk.delta)
                         emit_sse_event(out, 'thinking-delta', { delta: thinking }) if include_thinking && !thinking.empty?
                       when :text_delta
-                        text = chunk.delta.to_s
                         next if text.empty?
 
                         full_text << text
@@ -182,15 +170,16 @@ module Legion
                       end
                     end
 
-                    tool_calls  = Legion::LLM::API::Translators::OpenAIResponse.build_tool_calls(pipeline_response)
+                    tool_calls  = Legion::LLM::API::Translators::OpenAIResponse.build_tool_calls(pipeline_response, native: true)
                     enrichments = pipeline_response.enrichments
                     emit_sse_event(out, 'enrichment', enrichments) if enrichments.is_a?(Hash) && !enrichments.empty?
 
                     routing     = pipeline_response.routing || {}
                     tokens      = pipeline_response.tokens || {}
-                    stop_reason = pipeline_response.stop&.dig(:reason)&.to_s
+                    stop_reason = Legion::LLM::API::Translators::OpenAIResponse.native_stop_reason(response: pipeline_response, tool_calls: tool_calls)
                     done_payload = {
                       request_id:           request_id,
+                      response_id:          pipeline_response.id,
                       content:              full_text,
                       model:                (routing[:model] || routing['model']).to_s,
                       provider:             (routing[:provider] || routing['provider'])&.to_s,
@@ -214,10 +203,17 @@ module Legion
                       tool_calls:        tool_calls,
                       stop_reason:       stop_reason
                     )
+                    if !stream_failed && terminal == stop_reason && %w[end_turn stop_sequence stop].include?(stop_reason) &&
+                       tool_calls.empty? && evidence.reply_rendered?(response: pipeline_response, emitted: full_text)
+                      Legion::LLM::API::ResponseDelivery.rendered!(env: env, executor: executor, response_id: done_payload[:response_id]) { full_text }
+                    end
+                  rescue IOError, Errno::EPIPE, Errno::ECONNRESET, Errno::ECONNABORTED => e
+                    handle_exception(e, level: :warn, handled: true, operation: 'llm.api.inference.disconnect', request_id: request_id)
                   rescue StandardError => e
                     handle_exception(e, level: :error, handled: false, operation: 'llm.api.inference.stream', request_id: request_id)
                     emit_sse_event(out, 'error', { code: 'stream_error', message: e.message })
                   end
+                  Legion::LLM::API::ResponseDelivery.wrap(env: env, body: rendered)
                 else
                   exec_t0           = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC)
                   pipeline_response = executor.call
@@ -225,11 +221,12 @@ module Legion
                   log.debug("[llm][api][namespaces][inference] action=executor_call duration_ms=#{exec_ms} request_id=#{request_id}")
 
                   raw_msg     = pipeline_response.message
-                  content     = extract_text_content(raw_msg.is_a?(Hash) ? (raw_msg[:content] || raw_msg['content']) : raw_msg)
+                  answer      = extract_text_content(raw_msg.is_a?(Hash) ? (raw_msg[:content] || raw_msg['content']) : raw_msg)
                   routing     = pipeline_response.routing || {}
                   tokens      = pipeline_response.tokens || {}
-                  tool_calls  = Legion::LLM::API::Translators::OpenAIResponse.build_tool_calls(pipeline_response)
-                  stop_reason = pipeline_response.stop&.dig(:reason)&.to_s
+                  tool_calls  = Legion::LLM::API::Translators::OpenAIResponse.build_tool_calls(pipeline_response, native: true)
+                  stop_reason = Legion::LLM::API::Translators::OpenAIResponse.native_stop_reason(response: pipeline_response, tool_calls: tool_calls)
+                  content = Legion::LLM::API::Translators::OpenAIResponse.with_server_transcript(response: pipeline_response, content: answer)
 
                   log_api_completion_summary(
                     namespace:         'namespaces][inference',
@@ -244,6 +241,7 @@ module Legion
 
                   payload = {
                     request_id:           request_id,
+                    response_id:          pipeline_response.id,
                     content:              content,
                     tool_calls:           tool_calls,
                     stop_reason:          stop_reason,
@@ -258,8 +256,21 @@ module Legion
                   }
                   payload[:thinking] = pipeline_response.thinking if include_thinking && pipeline_response.thinking
                   payload.compact!
-                  json_response(payload, status_code: 200)
+                  json = json_response(payload, status_code: 200)
+                  if %w[end_turn stop_sequence stop].include?(stop_reason) && tool_calls.empty? && !content.strip.empty?
+                    Legion::LLM::API::ResponseDelivery.rendered!(env: env, executor: executor, response_id: payload[:response_id]) { answer }
+                    Legion::LLM::API::ResponseDelivery.rendered_transcript!(env: env, executor: executor) { Digest::SHA256.hexdigest(content) }
+                  end
+                  Legion::LLM::API::ResponseDelivery.wrap(env: env, body: json)
                 end
+              rescue Legion::LLM::Errors::InvalidRequest => e
+                translate_invalid_request(e, dialect: :native, operation: 'llm.api.namespaces.native.inference.invalid_request')
+              rescue Legion::LLM::Errors::InvalidHeader => e
+                translate_invalid_header(e, operation: 'llm.api.namespaces.native.inference.invalid_header')
+              rescue Legion::LLM::Errors::NoLaneAvailable => e
+                translate_no_lane_available(e, operation: 'llm.api.namespaces.native.inference.no_lane_available')
+              rescue Legion::LLM::Errors::EscalationExhausted => e
+                translate_escalation_exhausted(e, operation: 'llm.api.namespaces.native.inference.escalation_exhausted')
               rescue Legion::LLM::Errors::RoutingRejected => e
                 translate_routing_rejected(e, dialect: :native, operation: 'llm.api.inference.routing_rejected')
               rescue Legion::LLM::AuthError => e

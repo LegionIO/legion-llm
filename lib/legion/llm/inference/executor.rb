@@ -1,12 +1,16 @@
 # frozen_string_literal: true
 
 require 'concurrent'
+require 'digest'
 require 'faraday'
 
 require_relative '../publisher_identity'
 require_relative '../tools/special'
 require_relative '../tools/mcp_execution'
+require 'legion/llm/tools/progress'
 require 'legion/llm/inference/background'
+require 'legion/llm/inference/executor/failure_accounting'
+require 'legion/llm/inference/steps/human_turn'
 require_relative 'native_tool_loop'
 require_relative 'route_attempts'
 require_relative 'executor/routing'
@@ -19,6 +23,7 @@ module Legion
     module Inference
       class Executor
         include Legion::Logging::Helper
+        include Legion::LLM::Inference::Executor::FailureAccounting
         include NativeToolLoop
         include RouteAttempts
         include Routing
@@ -29,6 +34,7 @@ module Legion
         include Steps::Rbac
         include Steps::Classification
         include Steps::Billing
+        include Legion::LLM::Inference::Steps::HumanTurn
         include Steps::GaiaAdvisory
         include Steps::PostResponse
         include Steps::RagContext
@@ -36,6 +42,57 @@ module Legion
         attr_reader :request, :profile, :timeline, :tracing, :enrichments,
                     :audit, :warnings, :discovered_tools, :confidence_score
         attr_accessor :tool_event_handler
+        attr_writer :client_closed
+
+        # Only the renderer knows the exact assistant text delivered to the
+        # client. The target contains identifiers, independent of advice credit.
+        def rendered_reply_target(plain: false, **)
+          target = plain ? @plain_reply_target : @rendered_reply_target
+          target if target && (plain ? completed_plain_response? : completed_human_response?)
+        end
+
+        # Internal handoff to the Rack response owner. Never serialize the
+        # principal, scoped selection or its source IDs in an inference response.
+        def delivery_receipt(on_artifact: nil, **)
+          return unless @delivery_receipt
+          return if @gaia_handoff && !block_given?
+
+          unless gaia_guidance_current?
+            @delivery_receipt = nil
+            return
+          end
+
+          prompt = @gaia_projection&.dig(:visible_prompt)
+          artifact = @gaia_handoff&.artifact || @gaia_projection&.dig(:artifact)
+          return @delivery_receipt unless prompt || artifact
+
+          # The provider's final answer and the client's renderer must agree.
+          # The response body owner checks the write separately. No answer
+          # text or renderer block is kept on the receipt.
+          applied = @delivery_receipt.fetch(:applied)
+          rendered = block_given? ? yield : nil
+          if artifact
+            # A stream can include narration from earlier tool rounds.
+            size = @plain_reply_target&.dig(:terminal_bytes)
+            rendered = rendered.byteslice(-size, size) if size && rendered.is_a?(String) && rendered.bytesize > size
+            if gaia_artifact_visible?(artifact: artifact, rendered: rendered)
+              on_artifact&.call(rendered)
+            else
+              applied = applied.merge(adjustment_ids: (applied[:adjustment_ids] - [artifact.fetch(:id)]).freeze)
+            end
+          end
+          if prompt && final_line?(text: @raw_response.text, line: prompt[:text]) && final_line?(text: rendered, line: prompt[:text])
+            visible = [prompt.fetch(:id)].freeze
+            applied = applied.merge(adjustment_ids: (applied[:adjustment_ids] | visible).freeze, visible_adjustment_ids: visible)
+          end
+
+          @delivery_receipt.merge(applied: applied.freeze).freeze if applied.values_at(:adjustment_ids, :behavioral_synapse_ids, :trace_ids).any?(&:any?)
+        end
+
+        def final_line?(text:, line:)
+          text.is_a?(String) && text.valid_encoding? && text.chomp.rpartition("\n").last == line
+        end
+        private :final_line?
 
         def context_accounting
           @context_accounting ||= ContextAccounting.empty
@@ -58,7 +115,7 @@ module Legion
 
         PRE_PROVIDER_STEPS = %i[
           tracing_init idempotency conversation_uuid context_load
-          rbac classification billing gaia_advisory tier_assignment rag_context
+          rbac classification billing human_turn gaia_advisory tier_assignment rag_context
           trigger_match sticky_runners skill_injector tool_history_inject tool_discovery
           routing request_normalization token_budget
         ].freeze
@@ -104,7 +161,7 @@ module Legion
         ToolResultEvent = Struct.new(:result, :tool_call_id, :tool_name, :started_at, :status, keyword_init: true)
 
         def initialize(request)
-          @request = request
+          @request = extract_turn_origin(request: request)
           @profile = Profile.derive(request.caller)
           @timeline = Timeline.new
           @tracing = nil
@@ -113,7 +170,13 @@ module Legion
           @warnings = []
           @timestamps = { received: Time.now }
           @raw_response = nil
-          @exchange_id = nil
+          # HTTP clients can reuse an ID, and a direct caller can pass its
+          # thread ID as the request ID. Keep one stable Ledger reference
+          # per execution, including preflight and provider retries.
+          if (request.caller.is_a?(Hash) && request.caller[:path]) || Legion::LLM::Inference::AuditPublisher.thread_request?(request:)
+            @execution_request_id = Legion::LLM::Inference::Tracing.exchange_id
+          end
+          @exchange_id = @execution_request_id
           @discovered_tools = []
           @triggered_tools = []
           @resolved_provider = nil
@@ -152,14 +215,15 @@ module Legion
         end
 
         def call
-          set_log_context
-          Thread.current[:legion_llm_in_pipeline] = true
+          previous = set_log_context
           log.debug "[llm][executor] action=call request_id=#{@request.id} profile=#{@profile}"
           execute_steps
           build_response
+        rescue StandardError, NotImplementedError => e
+          account_failed_execution(error: e)
+          raise
         ensure
-          Thread.current[:legion_llm_in_pipeline] = nil
-          clear_log_context
+          restore_log_context(previous: previous)
         end
 
         # SSOT v4 §19 streaming preflight. Runs the pre-provider steps and, when
@@ -176,33 +240,35 @@ module Legion
         # inline). The selected AttemptContext, Router, and lease are retained on
         # the executor and reused by the subsequent call_stream.
         def stream_preflight!
-          set_log_context
-          Thread.current[:legion_llm_in_pipeline] = true
+          previous = set_log_context
           log.debug "[llm][executor] action=stream_preflight request_id=#{@request.id} profile=#{@profile}"
           execute_pre_provider_steps
           @pre_provider_steps_done = true
           ssot_v3_stream_preflight
+        rescue StandardError, NotImplementedError => e
+          account_failed_execution(error: e)
+          raise
         ensure
-          Thread.current[:legion_llm_in_pipeline] = nil
-          clear_log_context
+          restore_log_context(previous: previous)
         end
 
         def call_stream(stream_observer: nil, &block)
           @stream_observer = stream_observer
           return call unless block
 
-          set_log_context
-          Thread.current[:legion_llm_in_pipeline] = true
+          previous = set_log_context
           log.debug "[llm][executor] action=call_stream request_id=#{@request.id} profile=#{@profile}"
           execute_pre_provider_steps unless @pre_provider_steps_done
           step_provider_call_stream(&block)
           execute_post_provider_steps
           build_response
+        rescue StandardError, NotImplementedError => e
+          account_failed_execution(error: e)
+          raise
         ensure
           release_preflight_lease
           @stream_observer = nil
-          Thread.current[:legion_llm_in_pipeline] = nil
-          clear_log_context
+          restore_log_context(previous: previous)
         end
 
         # Release the streaming preflight DispatchLease (SSOT v3 §15.2). Always
@@ -225,11 +291,10 @@ module Legion
         # requests internally — the executor is format-agnostic.
         def call_responses(stream: false, stream_observer: nil, **, &block)
           @stream_observer = stream_observer
-          set_log_context
-          Thread.current[:legion_llm_in_pipeline] = true
+          previous = set_log_context
           log.debug "[llm][executor] action=call_responses->canonical request_id=#{@request.id} profile=#{@profile} stream=#{stream}"
 
-          execute_pre_provider_steps
+          execute_pre_provider_steps unless @pre_provider_steps_done
           if stream && block
             step_provider_call_stream(&block)
           else
@@ -237,24 +302,32 @@ module Legion
           end
           execute_post_provider_steps
           build_response
+        rescue StandardError, NotImplementedError => e
+          account_failed_execution(error: e)
+          raise
         ensure
-          Thread.current[:legion_llm_in_pipeline] = nil
+          release_preflight_lease
           @stream_observer = nil
-          clear_log_context
+          restore_log_context(previous: previous)
         end
 
         private
 
         def set_log_context
-          Thread.current[:legion_log_request_id] = @request.id
-          Thread.current[:legion_log_conv_id] = @request.conversation_id
+          # A tool can run a nested inference on this fiber. The next round
+          # still belongs to the caller, including after a rejected attempt.
+          thread = Thread.current
+          fields = %i[legion_llm_in_pipeline legion_log_request_id legion_log_conv_id legion_log_exchange_id legion_log_chain_id]
+          previous = fields.to_h { |key| [key, thread[key]] }
+          thread[:legion_llm_in_pipeline] = true
+          thread[:legion_log_request_id] = @request.id
+          thread[:legion_log_conv_id] = @request.conversation_id
+          thread[:legion_log_exchange_id] = @exchange_id
+          previous
         end
 
-        def clear_log_context
-          Thread.current[:legion_log_request_id] = nil
-          Thread.current[:legion_log_conv_id] = nil
-          Thread.current[:legion_log_exchange_id] = nil
-          Thread.current[:legion_log_chain_id] = nil
+        def restore_log_context(previous:, **)
+          previous&.each { |key, value| Thread.current[key] = value }
         end
 
         def registry_tool_limit
@@ -306,6 +379,12 @@ module Legion
 
         def step_idempotency; end
 
+        # Service calls skip conversation setup. Keep the audit, meter and
+        # returned response together without opening conversation history.
+        def response_conversation_id
+          @response_conversation_id ||= @request.conversation_id || "conv_#{SecureRandom.hex(8)}"
+        end
+
         def step_conversation_uuid
           if @request.conversation_id
             Thread.current[:legion_log_conv_id] = @request.conversation_id
@@ -313,26 +392,28 @@ module Legion
             return
           end
 
-          new_id = "conv_#{SecureRandom.hex(8)}"
+          new_id = response_conversation_id
           @request = @request.with(conversation_id: new_id)
           Thread.current[:legion_log_conv_id] = new_id
           log.debug "[llm][executor] action=step_conversation_uuid generated=#{new_id}"
         end
 
         def step_context_load
-          conv_id = @request.conversation_id
+          conv_id = Legion::LLM::Inference::Conversation.history_key(request: @request)
           @context_accounting[:component_status][:context_load] = :observed
           return unless conv_id
 
+          @stored_dialogue = []
+          @history_submission = submission_fingerprint(conversation_id: conv_id)
           loaded_history = nil
           projection = nil
-          Legion::LLM::Inference::Conversation.with_history_snapshot(conversation_id: conv_id, wait: false) do |snapshot|
+          Legion::LLM::Inference::Conversation.with_history_snapshot(conversation_id: conv_id, wait: false, visible_only: true) do |snapshot|
             loaded_history = snapshot.messages
             curator = Legion::LLM::Context::Curator.new(conversation_id: conv_id)
             projection = context_history_projection(snapshot: snapshot, curator: curator, conversation_id: conv_id)
           end
           unless loaded_history
-            snapshot = Legion::LLM::Inference::Conversation.read_snapshot(conversation_id: conv_id)
+            snapshot = Legion::LLM::Inference::Conversation.read_snapshot(conversation_id: conv_id, visible_only: true)
             if snapshot
               loaded_history = snapshot.messages
               curator = Legion::LLM::Context::Curator.new(conversation_id: conv_id)
@@ -375,8 +456,12 @@ module Legion
             )
           end
           record_history_archive(accounting: projection[:archive]) if projection[:archive]
-          history = reject_client_resent_history(projection[:messages])
-          @enrichments['context:conversation_history'] = history
+          state = Legion::LLM::Inference::Conversation.replay_state(conversation_id: conv_id) if conv_id.is_a?(Legion::LLM::Inference::Conversation::HistoryKey)
+          @delta_snapshot = state if @request.history_mode == :delta && @turn_origin
+          restore_delivered_tools(state: state, history: projection[:messages])
+          history = reject_client_resent_history(projection[:messages], state: state)
+          @enrichments['context:conversation_history'] = projected_history_results(history: history)
+          @stored_dialogue = stored_dialogue(history: history, state: state)
           @timeline.record(
             category: :internal, key: 'context:loaded',
             direction: :internal, detail: "loaded #{history.size} prior messages",
@@ -385,6 +470,7 @@ module Legion
         end
 
         def context_history_projection(snapshot:, curator:, conversation_id:, maintenance: true)
+          @protected_conversation_context = snapshot.protected_context
           intent = maintenance ? Legion::LLM::Inference::Conversation.pending_archive(snapshot: snapshot) : nil
           return if snapshot.messages.empty? && intent.nil?
 
@@ -467,20 +553,136 @@ module Legion
                    "messages_dropped=#{dropped_count} retained=#{accounting[:after_count]} tokens_freed=#{accounting[:tokens_freed]}")
         end
 
-        # Drop stored-history messages the client already re-sent in
-        # @request.messages, matched by (role, content-text) fingerprint. Prevents
-        # the same turns reaching the provider twice (structured messages +
-        # injected system text). See step_context_load.
-        def reject_client_resent_history(history)
-          resent = Array(@request.messages).to_set { |m| history_dedup_key(m) }
-          Array(history).reject { |m| resent.include?(history_dedup_key(m)) }
+        # A shortened replay can repeat either side of an older exchange.
+        # Only a confirmed pair establishes where that replay began.
+        def replay_boundary(client:, history:, state:, **)
+          return unless state && (@request.history_mode == :replay || @replayed_continuation) && client.length >= 3 && history.length >= client.length
+
+          first = client.index { |message| message.role != :system }
+          return unless first && client[first].role == :user
+
+          original = state.replayed_prompts(messages: client).key(first)
+          state.position_for(message_id: original) if original
+        end
+        private :replay_boundary
+
+        def reject_client_resent_history(history, state: nil, **)
+          client = Array(@request.messages)
+          distinct = @request.history_mode == :delta && client.last&.role == :user && client[...-1].all? { |message| message.role == :system }
+          if @request.history_mode == :replay && client.one? && client.first.role == :user
+            # A singleton can repeat an answered question. The latest
+            # pending user item may still be the caller's own copy.
+            last_reply = Array(history).rindex { |row| row[:role].to_s == 'assistant' && Array(row[:tool_calls]).empty? }
+          end
+          pending = {}
+          resent = (distinct ? client[...-1] : client).to_set { |message| history_dedup_key(message, pending:) }
+          boundary = replay_boundary(client: client, history: history, state: state)
+          repeated = state&.replayed_client_prompt(messages: client) if history&.any? && !@history_submission && @turn_origin && client.last&.role == :tool
+          if state && history&.any? && dialogue_input?
+            answers, tool_answers = submitted_answers(history: history, state: state)
+            # A fresh occurrence may repeat earlier wording. Only the
+            # prefix was re-sent as history in that case.
+            prefix = @history_submission ? client[...-1].to_set { |message| history_dedup_key(message, pending:) } : resent
+          end
+          pending.clear
+          Array(history).reject.with_index do |row, index|
+            next true if @replayed_result_ids && row.is_a?(Hash) && @replayed_result_ids.include?(row[:id])
+
+            entry = row.is_a?(Hash) ? state&.binding_for(message_id: row[:id]) : nil
+            client_prompt = entry&.dig(:client_prompt_id)
+            next true if repeated && client_prompt == repeated
+
+            submission = answers && entry&.dig(:submission)
+            if submission
+              next true if submission == @history_submission
+              next true if superseded_attempt?(pair: answers[submission], row: row, client_prompt: client_prompt, state: state, tools: tool_answers)
+            end
+            next false if last_reply && index < last_reply && row[:role].to_s == 'user'
+            next false if boundary && entry && row[:role] != :system && state.position_for(message_id: row[:id]) < boundary
+
+            keys = submission ? prefix : resent
+            next false if keys.empty?
+
+            key = history_dedup_key(row, pending:)
+            keys.include?(key) || (key.first == :tool && keys.include?([:tool, key[1], nil]))
+          end
         end
 
-        def history_dedup_key(msg)
-          role = msg.is_a?(Hash) ? (msg[:role] || msg['role']) : msg.role
-          content = msg.is_a?(Hash) ? (msg[:content] || msg['content']) : msg.content
-          [role.to_s, ContextAccounting.content_text(content).to_s.strip]
+        def superseded_attempt?(pair:, row:, client_prompt:, state:, tools:, **)
+          return false unless pair
+          return true if pair.empty? || (client_prompt && pair.first != client_prompt)
+          return false if pair.include?(row[:id])
+          return true if Array(row[:tool_calls]).empty? && row[:role] != :tool
+          return false if client_prompt || tools[row[:id]] == pair.last
+
+          !state.binding_for(message_id: pair.last)&.dig(:client_prompt_id)
         end
+        private :superseded_attempt?
+
+        # Multiple transport attempts remain in the journal. On later
+        # turns show a single pair, preferring the last confirmed answer.
+        def submitted_answers(history:, state:, **)
+          pairs = {}
+          unconfirmed = {}
+          tools = {}
+          visible = {}
+          history.each do |row|
+            next unless row.is_a?(Hash) && row[:id]
+
+            visible[row[:id]] = row[:role]
+            if row[:role] == :tool || Array(row[:tool_calls]).any?
+              tools[row[:id]] = nil
+              next
+            end
+            next unless row[:role] == :assistant
+
+            answer = state.binding_for(message_id: row[:id])
+            next unless answer&.dig(:submission)
+
+            input = generated_prompt(state: state, answer: answer, tools: tools)
+            unless answer[:delivered_prompt_id]
+              unconfirmed[answer[:submission]] = [input, row[:id]] if visible[input] == :user
+              next
+            end
+
+            # Curation can retain an answer while removing its repeated
+            # question. Never associate that answer with a different row.
+            pairs[answer[:submission]] ||= []
+            next unless visible[answer[:delivered_prompt_id]] == :user
+
+            active = state.active_answer(entry: answer)
+            pairs[answer[:submission]] = active.values_at(:delivered_prompt_id, :message_id) if active
+          end
+          prompt, answer = state.latest_pair
+          prompt = state.binding_for(message_id: answer[:client_prompt_id]) if answer&.dig(:client_prompt_id)
+          if prompt&.dig(:submission) && prompt[:submission] == answer[:submission] && !pairs[prompt[:submission]]&.any?
+            complete = visible[prompt[:message_id]] == :user && visible[answer[:message_id]] == :assistant
+            pairs[prompt[:submission]] = complete ? [prompt[:message_id], answer[:message_id]] : []
+          end
+          [unconfirmed.merge(pairs), tools]
+        end
+
+        # Keep a server tool result with the answer generated on that attempt.
+        # Client handoffs have their own prompt binding. Generated rows alone
+        # do not prove delivery or authorize new observations.
+        def generated_prompt(state:, answer:, tools:, **)
+          return unless answer[:origin] == :generated
+          return answer[:client_prompt_id] if answer[:client_prompt_id]
+
+          index = state.position_for(message_id: answer[:message_id])
+          return unless index&.positive?
+
+          (index - 1).downto(0) do |position|
+            entry = state.entries.fetch(position)
+            break unless entry[:submission] == answer[:submission]
+            return entry[:message_id] if entry[:origin] == :input
+            break unless entry[:origin] == :generated && tools.key?(entry[:message_id])
+
+            tools[entry[:message_id]] = answer[:message_id]
+          end
+          nil
+        end
+        private :generated_prompt
 
         def maybe_compact_history(_conv_id, history)
           # Summarization can invoke a child inference; never recursively compact.
@@ -521,18 +723,24 @@ module Legion
           )
         end
 
-        def dispatch_native_tool_call(tool_call, round)
+        def dispatch_native_tool_call(tool_call, round, batch: nil, &stream)
+          previous_scope = ::Thread.current[:legion_current_tool_scope]
+          previous_batch = ::Thread.current[:legion_current_tool_batch]
+          ::Thread.current[:legion_current_tool_scope] = tool_conversation_scope
+          ::Thread.current[:legion_current_tool_batch] = batch
           normalized_call = normalize_native_tool_call(tool_call)
           source = find_tool_source(normalized_call[:name])
           log.debug "[llm][executor] action=dispatch_native_tool_call round=#{round} tool=#{normalized_call[:name]} source_type=#{source[:type]}"
-          emit_tool_call_event(normalized_call, round, source: source, metadata: Tools::MCPExecution.metadata_for(source))
+          started = emit_tool_call_event(normalized_call, round, source: source, metadata: Legion::LLM::Tools::MCPExecution.metadata_for(source))
           tool_exchange_id = Tracing.exchange_id
-          result = Tools::MCPExecution.dispatch(
-            tool_call:   normalized_call,
-            source:      source,
-            definition:  native_dispatch_tools[normalized_call[:name].to_sym],
-            exchange_id: tool_exchange_id
-          )
+          result = Legion::LLM::Tools::Progress.during(request: @request, tool_call: started, stream: stream) do
+            Legion::LLM::Tools::MCPExecution.dispatch(
+              tool_call:   normalized_call,
+              source:      source,
+              definition:  native_dispatch_tools[normalized_call[:name].to_sym],
+              exchange_id: tool_exchange_id
+            )
+          end
           record_tool_execution(tool_call_id: normalized_call[:id], tool_name: normalized_call[:name],
                                 arguments: normalized_call[:arguments], source: source, result: result,
                                 exchange_id: tool_exchange_id)
@@ -555,10 +763,34 @@ module Legion
           )
           result
         ensure
+          ::Thread.current[:legion_current_tool_scope] = previous_scope
+          ::Thread.current[:legion_current_tool_batch] = previous_batch
           Thread.current[:legion_current_tool_call_id] = nil
           Thread.current[:legion_current_tool_name] = nil
           Thread.current[:legion_current_tool_started_at] = nil
           Thread.current[:legion_current_tool_history_index] = nil
+        end
+
+        # A runner can scope short-lived results to this principal and chat.
+        # Never accept the scope from the model or put caller details on the wire.
+        def tool_conversation_scope
+          return if @request.conversation_id.to_s.empty? || metering_capture_privacy_blocked?
+
+          caller = @request.caller
+          return unless caller.is_a?(Hash)
+
+          principal = caller[:requested_by]
+          return unless principal.is_a?(Hash)
+          return if Legion::LLM::PublisherIdentity.generic_requested_by?(principal)
+
+          key = Legion::LLM::Inference::Conversation.history_key(request: @request)
+          return Digest::SHA256.hexdigest(Legion::JSON.dump([key.scope, key.public_id])).freeze if key.is_a?(Legion::LLM::Inference::Conversation::HistoryKey)
+
+          identity = extract_rbac_caller_id
+          return if identity.to_s.empty? || identity.to_s == 'anonymous'
+
+          scope = [caller[:tenant_id], principal[:tenant_id], principal[:type], principal[:principal_id], identity, @request.conversation_id]
+          Digest::SHA256.hexdigest(Legion::JSON.dump(scope)).freeze
         end
 
         # G3: the tool loop carries Canonical::ToolCall — the dispatcher is a
@@ -575,14 +807,15 @@ module Legion
 
         def native_tool_result_content(result)
           status = result[:status] || result['status']
-          if status.respond_to?(:to_sym) && status.to_sym == :error
+          if status.to_s == 'error' && result[:result].nil? && result['result'].nil?
             raw = Legion::LLM::Tools::Dispatcher.error_log_detail(result)
             return raw unless raw.to_s.empty?
           end
 
-          raw = result[:result] || result[:content] || result[:error] ||
-                result['result'] || result['content'] || result['error']
-          raw.is_a?(String) ? raw : Legion::JSON.dump(raw || {})
+          raw = result.values_at(:result, :content, :error, 'result', 'content', 'error').find { |value| !value.nil? }
+          return raw if raw.is_a?(String)
+
+          Legion::JSON.dump(raw.nil? ? {} : raw)
         end
 
         def execute_pre_provider_steps
@@ -706,6 +939,7 @@ module Legion
             @pending_tool_history << {
               tool_call_id:  tc_id,
               pending_index: pending_index,
+              submission:    @submitted_attempts,
               tool_name:     tc_name,
               args:          tc_args,
               result:        nil,
@@ -720,11 +954,14 @@ module Legion
           Thread.current[:legion_current_tool_name] = tc_name
           Thread.current[:legion_current_tool_started_at] = started_at
 
-          @stream_observer&.server_tool_started(tool_call: typed_call)
-          @tool_event_handler&.call(
-            type: :tool_call, tool_call_id: tc_id, tool_name: tc_name,
-            arguments: tc_args, round: round, started_at: started_at
-          )
+          deliver_tool_event do
+            @stream_observer&.server_tool_started(tool_call: typed_call)
+            @tool_event_handler&.call(
+              type: :tool_call, tool_call_id: tc_id, tool_name: tc_name,
+              arguments: tc_args, round: round, started_at: started_at
+            )
+          end
+          typed_call
         end
 
         def emit_tool_result_event(tool_result)
@@ -742,33 +979,40 @@ module Legion
           is_error = status.to_s == 'error' || (raw.is_a?(Hash) && (raw[:error] || raw['error']) ? true : false)
 
           completed_call = @pending_tool_history_mutex.synchronize do
-            entry = @pending_tool_history.find { |e| e[:tool_call_id] == tc_id && e[:result].nil? }
-            entry ||= @pending_tool_history[Thread.current[:legion_current_tool_history_index]]
-            if entry
-              entry[:result] = result_str.is_a?(String) ? result_str : result_str.to_s
-              entry[:error]  = is_error
-              if entry[:typed_call]
-                entry[:typed_call] = entry[:typed_call].with_result(
-                  result:      result_str,
-                  status:      is_error ? :error : :success,
-                  duration_ms: duration_ms,
-                  finished_at: finished_at
-                )
-              end
+            index = Thread.current[:legion_current_tool_history_index]
+            entry = if index
+                      @pending_tool_history[index]
+                    else
+                      @pending_tool_history.find { |e| e[:tool_call_id] == tc_id && e[:result].nil? }
+                    end
+            unless entry && entry[:tool_call_id] == tc_id && entry[:result].nil? && (!entry[:tool_name] || entry[:tool_name] == tc_name)
+              raise Legion::LLM::PipelineError.new('Tool result does not match a pending invocation', step: :tool_calls)
+            end
+
+            entry[:result] = result_str
+            entry[:error]  = is_error
+            if entry[:typed_call]
+              entry[:typed_call] = entry[:typed_call].with_result(
+                result:      result_str,
+                status:      is_error ? :error : :success,
+                duration_ms: duration_ms,
+                finished_at: finished_at
+              )
             end
           end
 
           log.debug("[pipeline][tool-result] action=emit id=#{tc_id} tool=#{tc_name} status=#{is_error ? :error : :success} duration_ms=#{duration_ms}")
           log.info("[pipeline][tool-result] id=#{tc_id} tool=#{tc_name} duration_ms=#{duration_ms}")
 
-          @tool_event_handler&.call(
-            type: :tool_result, tool_call_id: tc_id, tool_name: tc_name,
-            result: result_str[0, Legion::Settings[:llm][:compliance][:tool_audit_result_max_chars]], result_size: result_str.bytesize, status: is_error ? :error : :success,
-            started_at: started_at, finished_at: finished_at, duration_ms: duration_ms
-          )
-
           publish_tool_audit(tc_id, tc_name, result_str, is_error, duration_ms, started_at, finished_at)
-          @stream_observer&.server_tool_completed(tool_call: completed_call)
+          deliver_tool_event do
+            @tool_event_handler&.call(
+              type: :tool_result, tool_call_id: tc_id, tool_name: tc_name,
+              result: result_str[0, Legion::Settings[:llm][:compliance][:tool_audit_result_max_chars]], result_size: result_str.bytesize, status: is_error ? :error : :success,
+              started_at: started_at, finished_at: finished_at, duration_ms: duration_ms
+            )
+            @stream_observer&.server_tool_completed(tool_call: completed_call)
+          end
         end
 
         def publish_tool_audit(tc_id, tc_name, result_str, is_error, duration_ms, started_at, finished_at)
@@ -788,35 +1032,34 @@ module Legion
           audits = @deferred_tool_audits.dup
           @deferred_tool_audits.clear
 
-          request_id      = @request.id
-          conversation_id = @request.conversation_id
-          exchange_id     = @exchange_id
+          references = { request_id: @request.id, conversation_id: @request.conversation_id || @response_conversation_id, exchange_id: @exchange_id }
+          references.merge!(Legion::LLM::Inference::AuditPublisher.execution_references(request: @request, execution_id: @execution_request_id))
           caller_data     = @request.caller
           classification  = @request.classification
           tracing         = @tracing
 
           Concurrent::Promises.future do
-            audits.each do |audit|
+            audits.each_with_index do |audit, position|
               event = {
-                request_id:      request_id,
-                conversation_id: conversation_id,
-                exchange_id:     exchange_id,
-                tool_name:       audit[:tc_name],
-                tool_call:       {
+                **references,
+                tool_name:      audit[:tc_name],
+                tool_call:      {
                   id:          audit[:tc_id],
+                  index:       position + 1,
                   name:        audit[:tc_name],
-                  status:      audit[:is_error] ? :error : :success,
+                  source:      audit[:source],
+                  status:      audit[:status] || (audit[:is_error] ? :error : :success),
                   duration_ms: audit[:duration_ms],
                   started_at:  audit[:started_at],
                   finished_at: audit[:finished_at]
-                },
-                result:          audit[:result_str][0, result_limit],
-                caller:          caller_data,
-                classification:  classification,
-                tracing:         tracing,
-                timestamp:       audit[:finished_at],
-                request_type:    'tool'
-              }
+                }.compact,
+                result:         audit[:result_str]&.[](0, result_limit),
+                caller:         caller_data,
+                classification: classification,
+                tracing:        tracing,
+                timestamp:      audit[:finished_at] || audit[:started_at],
+                request_type:   'tool'
+              }.compact
               Legion::LLM::Audit.emit_tools(event)
             rescue StandardError => e
               Legion::Logging.log.warn("[llm][pipeline] publish_tool_audit failed tool=#{audit[:tc_name]}: #{e.message} — spooling")
@@ -940,7 +1183,7 @@ module Legion
           @extracted_tokens ||= extract_tokens
           input_tokens  = @extracted_tokens.respond_to?(:input_tokens)  ? @extracted_tokens.input_tokens.to_i  : 0
           output_tokens = @extracted_tokens.respond_to?(:output_tokens) ? @extracted_tokens.output_tokens.to_i : 0
-          tier = @audit.dig(:'routing:provider_selection', :data, :tier)
+          tier = @resolved_tier || @audit.dig(:'routing:provider_selection', :data, :tier)
           latency_ms = if @timestamps[:provider_start] && @timestamps[:provider_end]
                          ((@timestamps[:provider_end] - @timestamps[:provider_start]) * 1000).round
                        else
@@ -952,11 +1195,26 @@ module Legion
                             0
                           end
           agent = request_agent_context
-          actual_cost = @audit.dig(:'provider:response', :data, :estimated_cost_usd)
-          cost_usd = actual_cost || estimate_cost(input_tokens, output_tokens)
+          accounting = submission_accounting
+          cost_usd = if accounting
+                       accounting[:cost_usd]
+                     else
+                       @audit.dig(:'provider:response', :data, :estimated_cost_usd) || estimate_cost(input_tokens, output_tokens)
+                     end
           log.debug("[pipeline][metering] action=build provider=#{@resolved_provider} model=#{@resolved_model} input=#{input_tokens} output=#{output_tokens}")
           capture_content = metering_capture_content?
-          event = Steps::Metering.build_event(
+          attempts = @route_attempts.map do |attempt|
+            attempt.slice(:provider, :provider_instance, :model, :tier, :operation, :dispatch_path, :status)
+          end
+          routing = {
+            provider_instance:     @resolved_instance,
+            dispatch_path:         attempts.last&.dig(:dispatch_path),
+            route_attempts:        attempts.size,
+            route_attempt_details: attempts
+          }
+          reason = @raw_response.is_a?(Legion::Extensions::Llm::Canonical::Response) ? @raw_response.stop_reason : nil
+          outcome = Legion::LLM::Inference::AuditPublisher.terminal_failure(reason: reason, submitted: @submitted_attempts.to_i.positive?)
+          event = Legion::LLM::Inference::Steps::Metering.build_event(
             provider:           @resolved_provider,
             model_id:           @resolved_model,
             offering_id:        @resolved_offering_id,
@@ -970,11 +1228,12 @@ module Legion
             input_tokens:       input_tokens,
             output_tokens:      output_tokens,
             thinking_tokens:    provider_thinking_tokens_for_accounting,
+            reported_usage:     accounting&.fetch(:tokens),
             latency_ms:         latency_ms,
             wall_clock_ms:      wall_clock_ms,
             cost_usd:           cost_usd,
-            request_id:         @request.id,
-            conversation_id:    @request.conversation_id,
+            request_id:         @execution_request_id || @request.id,
+            conversation_id:    response_conversation_id,
             correlation_id:     @tracing&.dig(:correlation_id),
             caller:             @request.caller,
             identity:           metering_identity,
@@ -985,8 +1244,11 @@ module Legion
             messages:           capture_content ? @request.messages : nil,
             response_content:   capture_content ? extract_response_content : nil,
             response_thinking:  capture_content ? extract_thinking : nil,
-            context_accounting: finalize_context_accounting
+            context_accounting: finalize_context_accounting.merge(accounting ? accounting[:context] : {}),
+            **routing, **outcome
           )
+          event.merge!(Legion::LLM::Inference::AuditPublisher.execution_references(request: @request, execution_id: @execution_request_id))
+          @meter_publication_started = true
           Steps::Metering.publish_or_spool(event)
           flush_deferred_tool_audits
         rescue StandardError => e
@@ -1064,13 +1326,6 @@ module Legion
           nil
         end
 
-        def metering_model_id
-          metadata = @resolved_offering_metadata
-          return @resolved_model unless metadata.is_a?(Hash)
-
-          metadata[:canonical_model_alias] || metadata['canonical_model_alias'] || @resolved_model
-        end
-
         def request_agent_context
           direct_agent = normalize_agent_context(@request.agent)
           return direct_agent unless direct_agent.empty?
@@ -1094,9 +1349,10 @@ module Legion
         end
 
         def step_context_store
-          conv_id = @request.conversation_id
+          conv_id = Legion::LLM::Inference::Conversation.history_key(request: @request)
           return unless conv_id
 
+          @protected_conversation_context ||= gaia_guidance_dispatched? if conv_id.is_a?(Legion::LLM::Inference::Conversation::HistoryKey)
           assistant = nil
           response_text = canonical_response_text(@raw_response)
           if response_text && !response_text.empty?
@@ -1105,15 +1361,39 @@ module Legion
               role: :assistant, content: response_text,
               provider: @resolved_provider, model: @resolved_model,
               input_tokens: tokens.respond_to?(:input_tokens) ? tokens.input_tokens : nil,
-              output_tokens: tokens.respond_to?(:output_tokens) ? tokens.output_tokens : nil,
-              tool_calls: tool_loop_final_tool_calls
+              output_tokens: tokens.respond_to?(:output_tokens) ? tokens.output_tokens : nil
             )
           end
+          client_calls = pending_client_calls
+          # Direct Ruby callers return the result without a Rack write callback.
+          http = @request.caller.is_a?(Hash) && @request.caller[:path]
           receipt = Legion::LLM::Inference::Conversation.ingest_turn(
-            conversation_id: conv_id, messages: @request.messages, history_mode: @request.history_mode,
+            conversation_id: conv_id, messages: journal_input, history_mode: @replayed_continuation ? :replay : @request.history_mode,
+            protected_context: @protected_conversation_context, submission: @history_submission, previous_delivery: http && @gaia_advisory_reference&.dig(:delivered),
+            turn_context: gaia_context_for_history(pending: !client_calls.nil?),
+            client_calls: client_calls, client_results: @client_results,
             generated_messages: context_store_generated_messages, assistant_message: assistant,
             task_id: @request.respond_to?(:task_id) ? @request.task_id : nil
           )
+          # The owner may have deleted the conversation during generation.
+          return if receipt.nil? && Legion::LLM::Inference::Conversation.tombstoned?(conversation_id: conv_id)
+
+          if (@human_identity || receipt[:client_prompt_id]) && receipt[:assistant_message]
+            prompt_id = receipt[:client_prompt_id] || receipt[:request_messages].last&.dig(:id) || receipt[:matched_message_ids].last
+            target = { conversation_id: conv_id, generation: receipt.fetch(:generation), prompt_id: prompt_id,
+                       message_id: receipt[:assistant_message].fetch(:id) }
+            if receipt[:client_prompt_id]
+              @plain_reply_target = target.merge(plain: true).freeze if @pending_tool_history.empty?
+            else
+              @rendered_reply_target = target.freeze if @pending_tool_history.any? { |row| row[:typed_call] }
+              if @human_plain_text && @human_message.equal?(@request.messages.last) && @human_conversation_id == @request.conversation_id &&
+                 @pending_tool_history.all? { |row| row[:typed_call]&.success? }
+                plain = target.merge(plain: true)
+                plain[:terminal_bytes] = response_text.bytesize if @request.stream && @rendered_reply_target
+                @plain_reply_target = plain.freeze
+              end
+            end
+          end
           trigger_async_curation(
             conversation_id: conv_id, turn_messages: receipt[:request_messages] + receipt[:generated_messages],
             assistant_response: receipt[:assistant_message]&.dig(:content), generation: receipt[:generation]
@@ -1128,24 +1408,10 @@ module Legion
           )
         end
 
-        # Preserve the existing native-loop selection; journal only stored rows.
+        # Both loops append complete call/result pairs to the prepared input.
+        # The final assistant reply is persisted separately by step_context_store.
         def context_store_generated_messages
-          return [] unless @tool_loop_messages
-
-          @tool_loop_messages[@request.messages.size...-1] || []
-        end
-
-        # The owner projects final tool calls to the existing stored Hash shape.
-        def tool_loop_final_tool_calls
-          return nil if @tool_loop_messages.nil? || @tool_loop_messages.empty?
-
-          last = @tool_loop_messages.last
-          return nil unless last.is_a?(Legion::Extensions::Llm::Canonical::Message) && last.role.to_s == 'assistant'
-
-          tool_calls = last.tool_calls
-          return nil unless tool_calls && !tool_calls.empty?
-
-          tool_calls
+          @generated_tool_messages || []
         end
 
         def trigger_async_curation(conversation_id:, turn_messages:, assistant_response:, generation:)
@@ -1160,8 +1426,17 @@ module Legion
 
         def step_response_return
           populate_response_stats
-          fire_pipeline_observation
-          record_applied_to_gaia
+          @delivery_receipt = @gaia_handoff && gaia_handoff_receipt
+          return unless completed_human_response?
+
+          fire_pipeline_observation if @human_observation[:observed] == true
+          return unless gaia_guidance_dispatched?
+          return if @gaia_advisory_reference[:delivered]
+
+          applied = @gaia_projection.slice(:adjustment_ids, :behavioral_synapse_ids, :trace_ids, :context_key)
+          applied[:conversation_id] = @human_conversation_id
+          applied[:exchange_id] = @human_exchange_id
+          @delivery_receipt = { advisory_id: @gaia_projection.fetch(:advisory_id), identity: @human_identity, applied: applied.freeze }.freeze
         end
 
         def populate_response_stats
@@ -1181,47 +1456,53 @@ module Legion
         end
 
         def fire_pipeline_observation
-          return unless defined?(::Legion::Gaia) && ::Legion::Gaia.respond_to?(:observe_from_pipeline)
+          return unless defined?(Legion::Gaia.observe_from_pipeline) && defined?(Legion::Gaia.started?) && Legion::Gaia.started?
 
-          identity = @request.caller&.dig(:requested_by, :identity)
-          caller_type = @request.caller&.dig(:requested_by, :type)
-          return unless identity && caller_type&.to_sym == :human
-
-          exchange_id = @exchange_id || @request.id
-          ::Legion::Gaia.observe_from_pipeline(
-            identity:    identity,
-            caller:      @request.caller,
-            exchange_id: exchange_id
+          Legion::Gaia.observe_from_pipeline(
+            caller:          { requested_by: { type: :human, principal_id: @human_identity } },
+            conversation_id: @human_conversation_id,
+            exchange_id:     @human_exchange_id
           )
-        rescue StandardError => e
+        rescue IOError, SystemCallError, RuntimeError => e
           handle_exception(e, level: :warn, operation: 'llm.pipeline.response_return.observe_pipeline')
         end
 
-        def record_applied_to_gaia
-          return unless defined?(::Legion::Gaia) && ::Legion::Gaia.respond_to?(:record_response_applied)
-          return if @applied_signals[:advisory_id].nil? && @applied_signals[:behavioral_synapse_ids].empty?
+        def completed_human_response?
+          return false unless @human_identity && @human_exchange_id
 
-          identity = @request.caller&.dig(:requested_by, :identity)
-          ::Legion::Gaia.record_response_applied(
-            advisory_id: @applied_signals[:advisory_id],
-            identity:    identity,
-            applied:     @applied_signals.dup
-          )
-        rescue StandardError => e
-          handle_exception(e, level: :warn, operation: 'llm.pipeline.response_return.record_applied')
+          completed_plain_response?
+        end
+
+        def completed_plain_response?
+          successful_provider_response? && %i[end_turn stop_sequence].include?(@raw_response.stop_reason) && !@raw_response.text.to_s.strip.empty? && !@raw_response.tool_call?
+        end
+
+        def successful_provider_response?
+          return false unless @route_attempts.last&.fetch(:status) == :success && @raw_response.is_a?(Legion::Extensions::Llm::Canonical::Response)
+          return false if @enrichments.key?('debate:result')
+
+          # Provider prompt-token reuse is still a fresh answer. Replayed
+          # responses and incomplete or synthetic results are not deliveries.
+          @raw_response.metadata.none? do |key, value|
+            value && %w[cache_hit cached_response fallback cancelled partial error refusal].include?(key.to_s)
+          end
+        end
+
+        def gaia_guidance_dispatched?
+          @gaia_rendered && @gaia_projection && @cached_injected_system.equal?(@gaia_injected_system)
         end
 
         def finalize_context_accounting
+          # Prompt audit and metering can run in either order. Reconcile once.
+          return @finalized_context_accounting if @finalized_context_accounting
+
           tokens = @context_accounting[:tokens]
-          tokens[:request_message_estimated_tokens] = ContextAccounting.estimate_message_tokens(@request.messages)
+          tokens[:request_message_estimated_tokens] = ContextAccounting.estimate_message_tokens(@request.messages) + @gaia_turn_tokens.to_i
 
-          final_estimate =
-            tokens[:request_message_estimated_tokens].to_i +
-            effective_history_tokens(tokens) +
-            tokens[:rag_injected_estimated_tokens].to_i +
-            tokens[:system_prompt_estimated_tokens].to_i +
-            tokens[:tool_definition_estimated_tokens].to_i
-
+          # Loaded history and retrieval are diagnostics. The projected text
+          # already contains the portions retained after curation and replay.
+          text_estimate = @submitted_text_tokens || (tokens[:request_message_estimated_tokens] + tokens[:system_prompt_estimated_tokens].to_i)
+          final_estimate = text_estimate + tokens[:tool_definition_estimated_tokens].to_i
           tokens[:final_context_estimated_tokens] = final_estimate
 
           provider_input = provider_input_tokens_for_accounting
@@ -1246,16 +1527,7 @@ module Legion
             )
           end
 
-          @context_accounting
-        end
-
-        def effective_history_tokens(tokens)
-          loaded = tokens[:loaded_history_estimated_tokens].to_i
-          saved = tokens[:curation_saved_estimated_tokens].to_i +
-                  tokens[:archive_saved_estimated_tokens].to_i +
-                  tokens[:stripped_thinking_estimated_tokens].to_i +
-                  tokens[:context_window_saved_estimated_tokens].to_i
-          [loaded - saved, 0].max
+          @finalized_context_accounting = @context_accounting
         end
 
         def provider_input_tokens_for_accounting
@@ -1323,9 +1595,16 @@ module Legion
           # Records what signals (GAIA hints, role mappings, etc) were actually applied to the final route.
           emit_final_delivery_attribution
 
+          audit = @audit.merge(context_accounting: finalize_context_accounting)
+          # The public token envelope supplies zero defaults. Structured callers
+          # need to distinguish an omitted counter from a provider reporting zero.
+          if @submission_lanes && @request.response_format.is_a?(Hash) && @request.response_format[:type] == :json_schema
+            audit[:terminal_usage] = reported_usage(submissions: [{ tokens: @usage_by_submission&.dig(@submitted_attempts) }])
+          end
+
           Response.build(
             request_id:      @request.id,
-            conversation_id: @request.conversation_id || "conv_#{SecureRandom.hex(8)}",
+            conversation_id: response_conversation_id,
             message:         msg,
             routing:         build_response_routing,
             tokens:          build_response_tokens,
@@ -1337,7 +1616,7 @@ module Legion
             cost:            estimate_response_cost,
             timestamps:      @timestamps,
             enrichments:     @enrichments,
-            audit:           @audit.merge(context_accounting: @context_accounting),
+            audit:           audit,
             timeline:        timeline_events,
             participants:    timeline_parts,
             warnings:        warnings_snapshot,
@@ -1367,7 +1646,10 @@ module Legion
 
           metadata = @request.metadata || {}
           requested = metadata[:requested_tools] || metadata['requested_tools'] || []
-          Array(requested).map { |name| name.to_s.tr('.', '_') }.reject(&:empty?)
+          return [] if Array(requested).empty?
+
+          names = registry_tool_snapshot.fetch(:names)
+          Array(requested).map { |name| names.fetch(name.to_s) { name.to_s.tr('.', '_') } }.reject(&:empty?)
         end
 
         def build_response_routing
@@ -1383,12 +1665,15 @@ module Legion
           routing_audit = @audit[:'routing:provider_selection']
           if routing_audit.is_a?(Hash) && routing_audit[:data].is_a?(Hash)
             routing[:strategy] = routing_audit[:data][:strategy]
-            routing[:tier]     = routing_audit[:data][:tier]
+            routing[:tier]   ||= routing_audit[:data][:tier]
           end
 
           routing[:escalated] = @escalation_history.size > 1
           routing[:escalation_chain] = @escalation_history if @escalation_history.any?
-          routing[:route_attempts] = @route_attempts.dup if @route_attempts.any?
+          if @route_attempts.any?
+            routing[:route_attempts] = @route_attempts.dup
+            routing[:dispatch_path] = @route_attempts.last[:dispatch_path]
+          end
 
           routing[:latency_ms] = ((@timestamps[:provider_end] - @timestamps[:provider_start]) * 1000).round if @timestamps[:provider_start] && @timestamps[:provider_end]
 
@@ -1549,127 +1834,22 @@ module Legion
           {}
         end
 
+        # Only the dispatcher can supply a server receipt. A later provider
+        # round can reuse an ID without inheriting an earlier call's outcome.
         def response_tool_calls
-          raw_tool_calls = @raw_response.respond_to?(:tool_calls) ? @raw_response.tool_calls : nil
-          current = raw_tool_calls&.any? ? build_response_tool_calls(raw_tool_calls) : []
-          # Earlier server rounds remain visible when the last round asks the
-          # client to execute a different tool. Execution IDs, not names, dedupe.
-          executed = @pending_tool_history.filter_map { |entry| entry[:typed_call] }
-                                          .select { |call| %i[special registry extension mcp].include?(call.source) && !call.result.nil? }
-          executed_ids = executed.map(&:id)
-          executed + current.reject { |call| executed_ids.include?(call.id) }
-        end
+          executed = @pending_tool_history.filter_map do |entry|
+            call = entry[:typed_call]
+            next unless call && %i[special registry extension mcp].include?(call.source)
+            next unless call.success? || call.error?
 
-        # G3: the response exit carries Canonical::ToolCall — one tool-call
-        # type from execution through the client edge. Every source fallback
-        # (response member, pending history, timeline) is the canonical
-        # dispatch-type enum, so the strict build validates clean.
-        def build_response_tool_calls(tool_calls)
-          tool_timeline = build_tool_timeline_index
-
-          # Track per-tool-name call order so each tool call maps to its timeline entry
-          call_index = Hash.new(0)
-
-          Array(tool_calls).map do |tool_call|
-            tc_id   = tool_call_field(tool_call, :id)
-            tc_name = tool_call_field(tool_call, :name)
-            tc_args = tool_call_field(tool_call, :arguments) || {}
-
-            call_index[tc_name] += 1
-            entry_key = call_index[tc_name] > 1 ? "#{tc_name}:#{call_index[tc_name]}" : tc_name
-            timeline_data = tool_timeline[entry_key] || tool_timeline[tc_name] || {}
-            pending_data = pending_tool_call_data(tc_id, tc_name)
-
-            # SSOT: executor resolves execution authority by tool NAME. The
-            # provider may omit source (vLLM/qwen does); pending_data carries
-            # source only if the tool loop already dispatched it; timeline_data
-            # carries source_type only for tools the step_tool_calls step ran.
-            # Final fallback: find_tool_source(tc_name) resolves from the
-            # request's tool map (builtin → :client via canonical_source_symbol).
-            source = canonical_source_symbol(
-              tool_call_field(tool_call, :source) || pending_data[:source] || timeline_data[:source_type] || find_tool_source(tc_name)
-            )
-
-            # G24 execution-proxy invariant: a client-actionable (:client source)
-            # tool call is PENDING at the response exit — the client executes it
-            # and returns the result on the next turn. It must NEVER inherit a
-            # server/passthrough result (the "Passthrough to client: <name>"
-            # placeholder the tool loop emits for event/audit bookkeeping lands
-            # in pending history). If it did, the client dialect can no longer
-            # tell a pending client call (result nil → stop_reason tool_use)
-            # from a completed one, so format_stop_reason falls through to the
-            # provider stop (e.g. end_turn) and the pending call is lost.
-            # Server-source tools (special/registry/extension/mcp) keep their
-            # executed result/status/error unchanged.
-            client_pending = source == :client
-
-            Legion::Extensions::Llm::Canonical::ToolCall.build(
-              name:        tc_name,
-              id:          tc_id,
-              arguments:   tc_args,
-              exchange_id: tool_call_field(tool_call, :exchange_id) || pending_data[:exchange_id] || timeline_data[:exchange_id],
-              source:      source,
-              status:      client_pending ? nil : (tool_call_field(tool_call, :status) || pending_data[:status] || timeline_data[:status]),
-              duration_ms: tool_call_field(tool_call, :duration_ms) || pending_data[:duration_ms] || timeline_data[:duration_ms],
-              result:      client_pending ? nil : (tool_call_field(tool_call, :result) || pending_data[:result] || timeline_data[:result]),
-              error:       client_pending ? nil : (tool_call_field(tool_call, :error) || pending_data[:error]),
-              metadata:    (tool_call_field(tool_call, :metadata) || {}).merge(pending_data[:metadata] || {})
-            )
+            call
           end
-        end
+          return executed unless @raw_response.respond_to?(:tool_calls)
 
-        def pending_tool_call_data(tool_call_id, tool_name)
-          entry = @pending_tool_history&.find do |candidate|
-            candidate[:tool_call_id] == tool_call_id || candidate[:tool_name] == tool_name
+          pending = Array(@raw_response.tool_calls).select do |call|
+            call.source == :client && [nil, :pending].include?(call.status) && call.result.nil? && call.error.nil?
           end
-          return {} unless entry
-
-          typed_call = entry[:typed_call]
-          {
-            exchange_id: typed_call&.exchange_id,
-            source:      typed_call&.source,
-            status:      typed_call&.status,
-            duration_ms: typed_call&.duration_ms,
-            result:      typed_call&.result || entry[:result],
-            error:       typed_call&.error || (entry[:result] if entry[:error]),
-            metadata:    typed_call&.metadata
-          }.compact
-        end
-
-        # Reconstruct per-tool execution facts for the response exit. The
-        # timeline carries the canonical dispatch-type enum under :source_type
-        # (G3 — the response exit is canonical); the display string
-        # (describe_tool_source) stays under :source for the native SSE surface.
-        # A :passthrough dispatcher status means "not executed by the daemon"
-        # and maps to nil (no canonical execution state), never to a
-        # fabricated :success.
-        def build_tool_timeline_index
-          index = {}
-          call_counts = Hash.new(0)
-          @timeline.events.each do |event|
-            key = event[:key]
-            data = event[:data] || {}
-
-            if key&.start_with?('tool:execute:')
-              tool_name = key.sub('tool:execute:', '')
-              call_counts[tool_name] += 1
-              entry_key = call_counts[tool_name] > 1 ? "#{tool_name}:#{call_counts[tool_name]}" : tool_name
-              index[entry_key] = {
-                tool_name:   tool_name,
-                exchange_id: event[:exchange_id],
-                source_type: data[:source_type],
-                status:      data[:status] == :passthrough ? nil : data[:status],
-                duration_ms: event[:duration_ms]
-              }
-            elsif key&.start_with?('tool:result:')
-              tool_name = key.sub('tool:result:', '')
-              # Match result to the most recent execute entry for this tool
-              entry_key = (call_counts[tool_name] > 1 ? "#{tool_name}:#{call_counts[tool_name]}" : tool_name)
-              index[entry_key][:result] = data[:result] if index[entry_key]
-            end
-          end
-
-          index
+          executed + pending
         end
       end
     end

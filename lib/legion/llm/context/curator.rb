@@ -32,33 +32,18 @@ module Legion
           log.debug "[llm][curator] action=curate_turn conversation_id=#{@conversation_id} turn_messages=#{current_turn_count}"
 
           accepted = Legion::LLM::Inference::Background.post(workload: :curation, key: @conversation_id) do
-            all_messages = Legion::LLM::Inference::Conversation.messages(@conversation_id, expected_generation: generation)
+            all_messages = Legion::LLM::Inference::Conversation.messages(@conversation_id, expected_generation: generation, visible_only: true)
             if all_messages.nil?
               log.debug "[llm][curator] action=discard conversation_id=#{@conversation_id} reason=stale_generation"
               next
             end
 
-            # Determine where the current turn starts in the full message list.
-            current_turn_start = if current_turn_count.positive? && all_messages.size > current_turn_count
-                                   all_messages.size - current_turn_count
-                                 else
-                                   0
-                                 end
-
-            # Respect preserve_recent_turns: don't distill tool results from the
-            # last N turns so the model retains full context of recent work.
-            # The current turn is always excluded (it's the most recent). We need
-            # to additionally preserve (preserve_recent_turns - 1) prior turns.
+            # Count complete user turns in the snapshot seen by this worker.
+            # A replay can append only a tool result or a regenerated answer.
+            # Neither starts another turn or changes the preservation window.
             preserve_turns = Legion::Settings[:llm][:context_curation][:preserve_recent_turns].to_i
             preserve_turns = 1 unless preserve_turns.positive?
-            preserve_prior = [preserve_turns - 1, 0].max
-
-            # Find the split point among messages before the current turn.
-            # Messages from split_idx onward are preserved (no distillation).
-            pre_current = all_messages[0...current_turn_start]
-            split_idx = find_preserve_split(pre_current, preserve_prior)
-
-            older = all_messages[0...split_idx]
+            older = all_messages.take(find_preserve_split(all_messages, preserve_turns))
 
             curated = older.map { |msg| curate_message(msg, assistant_response) }
             next if older.any? && !store_curated(curated_messages: curated, generation: generation)
@@ -81,7 +66,13 @@ module Legion
         def curated_messages(raw_messages:, **)
           return nil unless Legion::Settings[:llm][:context_curation][:enabled]
 
-          load_curated(raw_messages: raw_messages)
+          projection = load_curated(raw_messages: raw_messages)
+          if projection
+            Legion::LLM::Inference::Conversation.prune_turn_contexts!(
+              conversation_id: @conversation_id, source: raw_messages, retained: projection
+            )
+          end
+          projection
         end
 
         # Prepare an exact archive submission before the owner installs its intent.
@@ -100,6 +91,13 @@ module Legion
 
           backend = archive_backend
           return nil unless backend
+
+          # These backends accept public knowledge or database principal IDs.
+          # A verified issuer-scoped string cannot authorize a private archive.
+          if conversation_id.is_a?(Legion::LLM::Inference::Conversation::HistoryKey)
+            log.warn '[llm][context_curator] action=archive_deferred reason=owner_scope_unavailable policy=retain_history'
+            return nil
+          end
 
           retained = messages.last(preserve_recent)
           dropped = messages[0...-preserve_recent]
@@ -167,6 +165,8 @@ module Legion
 
         # Heuristic: distill a single tool-result message to a compact summary.
         def distill_tool_result(msg, _assistant_context = nil)
+          return msg unless msg[:role].to_s == 'tool'
+
           content = msg[:content].to_s
           max_chars = Legion::Settings[:llm][:context_curation][:tool_result_max_chars]
           return msg if content.length <= max_chars
@@ -183,7 +183,7 @@ module Legion
         # Heuristic: remove extended thinking blocks, keep conclusions.
         def strip_thinking(msg)
           return msg unless Legion::Settings[:llm][:context_curation][:thinking_eviction]
-          return msg if msg[:role] == :tool
+          return msg unless msg[:role].to_s == 'assistant'
 
           content = msg[:content].to_s
           stripped = strip_thinking_tags(content)
@@ -245,16 +245,15 @@ module Legion
         def evict_superseded(messages)
           return messages unless Legion::Settings[:llm][:context_curation][:superseded_eviction]
 
-          file_last_seen = {}
-          messages.each_with_index do |msg, idx|
+          state = nil
+          seen = Set.new
+          result = messages.reverse_each.select do |msg|
             path = extract_file_path(msg[:content].to_s)
-            file_last_seen[path] = idx if path
-          end
+            next true unless path
 
-          result = messages.each_with_index.reject do |msg, idx|
-            path = extract_file_path(msg[:content].to_s)
-            path && file_last_seen[path] != idx
-          end.map(&:first)
+            state ||= Legion::LLM::Inference::Conversation.replay_state(conversation_id: @conversation_id) if @conversation_id.is_a?(Legion::LLM::Inference::Conversation::HistoryKey)
+            submitted_message?(message: msg, state: state, include_tools: false) || seen.add?(path)
+          end.reverse
 
           evicted_count = messages.size - result.size
           if evicted_count.positive?
@@ -312,20 +311,32 @@ module Legion
           return messages unless Legion::Settings[:llm][:context_curation][:dedup_enabled]
 
           threshold ||= Legion::Settings[:llm][:context_curation][:dedup_threshold]
-          result = Context::Compressor.deduplicate_messages(messages, threshold: threshold)
-          if result[:removed].positive?
+          result = Legion::LLM::Context::Compressor.deduplicate_messages(messages, threshold: threshold)
+          retained = result[:messages]
+          return retained if result[:removed].zero?
+
+          state = Legion::LLM::Inference::Conversation.replay_state(conversation_id: @conversation_id) if @conversation_id.is_a?(Legion::LLM::Inference::Conversation::HistoryKey)
+          if state
+            kept = retained.each_with_object({}.compare_by_identity) { |row, index| index[row] = true }
+            retained = messages.select { |row| kept.key?(row) || submitted_message?(message: row, state: state, include_tools: true) }
+          end
+
+          removed = messages.size - retained.size
+          if removed.positive?
             log.info do
-              counts = Legion::LLM::Inference::ContextAccounting.text_reduction_counts(before_messages: messages, after_messages: result[:messages])
+              counts = Legion::LLM::Inference::ContextAccounting.text_reduction_counts(before_messages: messages, after_messages: retained)
               "[llm][curator] action=dedup_similar stripped #{counts[:chars_removed]} characters conversation_id=#{@conversation_id} " \
-                "removed=#{result[:removed]} original_count=#{result[:original_count]} chars_removed=#{counts[:chars_removed]}"
+                "removed=#{removed} original_count=#{messages.size} chars_removed=#{counts[:chars_removed]}"
             end
           end
-          result[:messages]
+          retained
         end
 
         # LLM-assisted distillation: uses small/fast model to summarize tool results.
         # Falls back to heuristic on any error.
         def llm_distill_tool_result(msg, assistant_response = nil)
+          return msg unless msg[:role].to_s == 'tool'
+
           return distill_tool_result(msg, assistant_response) unless llm_assisted?
 
           content = msg[:content].to_s
@@ -344,6 +355,19 @@ module Legion
         end
 
         private
+
+        # The executor resolves submissions by ID. A question and its
+        # answer can refer to the same file or repeat an earlier exchange.
+        # File replacement still applies to tool output.
+        def submitted_message?(message:, state:, include_tools:, **)
+          binding = state&.binding_for(message_id: message[:id])
+          return false unless binding&.dig(:submission)
+          return include_tools if message[:role] == :tool || Array(message[:tool_calls]).any?
+          return false unless %i[user assistant].include?(message[:role]) && binding[:signature]
+          return false unless message[:conversation_id] == @conversation_id.public_id || (!message[:conversation_id] && binding[:origin] == :generated)
+
+          binding[:signature] == Legion::LLM::Inference::Conversation::ReplayState.legacy_signature(attributes: message)
+        end
 
         def llm_assisted?
           Legion::Settings[:llm][:context_curation][:enabled] &&
@@ -632,29 +656,39 @@ module Legion
           first_line = content[0, Legion::Settings[:llm][:context_curation][:tool_preview_chars]]
           return :read_file   if first_line.match?(/\AFile:|\ARead:|\A#\s+\S+\.rb|\A\d+\t/)
           return :bash        if first_line.match?(/exit code|STDOUT|STDERR/i)
-          return :search      if first_line.include?(' match') && first_line.match?(/\d+ match/)
+          return :search      if first_line.match?(/\d match/)
 
           nil
         end
 
-        # Detect if a 2–4 message window represents a resolved Q&A exchange.
+        # Keep uncertain or unfinished exchanges in their original roles.
         def resolved_exchange?(window)
-          return false if window.length < 2
+          return false if window.length < 2 || window.length.odd?
+          return false unless window.each_slice(2).all? { |user, reply| user[:role].to_s == 'user' && reply[:role].to_s == 'assistant' }
+          return false unless window.all? do |row|
+            next false if row[:tool_call_id] || Array(row[:tool_calls]).any? || row[:agent_id] || row[:sidechain] || row[:__deleted__]
+            next false if row[:status] && row[:status].to_s != 'completed'
 
-          roles = window.map { |m| m[:role].to_s }
-          # Simple pattern: user -> assistant -> user -> assistant with clarification signals
-          return false unless roles.first == 'user' && roles.last == 'assistant'
+            text = row[:content]
+            text.is_a?(String) && [Encoding::UTF_8, Encoding::US_ASCII].include?(text.encoding) && text.valid_encoding? && text.match?(/[^[:space:]]/)
+          end
 
-          contents = window.map { |m| m[:content].to_s.downcase }
-          clarification_signals = ['clarif', 'what do you mean', 'i see', 'understood', 'got it', 'correct', 'exactly', 'yes', 'right', 'agree']
-          conclusion_signals    = ['in summary', 'to summarize', 'in conclusion', 'therefore', 'so to answer', 'the answer is']
+          # Require a complete acknowledgment from the closing human turn.
+          # Ambiguous wording keeps the original dialogue and its associations.
+          return false unless window[-2][:content].strip.match?(/
+            \A(?:
+              (?:yes,[ ]*)?(?:(?:i[ ])?agree|agreed|i[ ]see|got[ ]it|understood|correct|exactly|right)|
+              yes(?:,[ ]*i[ ]understand(?:[ ](?:the|this|your)[ ][\p{L}\p{M}-]+(?:[ ][\p{L}\p{M}-]+)?)?)?
+            )[.!。！．]?\z
+          /ix)
 
-          # -- these are substring checks
-          # (signal `include?` against a String), NOT array intersection. The
-          # cop's `intersect?` suggestion raises TypeError on a String arg.
-          has_clarification = contents.any? { |c| clarification_signals.any? { |s| c.include?(s) } }
-          has_conclusion    = contents.last.length < Legion::Settings[:llm][:context_curation][:short_conclusion_chars] || conclusion_signals.any? { |s| contents.last.include?(s) }
-          has_clarification && has_conclusion
+          conclusion = window.last[:content].strip.downcase
+          return false if conclusion.match?(/[?？؟]/)
+          # A reply can be plain text while a tool result or grant is still outstanding.
+          return false if conclusion.match?(/\b(?:awaiting|waiting for)\b|\Apending\b|\b(?:approval|permission|grant|tool (?:call|result)) (?:is )?(?:still )?pending\b/)
+
+          signals = ['in summary', 'to summarize', 'in conclusion', 'therefore', 'so to answer', 'the answer is']
+          conclusion.length < Legion::Settings[:llm][:context_curation][:short_conclusion_chars] || signals.any? { |signal| conclusion.include?(signal) }
         end
 
         # Extract a file path from content heuristically.

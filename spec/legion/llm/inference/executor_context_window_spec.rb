@@ -18,6 +18,30 @@ RSpec.describe Legion::LLM::Inference::Executor, 'context window enforcement' do
     allow(Legion::LLM::Audit).to receive(:emit_prompt)
   end
 
+  it 'warns on a malformed serialized tool call and keeps the ordinary text key' do
+    row = { role: :assistant, content: 'check', tool_calls: [{ id: 'call-1', name: 'count', arguments: 3 }] }
+    expect(executor).to receive(:handle_exception).with(an_instance_of(ArgumentError), level: :warn, operation: :history_dedup_key)
+    expect(executor.send(:history_dedup_key, row, pending: {})).to eq(%w[assistant check])
+  end
+
+  it 'debug-logs incomplete tool JSON without payload leakage and deduplicates it' do
+    state = described_class::ContextWindow::TOOL_RESULT_PROBE_LOG_STATE
+    state[:mutex].synchronize { state[:last_logged_at] = 0 }
+    logger = double('logger')
+    debug_messages = []
+    allow(executor).to receive(:log).and_return(logger)
+    allow(logger).to receive(:debug) { |message| debug_messages << message }
+    expect(executor).not_to receive(:handle_exception)
+
+    content = '[extensions-agentic/lex-mind-grow]'
+    expect(executor.send(:structured_tool_result?, content: content)).to be(false)
+    expect(executor.send(:structured_tool_result?, content: content)).to be(false)
+
+    expect(debug_messages.length).to eq(1)
+    expect(debug_messages.first).to include('action=parse_tool_result_probe_failed')
+    expect(debug_messages.first).not_to include('extensions-agentic/lex-mind-grow')
+  end
+
   describe '#enforce_context_window' do
     context 'when tool definitions push total tokens over the context window' do
       let(:tools) do
@@ -171,6 +195,36 @@ RSpec.describe Legion::LLM::Inference::Executor, 'context window enforcement' do
       expect(result.first.content[2].metadata).to eq(origin: 'second')
       expect(result.last).to equal(tool)
       expect(Legion::JSON.dump(tool)).to eq(original)
+    end
+  end
+
+  describe 'a replayed MCP result' do
+    let(:call) { Legion::Extensions::Llm::Canonical::ToolCall.build(name: 'report', id: 'shared', source: :mcp, status: :success, result: 'first') }
+    let(:action) { Legion::Extensions::Llm::Canonical::Message.build(role: :assistant, content: '', tool_calls: [call]) }
+    let(:result) { Legion::Extensions::Llm::Canonical::Message.build(role: :tool, tool_call_id: call.id, name: call.name, content: call.result) }
+
+    it 'retains unpaired, mismatched and ambiguous calls even when an ID occurs again' do
+      incomplete = action.with(tool_calls: [call, call.with(id: 'other')])
+      inputs = [[action], [action, result.with(content: 'different')], [action, result.with(name: 'other')], [incomplete, result],
+                [action, result.with(tool_call_id: 'other')], [action, result, result], [action, action, result],
+                [action.with(tool_calls: [call.with(source: :client)]), result], [action.with(tool_calls: [call.with(status: :pending)]), result]]
+      inputs.each do |rows|
+        expect(executor.send(:trim_oversized_tool_results_pure, rows).first).to equal(rows.first)
+      end
+    end
+
+    it 'keeps separate diagnostics and matches reversed results within the current batch only' do
+      error = { type: 'mcp_tool_execution_error', content: 'second', code: 4 }
+      failed = call.with(id: 'different', result: 'second', status: :error, error: error)
+      first = action.with(tool_calls: [call, failed])
+      next_call = call.with(arguments: { page: 2 }, result: 'third')
+      rows = [first, result.with(tool_call_id: failed.id, content: failed.result), result, action.with(tool_calls: [next_call]), result.with(content: 'third')]
+      original = Legion::JSON.dump(rows)
+      sent = executor.send(:trim_oversized_tool_results_pure, rows)
+      expect(sent.first.tool_calls).to eq([call.with(result: nil), failed.with(result: nil, error: error.except(:content))])
+      expect(sent[3].tool_calls).to eq([next_call.with(result: nil)])
+      expect(sent.values_at(1, 2, 4).map(&:text)).to eq(%w[second first third])
+      expect(Legion::JSON.dump(rows)).to eq(original)
     end
   end
 end

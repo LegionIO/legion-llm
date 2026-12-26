@@ -8,6 +8,7 @@ require 'timeout'
 require 'legion/json'
 require 'legion/logging/helper'
 require 'legion/llm/types'
+require 'legion/llm/tools/offerings'
 
 module Legion
   module LLM
@@ -37,7 +38,7 @@ module Legion
         module_function
 
         def pinned_definitions
-          definitions = [special_tools_definition, all_tools_definition, ruby_definition]
+          definitions = [special_tools_definition, all_tools_definition, Legion::LLM::Tools::Offerings.definition, ruby_definition]
           definitions.concat(python_definitions) if python_available?
           definitions
         end
@@ -48,6 +49,8 @@ module Legion
             { status: :success, result: Legion::JSON.dump(inventory) }
           when LIST_ALL_TOOLS_NAME
             { status: :success, result: Legion::JSON.dump(all_tools_inventory(**args)) }
+          when Legion::LLM::Tools::Offerings::NAME
+            { status: :success, result: Legion::JSON.dump(Legion::LLM::Tools::Offerings.inventory(**args)) }
           when 'ruby'
             dispatch_runtime('ruby', ruby_path, **args)
           when 'python', 'python3'
@@ -87,7 +90,7 @@ module Legion
           extension_filter = args[:extension] || args['extension']
           deferred_filter = args.key?(:deferred) ? args[:deferred] : args['deferred']
 
-          if extension_filter
+          if extension_filter && extension_filter != '*'
             normalized_filter = extension_filter.to_s.tr('-', '_').delete_prefix('lex_')
             tools = tools.select { |t| t[:extension].to_s.tr('-', '_').delete_prefix('lex_').include?(normalized_filter) }
           end

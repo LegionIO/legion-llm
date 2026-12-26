@@ -1,5 +1,345 @@
 # Legion LLM Changelog
 
+## [0.16.110] - 2026-12-26
+
+### Fixed
+- Load logging before guarded identity requires so cold-worker rescue does not crash.
+
+## [0.16.109] - 2026-12-26
+
+### Fixed
+- Adopt keyword caller contracts for GAIA BondRegistry partner checks and AuditObserver event processing.
+
+## [0.16.108] - 2026-12-26
+
+### Fixed
+- Demote expected structured-tool-result probe failures to a deduplicated debug message without payload or filesystem-path leakage.
+
+## [0.16.107] - 2026-12-25
+
+### Added
+- Allow approved exact local provider instances to bypass the process-wide session token gate while retaining input limits, paid-provider gates, and all usage accounting.
+
+### Fixed
+- Replace the vulnerable `pdf-reader` runtime dependency with bounded Poppler `pdftotext` extraction for native PDF file reads.
+
+## [0.16.106] - 2026-12-24
+
+### Fixed
+- Keep approved GAIA notes on the original question when a delta restores an intact exchange or echoes confirmed replies. Count them in the routing budget and recheck permission at dispatch. Keep the original parent across repeated and interrupted replies without a second delivery credit.
+
+## [0.16.105] - 2026-12-24
+
+### Fixed
+- Preserve the last delivered answer when writing a replacement fails. Keep the interrupted attempt in the raw journal and exclude it from visible history and replay matching, so a later identical question stays a separate turn.
+
+## [0.16.104] - 2026-12-24
+
+### Fixed
+- Report invalid history calls and malformed tool JSON as warnings through the existing exception handler. Keep their text fallback.
+- Keep separate Ledger executions when a direct client reuses its conversation ID as its request ID. Retain the supplied reference on the response and events and reuse the same exchange during each execution.
+
+## [0.16.103] - 2026-12-24
+
+### Fixed
+- Preserve separate human submissions, linked tool calls and their final answers when compacting or replaying history. Keep long questions and replies out of tool-result summarization.
+- Forward explicit native thinking settings through both HTTP registrations and the daemon client. Preserve omitted values and keep response disclosure separate.
+- Count a completed MCP result once when replaying tool history through Responses or Messages. Keep the full client and audit receipt while routing and sending the bounded tool message.
+- Keep failed tool results intact for clients and the conversation journal. The logging preview limit applies only to diagnostic text.
+
+## [0.16.102] - 2026-12-24
+
+### Fixed
+- Reuse the Rack completion reader for confirmed ordinary answers with applied guidance. Exclude failed writes, deleted messages, earlier narration and progress from plain-answer comparisons.
+- Let the host check one bounded rendering from a linked replay against its original delivery receipt. The rendering is a comparison candidate only.
+
+## [0.16.101] - 2026-12-24
+
+### Fixed
+- Skip tool triggers and sticky runner selection when a request explicitly disables tools. A disabled turn no longer advertises matching names or makes those matches available on a later turn. A prior eligible selection retains its original lifetime.
+
+## [0.16.100] - 2026-12-24
+
+### Fixed
+- Use the complete request registry to assign the same tool names as Legion MCP 0.9.9. Keep distinct long and normalized names through deferred selection, named choices and provider rendering.
+- Dispatch a registered remote tool to its original server and name. Reject a removed or reassigned registration before calling the remote client.
+
+## [0.16.99] - 2026-12-24
+
+### Fixed
+- Recognize search counts in tool previews by checking the last digit before the label. Preserve both single and multiple matches in unnamed search results.
+
+## [0.16.98] - 2026-12-24
+
+### Fixed
+- Preserve verified dialogue and its turn notes when a question mentions agreement or disagreement. Curator now requires a closing human acknowledgment and a concluding reply before folding an exchange.
+- Keep unfinished tool exchanges and pending approval messages in their original roles. Existing access checks continue to govern replay of earlier turn notes.
+
+## [0.16.97] - 2026-12-24
+
+### Fixed
+- Preserve server tool order in Ledger when separate provider rounds reuse the same call ID. Re-delivery of the same audit keeps its original position.
+- Keep verified recent dialogue available to GAIA when a Chat or Responses follow-up begins with system or developer instructions. Preserve caller messages and the existing tool and delivery checks.
+
+## [0.16.96] - 2026-12-24
+
+### Fixed
+- Forward the submitted or generated request ID through both synchronous native chat routes.
+- Use the same conversation on service tool events as the response, prompt and usage record. Keep service calls out of the conversational history.
+- Preserve the HTTP request ID in prompt, usage and tool events, their message context and the transport header. The existing exception for a client ID equal to its conversation ID still applies.
+- Upgrade Ledger consumers first to recognize matching exchange IDs on each HTTP execution. Prompt, usage, tool and failure publications share that exchange and keep it when the same event is redelivered. The Ruby client’s logical turn can still span several requests.
+
+## [0.16.95] - 2026-12-24
+
+### Fixed
+- Keep retained dialogue in its canonical message roles and preserve the stable system prefix on follow-ups. Reconcile echoed exchanges with the matching delivery so retries and tool continuations do not charge or replay the same content twice.
+- Exclude transient progress from saved answers. Preserve distinct requests with identical text and keep tool results with the attempt that generated them.
+
+## [0.16.94] - 2026-12-24
+
+### Fixed
+- Use one conversation ID for the prompt audit, metering record and response of a single service call. Preserve explicit conversation IDs and the existing history policy.
+
+## [0.16.93] - 2026-12-24
+
+### Fixed
+- Measure the text and tools submitted on the final inference round. Count retained history and retrieval once, clear the previous tool counts on provider failover and reconcile the prompt audit and metering records once. Preserve reported provider usage.
+- Respect the configured JSON tool preview length. Send the complete active result when preservation is enabled and the selected context can hold it. Report an error before continuation when the requested preview cannot fit.
+
+## [0.16.92] - 2026-12-24
+
+### Fixed
+- Explicitly initialize the rendered value when a reply has no renderer. Existing delivery conditions are unchanged.
+- Let GAIA check the text of a confirmed, requested draft during delivery. This lets the receiving extension distinguish a later quotation of the answer from an independent reaction after a restart. Text stays out of the receipt. Incomplete, failed or omitted drafts provide no callback.
+
+## [0.16.91] - 2026-12-24
+
+### Fixed
+- Report the final provider's measured token and cache counts to structured callers that request metadata. Distinguish missing counters from zero and include the requested and effective generation ceilings when present.
+- Read the conversation binding separately for each history item. Preserve retry and tool history when an item has no binding.
+
+## [0.16.90] - 2026-12-24
+
+### Changed
+- Let structured callers opt into provider usage and finish information. Preserve the existing result shape for ordinary calls.
+- Explain GAIA admission and show which standing and turn guidance reached the canonical dispatch. Keep the original human input, tool result grouping and completion receipts intact.
+
+### Fixed
+- Keep the established bond profile on a verified retry without crediting a second delivery. Preserve the current suggestion across a matching tool handoff and deduplicate the same submission in later conversation history.
+- On a cold start, offer one earlier human input only when GAIA can verify it in the same scope. Reject sidechain and commentary rows consistently on admission and replay.
+- Keep complete server tool results in the client response and history. Apply the existing dispatch text limit to subsequent provider calls and distinguish long names with a stable suffix.
+- Separate prepared work requested for this turn from prior context, keeping its content and provenance distinct.
+- Apply the configured server call budget across all tool rounds. Check for a client disconnect before continuing when the server supplies that signal.
+- Include turn guidance in the actual context size while keeping the original client workload for preferred model ranges.
+- Bound earlier tool results on the next dispatch, including a full client replay. Reuse completed server actions only when the original question, calls, results and answer match. Avoid duplicating results in the system prompt.
+- Preserve active structured results when the complete continuation fits the lane. Use marked previews on overflow and keep the existing character limit available for strict dispatch.
+- Confirm requested work only when the provider and client both receive the complete draft. Keep the pending draft available through matching client tool returns and omit superseded retries.
+- Recognize verified streamed progress during a full response replay without treating the progress text as human input.
+
+## [0.16.89] - 2026-12-23
+
+### Changed
+- Separate the conversation's GAIA profile from guidance for one admitted turn. Carry the turn note on a canonical dispatch copy through retries and correlated tools. Preserve the original request and attribute delivery only for guidance that reached the provider.
+- Link a historical note to its original conversation entry. Withhold it after removal, replacement, loss of authorization or ambiguous replay. Keep notes out of client-authored text, tool records and public history.
+
+### Fixed
+- Allow earlier turns to be curated when the configured recent window preserves only the current turn.
+- Preserve each completed server tool call and its result together in conversation history. Streaming and synchronous retries retain one copy, and the next turn can use that result without running the tool again.
+- Checkpoint only complete tool rounds. If a batch stops partway through, keep earlier completed rounds without recording unmatched calls.
+
+## [0.16.88] - 2026-12-23
+
+### Fixed
+- Restore the enclosing request, conversation, exchange and chain IDs after a tool runs its own inference. Preserve the outer pipeline state on completion and on routing failures, including streaming preflight.
+
+## [0.16.87] - 2026-12-23
+
+### Fixed
+- Send an explicitly supplied daemon inference credential in the HTTP Authorization header. Keep the credential out of the request body and conversation history. Calls without a credential continue to use the existing connection.
+- Preserve the request ID and reply reference through authenticated CLI turns. Continue to omit the optional response ID when an older daemon returns none.
+
+## [0.16.86] - 2026-12-23
+
+### Fixed
+- Carry an owner-scoped GAIA clarification only when it matches the selected question for this conversation and advisory. Keep existing fixed prompts available.
+- Restore the canonical server tool progress stream for Plexus across Messages, Responses and Chat Completions. A progress update is tied to the executing tool and never changes the final reply or usage accounting.
+- Keep verified dialogue available after replaying progress updates. Separate the final answer from reviewer status text and preserve issuer, project and tenant boundaries.
+- Mount transcription, translation and speech at their documented audio routes. Keep the older repeated path segments available.
+- List available inference lanes with the same policy and capability checks as the router. Scope Plexus history by caller and conversation and share comparison state only within one provider reply.
+- Require lex-llm 0.8.14 or newer for canonical progress chunks.
+
+## [0.16.85] - 2026-12-22
+
+### Fixed
+- Give GAIA bounded context from admitted prompts and their delivered answers after ordinary requests and verified client or server tool calls. Exclude tool payloads, narration and incomplete replies. Only the current human turn adds an observation.
+- Use distinct reply IDs for verified tool continuations and repeated thread labels. Log admission outcomes and request, conversation and exchange IDs lazily for compatibility with older loggers.
+- Recover the verified final answer from narrated Responses streams and legacy Messages history when intermediate tool rows are absent. Reject altered text or separators.
+- Treat an exact `*` extension filter as an unfiltered tool inventory. Preserve deferred and substring filters.
+- Use the caller’s input and reserved output for preferred routing ranges. Keep the complete prompt and tool results in hard context checks.
+
+## [0.16.84] - 2026-12-22
+
+### Fixed
+- Replay Responses function calls, tool results and completed MCP history through one canonical converter on both HTTP registrations. Keep parallel IDs and assistant text together.
+- Preserve inline images and ordered text in the legacy Chat and Messages routes, including images in tool results. Retain cache annotations on supported blocks and keep media outside human observations.
+
+## [0.16.83] - 2026-12-22
+
+### Fixed
+- Preserve native daemon instance pins, tier hints, attempt limits, history mode and output schemas. Reject conflicting controls and unsupported streaming before sending a request.
+- Limit general knowledge on client requests to global entries. Never apply the daemon’s private Apollo identity to an HTTP conversation or load an archive from an untrusted thread tag.
+- Recheck tool-only advisory authorization before submission and remove withdrawn selections and suppression hints without issuing a prompt receipt.
+
+## [0.16.82] - 2026-12-22
+
+### Fixed
+- Match human delivery to the exact final assistant text, completion reason and completed Rack write. Recognize exact rendered server-tool transcripts on replay through a scoped signature without copying their text into history.
+- Project completed Responses tools as server results on both registrations. Label streamed replies and server receipts with the submitted model, including after a lane change.
+- Keep developer and system instructions in order on Chat Completions. Reject unknown roles before model submission or human observation.
+- Reject incomplete structured responses before parsing JSON, including on corrective requests. Preserve the valid result shape and withhold partial content.
+
+## [0.16.81] - 2026-12-22
+
+### Fixed
+- Forward single and batch embedding usage blocks through the Ruby helper.
+- Retain a required tool choice across provider retries until the first completed server call. Let the provider answer after that receipt.
+- Respect required, named and disabled tool choices in both HTTP route registrations and Ruby calls. Reject unsolicited actions when tools are disabled, preserve literal examples as text and keep the final usage trailer after a truncated delta.
+- Reserve and submit the same JSON schema envelope for Ruby and HTTP requests while retaining the existing Ruby request member.
+
+## [0.16.80] - 2026-12-22
+
+### Fixed
+- Use the measured embedding total once for the batch. Link HTTP audit and metering records to the same execution, retain retry and cache evidence and meter ordinary Ruby batches once.
+- Report a canonical error reply as a failed outcome without losing measured usage or changing the original provider submission record.
+
+## [0.16.79] - 2026-12-22
+
+### Fixed
+- Reconcile a partially streamed answer with the confirmed final text after a server tool completes. Suppress contradictory success events, duplicate terminals and later writes to a disconnected client.
+- Preserve the order and boundaries of Messages thinking, signatures, text and tool blocks on both route registrations. Send client arguments once and keep completed and failed server results distinct from pending work.
+
+## [0.16.78] - 2026-12-22
+
+### Fixed
+- Resolve string and object conversation IDs to the same scoped Responses history.
+- Exclude deleted conversation items and their curated summaries from reads and provider history. Refuse later writes and inference against a deleted conversation within the same owner scope.
+- Bind a new question after regeneration to the latest verified reply, retaining replay protection for stale or unrelated alternatives.
+
+## [0.16.77] - 2026-12-22
+
+### Fixed
+- Associate completed server tools with actual execution receipts. Reused IDs in later rounds can identify independent client work. Reject duplicate IDs in one round and withhold actions from incomplete provider output.
+- Stop delivery on failed tool callbacks and observers, preserving the original exception, completed work and audit records without retrying an action.
+
+## [0.16.76] - 2026-12-22
+
+### Fixed
+- Validate input encoding before dispatch, preserve complete Unicode characters in binary-tagged UTF-8 and use the same task prefixes for dispatch and result identity.
+- Validate vector width against the selected offering. Reject cached aggregates with different chunk counts and separate provider-selected widths from explicit dimensions.
+- Pass requested dimensions and complete ordered batches through both OpenAI-compatible embedding routes.
+- Honor all five routing headers for embeddings and keep omitted models independent from chat defaults.
+- Reject unsupported token ID arrays and invalid encoding formats before dispatch. Correct base64 embeddings to little-endian float32 while retaining the original numeric array format.
+
+## [0.16.75] - 2026-12-22
+
+### Fixed
+- Propagate the original stream consumer exception without retrying it on a different provider. Preserve ordinary provider failover and release the acquired lease on every exit.
+- Keep measured fleet usage when the consumer stops reading and forward explicit no-tools choices from DaemonClient.
+
+## [0.16.74] - 2026-12-22
+
+### Fixed
+- Forward Ruby chat blocks to the canonical streaming operation. A streaming request without a block returns the terminal response from a single stream.
+- Use one Ruby request builder for sampling values, schema, token limits and caller constraints. Preserve an explicit provider when the model is automatic and keep single message hashes structured.
+- Use provider-reported cost only for a single submission. Keep per-submission estimates for retries.
+
+## [0.16.73] - 2026-12-22
+
+### Fixed
+- Reconcile reported token counters separately for every submitted provider operation. Count repeated cumulative updates once and distinguish missing measurements from zero.
+- Join prompt audit and metering to the last submitted instance, tier and dispatch path. Keep complete execution totals and per-submission measurements available without assigning another provider's work to the terminal model.
+
+## [0.16.72] - 2026-12-22
+
+### Fixed
+- Reserve the injected system prompt during selection. Before each direct or fleet submission, check the canonical messages, selected tool definitions and original output reservation against the selected context window.
+- Honor explicit no-tools requests and omit optional tool definitions without positive capability evidence.
+- Continue retries from completed server calls, preserving their results, identifiers and execution limits across providers. Drop provider-specific reasoning on transfer.
+
+## [0.16.71] - 2026-12-22
+
+### Fixed
+- Preserve the normal Chat, Responses and Messages correlation IDs when GAIA is absent, disabled or declines a human turn. Give admitted human replies a separate server reference without changing execution accounting.
+- Continue ordinary inference when optional turn observation encounters an I/O error. Do not credit a response to a turn the host did not admit.
+
+## [0.16.70] - 2026-12-22
+
+### Fixed
+- Check for a conflict only after a verified human turn receives current GAIA guidance. Use the scoped principal, applied source IDs and measured output, keeping raw text out of conflict diagnostics.
+- Recognize a genuine follow-up after a retried or regenerated answer. Require the matching question and generated answer before admitting a new turn without a submission ID.
+
+## [0.16.69] - 2026-12-22
+
+### Fixed
+- Apply all five trusted routing headers before provider selection across native inference, Chat Completions, Responses and Messages. Validate the attempt limit and return routing errors before opening streams in either API registration.
+- Carry declared output limits, sampling, stop sequences and response schemas into the canonical request. Enforce the same body model hint policy across the compatibility APIs and preserve explicit native controls.
+- Forward supported generation options from DaemonClient when supplied. Update the Ruby examples to use the chat response and routing fields.
+
+## [0.16.68] - 2026-12-22
+
+### Fixed
+- Check unbuffered tool fragments against client functions available to the active provider round. A provider's client label alone cannot expose an executable server call.
+- Preserve server results and errors in canonical debug streams without interrupting the next provider round.
+
+## [0.16.67] - 2026-12-22
+
+### Fixed
+- Reserve actionable tool calls for pending client work. Native inference and Chat Completions keep completed server calls and their results visible without asking the client to run them again.
+- Report a pending client handoff even if the provider returned an ordinary end-of-turn reason. Render native streamed text blocks as text.
+- Keep the native client ownership and pending status on each requested function. Accept the returned function shape in both native replay paths. DaemonClient preserves explicit handoff decisions and the response ID and accepts optional request and reply references.
+
+## [0.16.66] - 2026-12-22
+
+### Fixed
+- Record rejected requests separately from provider failures. Emit the final audit and metering outcome once per execution, omit unknown usage and keep rejected input out of the events.
+- End writable Anthropic Messages streams with a typed error if the provider fails after HTTP headers have been sent. Leave disconnected streams closed.
+- Ignore regenerated submissions for GAIA learning. Recognize initial native turns without per-turn IDs and preserve the legacy Chat Completions translator's spacing between text blocks.
+
+### Migration
+- The two route-level Chat Completions `gaia_ingest` helpers have been removed. Submit the request normally through the canonical inference API. The executor handles eligible user input once. `llm_chat` continues to accept both positional and keyword messages.
+
+## [0.16.65] - 2026-12-22
+
+### Fixed
+- Keep separate Ledger records when an HTTP client uses the conversation ID as the request ID. Use one execution reference for the prompt, meter, tools and fleet while preserving the original request and reply IDs on the client connection.
+- Apply the same delivery check to every approved GAIA notice, including changes in behavior. Only the exact approved final line earns credit.
+
+## [0.16.64] - 2026-12-22
+
+### Fixed
+- Count an optional GAIA introduction, clarification or milestone only when the approved wording appears in the delivered assistant reply. Verify the final text in JSON and streamed replies across native inference, Chat Completions, Responses and Anthropic Messages.
+- Leave structured output requests unchanged. Keep the visibility check internal and send only matching adjustment IDs after the server completes the response.
+
+## [0.16.63] - 2026-12-22
+
+### Fixed
+- Use the server-resolved human principal and the current user message for GAIA observations across native inference, Chat Completions, Responses and Anthropic Messages. Keep separate principals' conversation histories apart when their client IDs match.
+- Include selected GAIA guidance in the input budget and provider request. Recheck it before dispatch and delivery. Keep it out of response metadata and prevent guided replies from entering shared knowledge.
+- Report which guidance reached a completed assistant reply only after the server finishes writing it. Return the response ID in native JSON and streaming replies for follow-up correlation.
+
+## [0.16.62] - 2026-12-21
+
+### Fixed
+- Reject embedding inputs before dispatch when context headroom rounds the available byte budget down to zero. Account for the task prefix before accepting a one-byte input.
+
+## [0.16.61] - 2026-12-21
+
+### Fixed
+- Send the message, system instructions, tools, caller and generation options through one canonical chat request in `llm_chat`. Accept positional and keyword messages, return the response directly and propagate the original failure.
+- Let errors from the service status check reach the caller of `llm_connected?`. A stopped service still returns false.
+- Bound each embedding input by the selected model's context, including task prefixes and UTF-8 text. Preserve all input across chunk boundaries and keep one result per item in mixed batches.
+- Report zero generated output tokens in embedding routing requirements.
+
 ## [0.16.41] - 2026-12-08
 
 ### Fixed

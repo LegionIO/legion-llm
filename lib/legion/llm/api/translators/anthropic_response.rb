@@ -2,6 +2,7 @@
 
 require 'securerandom'
 require 'legion/logging/helper'
+require 'legion/llm/api/client_translators/anthropic_messages'
 
 module Legion
   module LLM
@@ -9,6 +10,7 @@ module Legion
       module Translators
         module AnthropicResponse
           extend Legion::Logging::Helper
+          extend Legion::LLM::API::ClientTranslators::SharedExtractors
 
           # Format internal pipeline response into Anthropic Messages API shape.
           def self.format(pipeline_response, model:, request_id: nil)
@@ -54,7 +56,6 @@ module Legion
             resolved_model = routing[:model] || routing['model'] || model
 
             tool_calls = extract_tool_calls(pipeline_response)
-            content_index = 0
 
             events = []
 
@@ -74,85 +75,22 @@ module Legion
 
             events << ['ping', { type: 'ping' }]
 
-            # Emit text block only when there's real text content.
-            # When tool calls are present and the text is just JSON arguments
-            # (common with vLLM/qwen forced tool choices), skip the text block
-            # so the Anthropic-format SSE emits only tool_use blocks with
-            # stop_reason=tool_use.
-            text_is_tool_arguments = tool_calls.any? && text_looks_like_tool_json?(full_text)
-            unless full_text.empty? || text_is_tool_arguments
-              events << ['content_block_start', {
-                type:          'content_block_start',
-                index:         content_index,
-                content_block: { type: 'text', text: '' }
-              }]
-
-              events << ['content_block_delta', {
-                type:  'content_block_delta',
-                index: content_index,
-                delta: { type: 'text_delta', text: full_text }
-              }]
-
-              events << ['content_block_stop', { type: 'content_block_stop', index: content_index }]
-              content_index += 1
-            end
-
-            # Emit tool_use/server_tool_use blocks (index may have been bumped above)
-            tool_calls.each do |tc|
-              if tc[:legionio] == true
-                # Server tool: emit call + result together
-                events << ['content_block_start', {
-                  type:          'content_block_start',
-                  index:         content_index,
-                  content_block: { type: 'server_tool_use', id: tc[:id], name: tc[:name], input: tc[:arguments] || {} }
-                }]
-                events << ['content_block_delta', {
-                  type:  'content_block_delta',
-                  index: content_index,
-                  delta: { type: 'input_json_delta', partial_json: Legion::JSON.dump(tc[:arguments] || {}) }
-                }]
-                events << ['content_block_stop', { type: 'content_block_stop', index: content_index }]
-                content_index += 1
-
-                # Emit result
-                result = tc[:result]
-                if result
-                  result_str = if result.is_a?(String)
-                                 result
-                               else
-                                 begin
-                                   Legion::JSON.dump(result)
-                                 rescue StandardError
-                                   result.to_s
-                                 end
-                               end
-                  events << ['content_block_start', {
-                    type:          'content_block_start',
-                    index:         content_index,
-                    content_block: { type: 'server_tool_result', id: tc[:id], content: [] }
-                  }]
-                  events << ['content_block_delta', {
-                    type:  'content_block_delta',
-                    index: content_index,
-                    delta: { type: 'content_block_delta', content: [{ type: 'text', text: result_str }] }
-                  }]
-                  events << ['content_block_stop', { type: 'content_block_stop', index: content_index }]
-                  content_index += 1
-                end
-              else
-                events << ['content_block_start', {
-                  type:          'content_block_start',
-                  index:         content_index,
-                  content_block: { type: 'tool_use', id: tc[:id], name: tc[:name], input: tc[:arguments] || {} }
-                }]
-                events << ['content_block_delta', {
-                  type:  'content_block_delta',
-                  index: content_index,
-                  delta: { type: 'input_json_delta', partial_json: Legion::JSON.dump(tc[:arguments] || {}) }
-                }]
-                events << ['content_block_stop', { type: 'content_block_stop', index: content_index }]
-                content_index += 1
-              end
+            text = tool_calls.any? && text_looks_like_tool_json?(full_text) ? '' : full_text
+            blocks = Legion::LLM::API::ClientTranslators::AnthropicMessages.new.format_content(tool_calls: tool_calls, text: text)
+            blocks.reject! { |block| block[:type] == 'text' && block[:text].empty? }
+            blocks.each_with_index do |block, index|
+              opening = block
+              delta = case block[:type]
+                      when 'text'
+                        opening = block.merge(text: '')
+                        { type: 'text_delta', text: block[:text] }
+                      when 'tool_use', 'server_tool_use'
+                        opening = block.merge(input: {})
+                        { type: 'input_json_delta', partial_json: Legion::JSON.dump(block[:input]) }
+                      end
+              events << ['content_block_start', { type: 'content_block_start', index: index, content_block: opening }]
+              events << ['content_block_delta', { type: 'content_block_delta', index: index, delta: delta }] if delta
+              events << ['content_block_stop', { type: 'content_block_stop', index: index }]
             end
 
             stop_reason = format_stop_reason(pipeline_response)
@@ -168,53 +106,11 @@ module Legion
           end
 
           def self.extract_content(msg, pipeline_response)
-            tool_calls = extract_tool_calls(pipeline_response)
-            blocks = []
-
-            thinking_block = thinking_content_block(pipeline_response)
-            blocks << thinking_block if thinking_block
-
-            text = msg.is_a?(Hash) ? (msg[:content] || msg['content']) : msg.to_s
-            text_content = text.to_s
-            blocks << { type: 'text', text: text_content } unless text_content.empty? && !tool_calls.empty?
-
-            tool_calls.each do |tc|
-              if tc[:legionio] == true
-                # Server tool: emit call + result together
-                blocks << {
-                  type:  'server_tool_use',
-                  id:    tc[:id],
-                  name:  tc[:name],
-                  input: tc[:arguments] || {}
-                }
-                result = tc[:result]
-                if result
-                  result_str = if result.is_a?(String)
-                                 result
-                               else
-                                 begin
-                                   Legion::JSON.dump(result)
-                                 rescue StandardError
-                                   result.to_s
-                                 end
-                               end
-                  blocks << {
-                    type:    'server_tool_result',
-                    id:      tc[:id],
-                    content: [{ type: 'text', text: result_str }]
-                  }
-                end
-              else
-                blocks << {
-                  type:  'tool_use',
-                  id:    tc[:id],
-                  name:  tc[:name],
-                  input: tc[:arguments] || {}
-                }
-              end
-            end
-
-            blocks.empty? ? [{ type: 'text', text: '' }] : blocks
+            Legion::LLM::API::ClientTranslators::AnthropicMessages.new.format_content(
+              tool_calls: extract_tool_calls(pipeline_response),
+              text:       extract_content_text(msg),
+              thinking:   thinking_content_block(pipeline_response)
+            )
           end
 
           def self.thinking_content_block(pipeline_response)
@@ -275,33 +171,31 @@ module Legion
           def self.extract_tool_calls(pipeline_response)
             return [] unless pipeline_response.respond_to?(:tools)
 
-            Array(pipeline_response.tools).map do |tc|
-              source = tc.respond_to?(:source) ? tc.source : (tc[:source] || tc['source'] || {})
-              is_legionio = legionio_tool_source?(source)
+            Array(pipeline_response.tools).filter_map do |tc|
+              source = tool_fragment_field(tc, :source)
+              type = source.is_a?(Hash) ? (source[:type] || source['type']) : source
+              result = tool_fragment_field(tc, :result)
+              error = tool_fragment_field(tc, :error)
+              status = tool_fragment_field(tc, :status).to_s
+              next if type.to_s == 'client' && (%w[success error].include?(status) || !result.nil? || !error.nil?)
+
+              is_legionio = legionio_tool_source?(type)
 
               {
-                id:        if tc.respond_to?(:id)
-                             tc.id
-                           else
-                             tc[:id] || tc['id'] || (is_legionio ? "srvtoolu_#{SecureRandom.hex(10)}" : "toolu_#{SecureRandom.hex(10)}")
-                           end,
-                name:      tc.respond_to?(:name)      ? tc.name      : (tc[:name] || tc['name'] || ''),
-                arguments: tc.respond_to?(:arguments) ? tc.arguments : (tc[:arguments] || tc['arguments'] || {}),
-                result:    tc.respond_to?(:result)    ? tc.result    : (tc[:result] || tc['result']),
-                source:    source,
-                legionio:  is_legionio
+                id:          tool_fragment_field(tc, :id) || (is_legionio ? "srvtoolu_#{SecureRandom.hex(10)}" : "toolu_#{SecureRandom.hex(10)}"),
+                name:        tool_fragment_field(tc, :name).to_s,
+                arguments:   tool_fragment_field(tc, :arguments) || {},
+                result:      result.nil? ? error : result,
+                error:       error || status == 'error',
+                source:      source,
+                server_tool: is_legionio,
+                legionio:    is_legionio
               }
             end
           end
 
-          # G3: the envelope's tools are Canonical::ToolCall — source is the
-          # closed dispatch-type enum (the legacy { type: } Hash spelling is
-          # translated at the boundary, never carried). This recognizer
-          # accepts the enum; the Hash branch remains for the legacy API
-          # tree's own doubles.
-          def self.legionio_tool_source?(source)
-            type = source.is_a?(Hash) ? (source[:type] || source['type']) : source
-            %i[special registry extension].include?(type&.to_sym)
+          def self.legionio_tool_source?(type)
+            %i[special registry extension mcp].include?(type&.to_sym)
           end
 
           def self.format_stop_reason(pipeline_response)
@@ -318,7 +212,7 @@ module Legion
             # the client needs to execute them.
             return 'tool_use' if tool_calls.any? { |tc| tc[:legionio] != true && tc[:result].nil? }
 
-            return 'end_turn' unless pipeline_response.respond_to?(:stop)
+            return 'error' unless pipeline_response.respond_to?(:stop)
 
             stop = pipeline_response.stop
             reason = stop.is_a?(Hash) ? (stop[:reason] || stop['reason']) : stop.to_s
@@ -329,13 +223,8 @@ module Legion
             when 'content_filter' then 'content_filter'
             when 'stop'
               pipeline_response.respond_to?(:stop_sequence) && pipeline_response.stop_sequence ? 'stop_sequence' : 'end_turn'
-            # ANNOTATE (L3, M7-family): the legacy tree's else branch
-            # fabricates 'end_turn' for an absent or unmapped stop state —
-            # the same fail-open the client-translator edges close as
-            # 'error'. The flat legacy API tree (register_legacy) is a
-            # coordinated-wave deletion surface; this branch is fixed with
-            # the tree, not inline.
-            else 'end_turn'
+            when 'end_turn', 'stop_sequence', 'pause_turn' then reason.to_s
+            else 'error'
             end
           end
 

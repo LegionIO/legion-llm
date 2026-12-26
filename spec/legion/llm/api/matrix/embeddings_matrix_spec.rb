@@ -106,13 +106,10 @@ RSpec.describe '[matrix] POST /v1/embeddings x SSOT v3 native Embedding callable
       expect(entry[:embedding]).to eq(fake_vector_for(inputs[index]))
     end
 
-    # Batch entries share ONE provider dispatch, so no per-entry provider
-    # token count is attributed (build_batch_entry carries no :tokens — a
-    # single dispatch's input_tokens cannot be honestly split per item).
-    # Usage falls back to the summed input word count (translator contract,
-    # pinned in openai_response_spec 'falls back to summed word count').
-    expect(body.dig(:usage, :prompt_tokens)).to eq(inputs.sum { |t| t.split.size })
-    expect(body.dig(:usage, :total_tokens)).to eq(body.dig(:usage, :prompt_tokens))
+    # The provider reports one count for the entire array. No individual
+    # entry receives an allocation of that total.
+    expected = fake_tokens_for(inputs)
+    expect(body[:usage]).to eq(prompt_tokens: expected, total_tokens: expected)
 
     expect(last_response.headers['X-Legion-Provider']).to eq('fake')
     expect(last_response.headers['X-Legion-Instance']).to eq('test')
@@ -142,11 +139,9 @@ RSpec.describe '[matrix] POST /v1/embeddings x SSOT v3 native Embedding callable
     encoded = entry[:embedding]
     expect(encoded).to be_a(String), "encoding_format=base64 must yield a String, got #{encoded.class}"
 
-    # Decode (raises on invalid base64) and compare BYTE-exact with the
-    # float form's vector packed as little-endian float32.
     raw = encoded.unpack1('m0')
     float_vector = float_body[:data].first[:embedding]
-    expect(raw).to eq(float_vector.pack('g*'))
+    expect(raw.unpack('e*')).to match(float_vector.map { |number| be_within(1e-7).of(number) })
 
     # Default form stays raw floats (unchanged behavior).
     expect(float_vector).to eq(fake_vector_for(input))

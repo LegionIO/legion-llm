@@ -48,7 +48,7 @@ module Legion
         # build_for_test; otherwise a fresh server seed is created here. The new
         # trusted fields are always populated (derived from existing routing kwargs
         # when a caller has not yet migrated), so every Request carries them.
-        def self.build(routing_context: nil, **kwargs)
+        def self.build(routing_context: nil, routing_headers: nil, **kwargs)
           history_mode = kwargs.fetch(:history_mode, :replay)
           history_mode = history_mode.to_sym if history_mode.is_a?(String)
           raise ArgumentError, "history_mode must be :delta or :replay, got #{history_mode.inspect}" unless %i[delta replay].include?(history_mode)
@@ -60,7 +60,11 @@ module Legion
 
           ctx = routing_context || Legion::LLM::RoutingContext.build
           settings_snapshot = kwargs[:routing_settings_snapshot] || Legion::LLM::Routing::SettingsState.current
-          trusted = kwargs[:trusted_constraints] || trusted_from_routing(routing, settings_snapshot)
+          trusted = kwargs[:trusted_constraints]
+          # A protocol model is a body hint. Only explicit server routing
+          # controls can pin a lane. Validate against this request's snapshot.
+          trusted ||= Legion::LLM::Routing::HeaderConstraints.call(headers: routing_headers, settings_snapshot: settings_snapshot) if routing_headers
+          trusted ||= trusted_from_routing(routing, settings_snapshot)
 
           # Preserve the raw body-model metadata for Requirements construction.
           # Client translators supply client_model:; this is its single bridge
@@ -108,19 +112,40 @@ module Legion
           )
         end
 
+        def tool_choice_mode(**)
+          return tool_choice unless tool_choice.is_a?(Hash)
+
+          choice = self.class.normalize_hash(tool_choice)
+          choice[:choice] || choice[:mode] || choice[:type]
+        end
+
+        def tools_disabled?(**)
+          tool_choice_mode.to_s == 'none'
+        end
+
         def self.from_chat_args(**kwargs)
           request_id = kwargs[:request_id] || kwargs[:id]
           # Plain strings, wire hashes, and canonical objects are all translated
           # to Array<Canonical::Message> by build's canonicalize_messages.
           messages = kwargs[:messages] || kwargs[:message] || []
+          messages = [messages] unless messages.is_a?(Array)
 
           routing = {
             provider: kwargs[:provider],
             model:    kwargs[:model]
           }
+          routing.merge!(kwargs.slice(:instance, :instance_id, :provider_instance, :maximum_attempts).compact)
+          routing[:tier] = kwargs[:tier] if kwargs[:tier] && kwargs[:tier].to_s != 'auto'
+          generation = (kwargs[:generation] || {}).merge(
+            kwargs.slice(:temperature, :top_p, :top_k, :seed, :frequency_penalty, :presence_penalty).compact
+          )
+          tokens = kwargs[:tokens] || {}
+          tokens = tokens.merge(max: kwargs[:max_tokens]) unless kwargs[:max_tokens].nil?
+          format = kwargs[:schema] ? { type: :json_schema, schema: kwargs[:schema] } : kwargs[:response_format]
 
           extra = kwargs.except(
             :message, :messages, :model, :provider, :system,
+            :temperature, :top_p, :top_k, :seed, :frequency_penalty, :presence_penalty, :max_tokens, :schema,
             :tools, :tool_choice, :stream, :caller, :classification, :billing,
             :agent, :test, :tracing, :priority, :conversation_id, :history_mode,
             :request_id, :id, :generation, :thinking, :response_format,
@@ -136,13 +161,13 @@ module Legion
             tools:            kwargs.key?(:tools) ? kwargs[:tools] : nil,
             tool_choice:      kwargs[:tool_choice] || { mode: :auto },
             stream:           kwargs.fetch(:stream, false),
-            generation:       kwargs[:generation] || {},
+            generation:       generation,
             thinking:         kwargs[:thinking],
-            response_format:  kwargs[:response_format] || { type: :text },
+            response_format:  format || { type: :text },
             context_strategy: kwargs.fetch(:context_strategy, :auto),
             cache:            kwargs[:cache] || { strategy: :default, cacheable: true },
             fork:             kwargs[:fork],
-            tokens:           kwargs[:tokens],
+            tokens:           tokens,
             stop:             kwargs[:stop] || { sequences: [] },
             modality:         kwargs[:modality],
             hooks:            kwargs[:hooks],
@@ -164,6 +189,32 @@ module Legion
           }
           build_args[:id] = request_id if request_id
           build(**build_args)
+        end
+
+        # Ruby requests keep their public { type: :json_schema, schema: ... }
+        # member. Budget and send the same schema envelope as HTTP clients.
+        def dispatch_response_format(**)
+          return response_format unless response_format.is_a?(Hash)
+
+          format = self.class.normalize_hash(response_format)
+          return format unless format[:type].to_s == 'json_schema'
+
+          definition = format.fetch(:json_schema) { format.except(:type) }
+          return format unless definition.is_a?(Hash)
+
+          definition = self.class.normalize_hash(definition)
+          definition = self.class.schema_definition(schema: definition[:schema]) if !format.key?(:json_schema) && definition.keys == [:schema] && definition[:schema].is_a?(Hash)
+
+          { type: 'json_schema', json_schema: definition }
+        end
+
+        # A named definition supplied via schema: is already wrapped. A
+        # document title or a property named "name" stays in the document.
+        def self.schema_definition(schema:, **)
+          definition = normalize_hash(schema)
+          return definition if definition.key?(:name) && definition[:schema].is_a?(Hash) && (definition.keys - %i[name description strict schema]).empty?
+
+          { schema: schema }
         end
 
         # Resolve the omitted limit once at ingress. Routing and provider
@@ -192,7 +243,7 @@ module Legion
           instance = routing[:instance] || routing[:instance_id] || routing[:provider_instance]
           Legion::LLM::Routing::HeaderConstraints.from_internal(
             provider: routing[:provider], instance_id: instance, model: routing[:model],
-            tier: routing[:tier], maximum_attempts: nil, settings_snapshot: settings_snapshot
+            tier: routing[:tier], maximum_attempts: routing[:maximum_attempts], settings_snapshot: settings_snapshot
           )
         end
 

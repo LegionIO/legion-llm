@@ -179,6 +179,24 @@ RSpec.describe Legion::LLM::API::SharedHelpers do
       expect(result[:source]).to eq('test')
       expect(result[:has_requested_by]).to be true
     end
+
+    it 'keeps client turn metadata out of caller and audit while retaining genuine request links' do
+      helper = Object.new.extend(described_class)
+      context = { session_id: 'session-one', trace_id: 'trace-one', context: { task: 'review' } }
+      env = { 'HTTP_X_CODEX_TURN_METADATA' => Legion::JSON.dump({ turn_id: 'private-turn', human_turn: 'private-marker' }) }
+      caller_data = helper.build_server_caller(source: 'openai_responses', path: '/v1/responses', env: env, caller_context: context)
+      expect(caller_data).to include(context)
+      expect(caller_data.keys).not_to include(:parent_request_ref, :codex_turn_metadata, :human_turn)
+
+      # A trusted upstream caller can already have its own parent and agent.
+      linked = caller_data.merge(parent_request_ref: 'real-parent', agent: { id: 'worker' })
+      request = Legion::LLM::Inference::Request.build(messages: ['hello'], caller: linked)
+      response = Legion::LLM::Inference::Response.build(request_id: request.id, conversation_id: 'thread', caller: linked,
+                                                        message: { role: :assistant, content: 'hi' })
+      event = Legion::LLM::Inference::AuditPublisher.build_event(request: request, response: response)
+      expect(event[:caller]).to eq(linked)
+      expect(event.inspect).not_to include('private-turn', 'private-marker')
+    end
   end
 
   describe '#validate_messages!' do

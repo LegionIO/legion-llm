@@ -92,11 +92,21 @@ module Legion
             :openai_responses
           end
 
+          def self.conversation_id(body:, env:, **)
+            reference = env['HTTP_X_LEGION_CONVERSATION_ID'] || env['HTTP_THREAD_ID'] || body[:conversation]
+            return if reference.nil?
+
+            id = reference.is_a?(Hash) ? (reference[:id] || reference['id']) : reference
+            raise Legion::LLM::Errors::InvalidRequest, 'conversation requires a nonempty string ID' unless id.is_a?(String) && !id.strip.empty?
+
+            id
+          end
+
           def parse_request(body, env = {})
             log.debug('[llm][client_translator][openai_responses] action=parse_request')
             body = symbolize(body)
 
-            system, messages = build_system_and_messages(body[:input], body[:instructions])
+            system, messages = build_system_and_messages(input: body[:input], instructions: body[:instructions])
             tools = build_tools(body[:tools])
             params = build_params(body)
             thinking = build_thinking(body[:reasoning])
@@ -111,10 +121,11 @@ module Legion
               params:          params,
               thinking:        thinking,
               stream:          body[:stream] == true,
-              conversation_id: env['HTTP_X_LEGION_CONVERSATION_ID'] || env['HTTP_THREAD_ID'] || body[:conversation],
+              conversation_id: Legion::LLM::API::ClientTranslators::OpenAIResponses.conversation_id(body: body, env: env),
               routing:         legion_routing_from_env(env),
               metadata:        {
                 client_model:     body[:model],
+                routing_headers:  Legion::LLM::API::ClientTranslators::SharedExtractors.routing_headers(env: env),
                 # previous_response_id is an external continuation reference,
                 # not a local restoration. Both it and an explicit body
                 # conversation identify incremental delivery; header-only
@@ -144,12 +155,12 @@ module Legion
             body.merge(reasoning: normalized.merge(summary: 'auto'))
           end
 
-          def build_inference_request(canonical_request, request_id:, server_caller:, modality: nil)
+          def build_inference_request(canonical_request, request_id:, server_caller:, modality: nil, origin: {}, **)
             tool_defs = build_tool_definitions(canonical_request.tools)
 
             extra = {}
             tier = canonical_request.metadata[:tier]
-            extra[:tier] = tier.to_sym if tier
+            extra[:tier] = Legion::LLM::API::ClientTranslators::SharedExtractors.tier_hint(value: tier) unless tier.nil?
             routing_explicit = canonical_request.metadata[:routing_explicit]
             extra[:routing_explicit] = routing_explicit if routing_explicit
 
@@ -176,7 +187,7 @@ module Legion
               thinking:        canonical_request.thinking,
               cache:           { strategy: :default, cacheable: true },
               extra:           extra,
-              metadata:        canonical_request.metadata
+              metadata:        canonical_request.metadata.except(:routing_headers).merge(origin)
             }
 
             apply_canonical_params_to_inference(request_kwargs, canonical_request.params,
@@ -185,29 +196,10 @@ module Legion
             Legion::LLM::Inference::Request.build(**request_kwargs)
           end
 
-          # OpenAI Responses tool_choice shapes:
-          #   "auto" / "none" / "required"          → corresponding sym
-          #   {type: 'function', name: 'X'}         → {type: 'function', name: 'X'}
-          #   {type: 'function', function: {name:}} → flatten to {type: 'function', name: 'X'}
-          def build_tool_choice(raw)
-            return nil if raw.nil?
+          alias build_tool_choice extract_tool_choice
 
-            case raw
-            when Hash
-              symbolized = raw.transform_keys(&:to_sym)
-              type = symbolized[:type].to_s
-              if type == 'function'
-                fn = symbolized[:function].is_a?(Hash) ? symbolized[:function].transform_keys(&:to_sym) : nil
-                name = symbolized[:name] || fn&.[](:name)
-                return { type: :function, name: name.to_s } if name
-
-                symbolized
-              else
-                %w[auto none required any].include?(type) ? type.to_sym : symbolized
-              end
-            when String, Symbol
-              raw.to_sym
-            end
+          def output_tool_items(response:, **)
+            build_output_server_tool_items(response) + build_output_tool_calls(response)
           end
 
           def format_response(pipeline_response, model:, request_id:)
@@ -220,12 +212,11 @@ module Legion
             reason = stop.is_a?(Hash) ? (stop[:reason] || stop['reason']) : nil
             terminal_state = response_terminal_state(reason)
 
-            actionable_tool_calls = build_output_tool_calls(pipeline_response)
-            server_tool_items = build_output_server_tool_items(pipeline_response)
+            tool_items = output_tool_items(response: pipeline_response)
             reasoning = build_output_reasoning(pipeline_response)
 
-            output = [*reasoning, *server_tool_items, *actionable_tool_calls]
-            unless content.to_s.strip.empty? && (actionable_tool_calls.any? || server_tool_items.any?)
+            output = [*reasoning, *tool_items]
+            unless content.to_s.strip.empty? && tool_items.any?
               output << {
                 type:    'message',
                 id:      "msg_#{SecureRandom.hex(12)}",
@@ -270,7 +261,7 @@ module Legion
             return nil if canonical_chunk.nil?
 
             case canonical_chunk.type
-            when :text_delta
+            when :text_delta, :tool_progress
               { type: 'response.output_text.delta', delta: extract_content_text(canonical_chunk.delta),
                 output_index: canonical_chunk.block_index || 0 }
             when :thinking_delta
@@ -329,6 +320,23 @@ module Legion
             include ServerToolTranscript
             include MCPItems
 
+            attr_reader :completed_response_id
+
+            # Item IDs distinguish equal progress lines, and their positions
+            # bind them to the actual sequence of server calls in this reply.
+            def completed_progress
+              return unless @completed_response_id
+
+              calls = 0
+              rows = @output_items.filter_map do |item|
+                calls += 1 if item[:type] == 'mcp_call'
+                next unless item[:phase] == 'commentary'
+
+                [calls, item[:id], item.dig(:content, 0, :text)]
+              end
+              rows if calls.positive? && rows.any?
+            end
+
             def initialize(out:, request_id:, model:, conv_id: nil)
               @out = out
               @request_id = request_id
@@ -336,10 +344,7 @@ module Legion
               @conv_id = conv_id
               @seq = 0
               @output_items = []
-              @msg_id = "msg_#{SecureRandom.hex(12)}"
-              @msg_index = nil
               @msg_opened = false
-              @full_text = +''
               @full_reasoning = +''
               @thinking_state = nil
               @pending_tool_calls = {} # block_index => { id, name, arguments_str, output_index }
@@ -499,8 +504,19 @@ module Legion
               nil
             end
 
+            # Keep status in its own commentary item. The MCP item remains
+            # open and the next model text starts a separate message.
+            def on_tool_progress(block_index:, chunk:, **)
+              # A preamble now closes separately from the final answer.
+              @output_items[@msg_index][:phase] = 'commentary' if @msg_opened
+              finish_message(status: 'completed')
+              open_message(phase: 'commentary')
+              on_text_delta(block_index: block_index, text: chunk.delta)
+              finish_message(status: 'completed')
+            end
+
             def on_server_tool_result(block_index:, tool_call_id:, result_text:, error: nil)
-              state = @pending_tool_calls.values.find { |call| call[:id] == tool_call_id }
+              state = @pending_tool_calls.values.reverse_each.find { |call| call[:server_tool] && call[:id] == tool_call_id }
               if state && state[:server_label]
                 item = mcp_item(id: state[:id], name: state[:name], arguments: state[:arguments_str],
                                 server_label: state[:server_label], result: result_text, error: error)
@@ -547,29 +563,12 @@ module Legion
               close_thinking_item
               terminal_state = response_terminal_state(stop_reason)
 
-              if @msg_opened
-                emit('response.output_text.done', {
-                       type: 'response.output_text.done', sequence_number: next_seq,
-                       output_index: @msg_index, content_index: 0, item_id: @msg_id, text: @full_text
-                     })
-                emit('response.content_part.done', {
-                       type: 'response.content_part.done', sequence_number: next_seq,
-                       output_index: @msg_index, content_index: 0, item_id: @msg_id,
-                       part: { type: 'output_text', text: @full_text, annotations: [] }
-                     })
-                completed_item = { id: @msg_id, type: 'message', role: 'assistant',
-                                   status: terminal_state[:status] == 'completed' ? 'completed' : 'incomplete',
-                                   content: [{ type: 'output_text', text: @full_text, annotations: [] }] }
-                emit('response.output_item.done', {
-                       type: 'response.output_item.done', sequence_number: next_seq,
-                       output_index: @msg_index, item: completed_item
-                     })
-                @output_items[@msg_index] = completed_item
-              end
+              finish_message(status: terminal_state[:status] == 'completed' ? 'completed' : 'incomplete')
 
               # Client function handoffs complete normally. Truncated or failed
               # turns use their documented terminal event and retain any earlier
               # completed server-tool items in the final output.
+              @output_items.reject! { |item| item[:type] == 'function_call' && item[:status] == 'in_progress' } unless terminal_state[:status] == 'completed'
               event_type = "response.#{terminal_state[:status]}"
               emit(event_type, {
                      type: event_type, sequence_number: next_seq,
@@ -579,6 +578,7 @@ module Legion
                        output: @output_items, usage: format_usage(usage)
                      }
                    })
+              @completed_response_id = @request_id if %i[end_turn stop_sequence].include?(stop_reason)
             end
 
             def on_error(message:, type:, status_code:)
@@ -596,11 +596,35 @@ module Legion
               @seq += 1
             end
 
-            def open_message
+            def finish_message(status:)
+              return unless @msg_opened
+
+              part = { type: 'output_text', text: @full_text, annotations: [] }
+              emit('response.output_text.done', {
+                     type: 'response.output_text.done', sequence_number: next_seq,
+                     output_index: @msg_index, content_index: 0, item_id: @msg_id, text: @full_text
+                   })
+              emit('response.content_part.done', {
+                     type: 'response.content_part.done', sequence_number: next_seq,
+                     output_index: @msg_index, content_index: 0, item_id: @msg_id, part: part
+                   })
+              completed = @output_items[@msg_index].merge(status: status, content: [part])
+              emit('response.output_item.done', {
+                     type: 'response.output_item.done', sequence_number: next_seq,
+                     output_index: @msg_index, item: completed
+                   })
+              @output_items[@msg_index] = completed
+              @msg_opened = false
+            end
+
+            def open_message(phase: nil)
               return if @msg_opened
 
               @msg_index = @output_items.length
+              @msg_id = "msg_#{SecureRandom.hex(12)}"
+              @full_text = +''
               message_item = { id: @msg_id, type: 'message', role: 'assistant', content: [], status: 'in_progress' }
+              message_item[:phase] = phase if phase
               @output_items << message_item
               emit('response.output_item.added', {
                      type: 'response.output_item.added', sequence_number: next_seq,
@@ -650,9 +674,9 @@ module Legion
           # Anthropic translator does), NOT as a role:system message. Extract it
           # from top-level `instructions` and from any inline system/developer
           # input items, and return [system_string_or_nil, non_system_messages].
-          def build_system_and_messages(input, instructions)
+          def build_system_and_messages(input:, instructions: nil, **)
             raw = case input
-                  when Array  then normalize_input_array(input)
+                  when Array  then normalize_input_array(input: input)
                   when String then [{ role: 'user', content: input }]
                   else             []
                   end
@@ -673,8 +697,10 @@ module Legion
               {
                 role:         m[:role] || m['role'],
                 content:      m[:content] || m['content'],
+                name:         m[:name] || m['name'],
                 tool_calls:   m[:tool_calls] || m['tool_calls'],
-                tool_call_id: m[:tool_call_id] || m['tool_call_id']
+                tool_call_id: m[:tool_call_id] || m['tool_call_id'],
+                metadata:     m[:metadata]
               }.compact
             end
 
@@ -682,7 +708,7 @@ module Legion
             [system.empty? ? nil : system, normalized]
           end
 
-          def normalize_input_array(input)
+          def normalize_input_array(input:, **)
             messages = []
             pending_tool_calls = []
 
@@ -690,7 +716,7 @@ module Legion
               item = symbolize(item)
               case item[:type].to_s
               when 'mcp_call'
-                flush_pending_tool_calls(messages, pending_tool_calls)
+                flush_pending_tool_calls(messages: messages, pending: pending_tool_calls)
                 append_mcp_history(messages, item)
               when 'image_generation_call'
                 raise Legion::LLM::Errors::InvalidRequest, 'Generated image history is not supported'
@@ -701,7 +727,7 @@ module Legion
                   arguments: item[:arguments].is_a?(String) ? item[:arguments] : Legion::JSON.dump(item[:arguments] || {})
                 }
               when 'function_call_output'
-                flush_pending_tool_calls(messages, pending_tool_calls)
+                flush_pending_tool_calls(messages: messages, pending: pending_tool_calls)
                 messages << { role: 'tool', tool_call_id: item[:call_id], content: item[:output].to_s }
               else
                 role = item[:role]&.to_s
@@ -720,11 +746,11 @@ module Legion
                 if role == 'assistant' && !pending_tool_calls.empty?
                   content = canonicalize_content_parts(item[:content])
                   content = content.to_s if content && !content.is_a?(Array)
-                  flush_pending_tool_calls(messages, pending_tool_calls, assistant_content: content)
+                  flush_pending_tool_calls(messages: messages, pending: pending_tool_calls, assistant_content: content)
                   next
                 end
 
-                flush_pending_tool_calls(messages, pending_tool_calls)
+                flush_pending_tool_calls(messages: messages, pending: pending_tool_calls)
                 next unless role
 
                 role = 'system' if role == 'developer'
@@ -739,13 +765,38 @@ module Legion
                   next
                 end
 
-                content = canonicalize_content_parts(item[:content])
+                parts = item[:content]
+                if role == 'assistant' && item[:type].to_s == 'message' && parts.is_a?(Array)
+                  # The SSE renderer emits annotations: [] on plain output
+                  # text. It carries no citation and must match the JSON form.
+                  parts = parts.map do |part|
+                    next part unless part.is_a?(Hash) && (part[:type] || part['type']).to_s == 'output_text'
+
+                    (part[:annotations] || part['annotations']) == [] ? part.except(:annotations, 'annotations') : part
+                  end
+                end
+                content = canonicalize_content_parts(parts)
                 content = content.to_s if content && !content.is_a?(Array)
-                messages << { role: role, content: content }.compact
+                message = { role: role, content: content }.compact
+                if role == 'assistant' && %w[commentary reasoning].include?(item[:phase].to_s)
+                  # Keep all submitted items visible on the current request.
+                  # Only exact, fully rendered progress can carry a replay ID.
+                  message[:metadata] = { progress_item_id: (item[:id] if emitted_progress_item?(item: item, text: content)) }
+                end
+                messages << message
               end
             end
-            flush_pending_tool_calls(messages, pending_tool_calls)
+            flush_pending_tool_calls(messages: messages, pending: pending_tool_calls)
             messages
+          end
+
+          # This identifies a candidate only. The owner-scoped Rack receipt
+          # must independently confirm the complete ordered set of items.
+          def emitted_progress_item?(item:, text:, **)
+            return false unless item[:id].is_a?(String) && text.is_a?(String)
+
+            item == { id: item[:id], type: 'message', role: 'assistant', phase: 'commentary', status: 'completed',
+                      content: [{ type: 'output_text', text: text, annotations: [] }] }
           end
 
           # Emit FLAT tool_call hashes ({id, name, arguments}) — Canonical::Message.from_hash
@@ -755,7 +806,7 @@ module Legion
           # ToolCall(name: nil) — provider translators then drop the call,
           # leaving an orphan tool_result that Bedrock rejects with
           # "unexpected tool_use_id in tool_result".
-          def flush_pending_tool_calls(messages, pending, assistant_content: nil)
+          def flush_pending_tool_calls(messages:, pending:, assistant_content: nil, **)
             if pending.empty?
               # No pending calls but an assistant text turn wants flushing — emit it
               # so a trailing/standalone assistant message is never dropped.
@@ -787,6 +838,9 @@ module Legion
             pending.clear
           end
 
+          # The compatibility route accepts these same Responses input items.
+          public :build_system_and_messages, :normalize_input_array, :flush_pending_tool_calls
+
           def append_mcp_history(messages, item)
             raise Legion::LLM::Errors::InvalidRequest, 'MCP history requires a completed result or error' if item[:output].nil? && item[:error].nil?
             raise Legion::LLM::Errors::InvalidRequest, 'MCP history requires id, name, and server_label' if item[:id].to_s.empty? || item[:name].to_s.empty? || item[:server_label].to_s.empty?
@@ -797,7 +851,7 @@ module Legion
                      status: item[:error] ? :error : :success, result: output, error: item[:error],
                      metadata: { mcp_server_label: item[:server_label] } }
             messages << { role: 'assistant', content: '', tool_calls: [call] }
-            messages << { role: 'tool', tool_call_id: item[:id], content: output }
+            messages << { role: 'tool', tool_call_id: item[:id], name: item[:name], content: output }
           end
 
           def safe_parse_json(str)
@@ -831,16 +885,7 @@ module Legion
           end
 
           def build_params(body)
-            params = {
-              # Canonical member keys only — the Responses dialect spelling
-              # (max_output_tokens) is translated at this edge (03 O03a).
-              max_tokens:        param_spelling(body, :max_tokens),
-              temperature:       body[:temperature],
-              top_p:             body[:top_p],
-              frequency_penalty: body[:frequency_penalty],
-              presence_penalty:  body[:presence_penalty]
-            }.compact
-            params.empty? ? nil : params
+            Legion::LLM::API::ClientTranslators::SharedExtractors.generation_params(body: body)
           end
 
           # /v1/responses uses `reasoning: { effort: low|medium|high }`.
@@ -910,7 +955,7 @@ module Legion
               name = tc.name
               args = tc.arguments
               next if name.nil?
-              next if server_tool_resolved?(tc)
+              next unless pending_client_tool?(tool_call: tc)
 
               { type: 'function_call', id: "fc_#{SecureRandom.hex(12)}", call_id: tc.id,
                 name: name.to_s, arguments: args_as_json_string(args), status: 'completed' }
@@ -947,7 +992,7 @@ module Legion
             return false if source.nil?
             return false unless %i[special registry extension mcp].include?(source.to_sym)
 
-            !tool_call.result.nil?
+            !tool_call.result.nil? || !tool_call.error.nil? || tool_call.success? || tool_call.error?
           end
 
           # Surface provider thinking as a Responses-API reasoning item. Codex

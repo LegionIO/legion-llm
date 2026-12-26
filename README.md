@@ -12,7 +12,7 @@
 <p align="center">
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg">
   <img alt="Ruby" src="https://img.shields.io/badge/ruby-3.4%2B-CC342D.svg">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.16.41-informational.svg">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.16.104-informational.svg">
   <img alt="Tests" src="https://img.shields.io/badge/tests-3200%2B%20examples%20·%200%20failures-success.svg">
   <img alt="RuboCop" src="https://img.shields.io/badge/rubocop-0%20offenses-success.svg">
 </p>
@@ -107,6 +107,7 @@ The [approved design](https://github.com/LegionIO/legion-llm/issues/207#issuecom
 and [regression/release contract](https://github.com/LegionIO/legion-llm/issues/207#issuecomment-7537995986)
 cover the following behavior:
 
+- **Interrupted retries.** If an HTTP client retries a previously delivered submission, the new answer enters visible history after its own write completes. A failed write leaves the earlier answer available where the conversation still has it. After a cold start the client may supply that transcript. A new question with the same wording can still receive its own answer.
 - **Delivery intent:** native and public Ruby requests default to `history_mode: :replay`, matching full-history callers such as `legion chat` and Kai. Set `history_mode: :delta` when every supplied message is new, including repeated system/user pairs and multi-message turns. Chat Completions and Anthropic Messages use replay; Responses uses delta when its body supplies `conversation` or `previous_response_id`, otherwise replay. A stable conversation/thread header alone does not imply delta. This selects ingestion behavior, not previous-response recovery or a different conversation-ID resolver.
 - **Contextual replay:** multi-message replay is reconciled against an ordered occurrence journal, including archived history. Full, suffix, mixed, and reordered replays retain recognized identities. A singleton or direct append remains new. Delta occurrences also enter the journal so later replay recognizes them.
 - **Concurrency:** one maintenance owner handles compaction/archive I/O; another request takes a nonblocking read-only snapshot instead of waiting. It may apply existing curated records to its prompt but skips optional LLM compaction and cannot publish that projection or duplicate the owner's archive submission. Final context-budget enforcement still applies. Journal alignment runs outside the payload write lock; reads and internal writes continue.
@@ -126,11 +127,11 @@ Apollo is two stores. The local per-node store ([legion-apollo](https://github.c
 
 Lifecycle status in the local store moves through `pending` → `confirmed` / `disputed` → `deprecated` / `archived`. The shared store is backed by PostgreSQL+pgvector (`lib/legion/extensions/apollo.rb`).
 
-The loop closes back up in the Inference pipeline, across three steps:
+The inference pipeline uses these stores in three ways.
 
-- `knowledge_capture` (`lib/legion/llm/inference/steps/knowledge_capture.rb`) evaluates the response after each turn and writes new knowledge back to Apollo.
+- When enabled, `knowledge_capture` evaluates eligible responses for Apollo writeback.
 - `rag_context` (`lib/legion/llm/inference/steps/rag_context.rb`) queries Apollo — via the shared-store runner when available, falling back to `Legion::Apollo.retrieve(scope: :all)`, which merges local and shared results — and injects relevant knowledge into the request before it goes out.
-- `gaia_advisory` (`lib/legion/llm/inference/steps/gaia_advisory.rb`) queries `Legion::Apollo::Local` — the local store only — for advisory context: tone, partner history, routing hints. GAIA advises; it doesn't inject prompts. The pipeline is what pulls context in.
+- `gaia_advisory` asks GAIA for guidance. The executor budgets both the standing profile in system instructions and the current task guidance on a dispatch copy of the admitted user turn.
 
 RAG merges general and conversation-history results in retrieval order, removes excluded sources and duplicate facts, then applies one combined `llm.rag.full_limit` or `compact_limit`. A smaller GAIA context limit takes precedence. Duplicate identity uses a content hash when available, then a source-scoped entry ID, then content type and text. Failed retrievals contribute no entries; an explicit successful empty response remains distinct from an unavailable or skipped retrieval.
 
@@ -242,6 +243,24 @@ cached OpenAI Chat system text. History reduction applies leading-thinking remov
 and `tools.result_max_dispatch_chars` to both strings and annotated text blocks;
 surviving blocks retain their metadata and media remain in order. The tool-result
 cap is shared across text blocks in a message, not applied separately to each block.
+The same limit applies to active server tool results. Plain text previews
+end with a truncation notice. With `tools.preserve_active_json` enabled
+by default, an active JSON object or array stays intact when it fits the
+selected provider's context, including the system prompt, available tools
+and reserved output. Set this switch to `false` for a strict character
+limit on those results as well. Large JSON previews are clearly marked
+strings, so a model can distinguish them from a complete object.
+
+Set `tools.result_max_dispatch_chars` to zero to disable trimming. The
+router still checks the complete request before dispatch. Client responses
+and the conversation journal keep the full result and original call ID.
+A follow-up can reuse a matching tool exchange without another execution
+or a second copy of its result in the system prompt.
+
+For a tool name longer than the provider's 64-character limit, the proxy
+keeps a readable prefix and a stable digest suffix. Registry lookup and named
+selection use the same projection. A valid name of 64 characters or fewer
+keeps its spelling.
 
 `Router.new(request:, operation:, body_model:, **)` creates one Router for the
 logical request. Its included `Routing::Requirements` module initializes required
@@ -298,6 +317,10 @@ Canonical tool calls when execution starts and completes. Responses and Anthropi
 emit their corresponding lifecycle events before any subsequent model round
 finishes; finalization does not replay already delivered events. Client-owned
 calls never receive fabricated server results.
+
+A server tool can call `Legion::LLM::Tools::Progress.report(message: 'Reviewing findings')`
+while it runs. Messages, Responses and Chat Completions stream updates against
+the current tool call. The final answer and token totals exclude status updates.
 
 Tool-call fragments retain their authoritative IDs, names and incremental JSON
 arguments. Provider-index correlation resets for each completion. An explicit
@@ -483,6 +506,7 @@ Large async responses that overflow the cache spool to disk under
 ```ruby
 # Immediate execution through the request path
 result = Legion::LLM.chat(message: "What is the capital of France?")
+puts result.message.fetch(:content)
 
 # Explicit multi-message request
 result = Legion::LLM.chat(
@@ -540,7 +564,19 @@ provider usage remains zero; embedding dimensions are not counted as output toke
 
 ### Tool Use
 
+To find an exact model or lane for Plexus, call `legion_list_llm_offerings` with
+`chat_eligible: true`. The list reflects policy and availability at lookup time.
+The router checks the actual prompt and tools again at dispatch.
+
 Tool discovery and selection reuse framework registry views within each inference request. MCP client discovery invalidates the view because it can publish new or updated tools, even before reporting a discovery failure. Native injection then reads a fresh view on the same request. New requests also read fresh registry state. Inventory-listing tools and execution-time override lookups query the live registry. Selection order, trigger limits, sticky behavior, and tool execution ownership are preserved.
+
+For registry tools, use Legion MCP 0.9.9 or later. The executor reserves short
+literal names and assigns a distinct provider name to each longer or conflicting
+registration before selecting tools. Deferred requests accept the registered
+name or its advertised alias. Use the exact tool name from the current request.
+Remote tools retain their original name and server through dispatch. Removing or
+reassigning the registration stops the stale call.
+
 
 Define tools as native tool definitions or registered Legion tool classes. The inference executor forwards tool definitions to native providers and dispatches tool calls through `Inference::ToolDispatcher`:
 
@@ -635,19 +671,19 @@ Legion::LLM (lib/legion/llm.rb)          # Thin facade — delegates to Inferenc
 │   ├── Pricing      # Model cost estimation with fuzzy matching
 │   ├── Recorder     # Per-request in-memory cost accumulator
 │   └── Tokens       # Thread-safe per-session token budget accumulator
-├── Inference                            # 18-step request/response pipeline
+├── Inference                            # Request and response pipeline
 │   ├── Request      # Data.define struct for unified request representation
 │   ├── Response     # Data.define struct for unified response representation
-│   ├── Profile      # Caller-derived profiles (external/gaia/system) for step skipping
+│   ├── Profile      # Selects pipeline steps for each caller type
 │   ├── Tracing      # Distributed trace_id, span_id, exchange_id generation
 │   ├── Timeline     # Ordered event recording with participant tracking
-│   ├── Executor     # 18-step skeleton with profile-aware execution and call_stream
+│   ├── Executor     # Profile-aware execution and call_stream
 │   ├── Conversation # In-memory LRU (256 slots) + optional Sequel DB persistence
 │   ├── Prompt       # Clean dispatch API: dispatch, request, summarize, extract, decide
 │   ├── ToolDispatcher # Routes tool calls: MCP client / LEX runner / native tool execution
 │   ├── AuditPublisher # Publishes audit events to llm.audit exchange
 │   ├── EnrichmentInjector # Converts RAG/GAIA enrichments into system prompt
-│   └── Steps/       # All 18+ pipeline step modules
+│   └── Steps/       # Pipeline steps, including human_turn and gaia_advisory
 ├── Router                               # Dynamic weighted routing engine
 │   ├── Resolution   # Value object: tier, provider, model, rule name, metadata, compress_level
 │   ├── Rule         # Routing rule: intent matching, schedule windows, constraints
@@ -708,9 +744,8 @@ Any LEX extension can use LLM capabilities. The gem provides helper methods that
 module Legion::Extensions::MyLex::Runners
   module Analyzer
     def analyze(text:, **_opts)
-      chat = Legion::LLM.chat
-      response = chat.ask("Analyze this: #{text}")
-      { analysis: response.content }
+      response = Legion::LLM.chat(message: text, system: 'Analyze the supplied text.')
+      { analysis: response.message.fetch(:content) }
     end
   end
 end
@@ -749,14 +784,13 @@ embedding = llm_embed("some text to embed")
 
 ### Inference Pipeline
 
-`Legion::LLM.chat` calls that include `message:` or `messages:` flow through `Legion::LLM::Inference`, an 18-step request/response pipeline. The pipeline handles RBAC, classification, RAG context retrieval, MCP tool discovery, metering, billing, audit, and GAIA advisory in a consistent sequence. Steps are skipped based on the caller profile (`:external`, `:gaia`, `:system`).
+`Legion::LLM.chat` calls that include `message:` or `messages:` flow through `Legion::LLM::Inference`. The caller profile selects the steps for access control, classification, context retrieval, tool discovery, metering, billing, audit and GAIA guidance.
 
 ```ruby
 # Request-shaped calls enter the pipeline
 result = Legion::LLM.chat(message: "hello")
 
-# Session creation does not
-session = Legion::LLM.chat(model: "gpt-4o")
+puts result.message.fetch(:content)
 ```
 
 The pipeline accepts a `caller:` hash describing the request origin:
@@ -770,7 +804,342 @@ Legion::LLM.chat(
 
 System callers (type: `:system`) derive the `:system` profile, which skips governance steps to prevent recursion.
 
+### How the proxy uses GAIA
+
+Native inference, OpenAI Chat Completions and Responses, and Anthropic Messages
+use the same check after translation. The server must resolve a human principal,
+and the current text must match the final canonical user message. Client metadata
+cannot establish identity. Regenerations, history, tool results and internal helper calls do not
+count as new human input. The server keeps conversation history separate for
+different principals even when clients reuse the same conversation ID.
+
+For reliable retries, send the same idempotency key for the same submission and
+a fresh key for the next one. Without a submission ID or a verified reply
+reference, a replayed transcript needs one new user message after the last
+assistant reply in that principal's in-memory history. The proxy skips learning
+from ambiguous replays, including transcripts it cannot match after a restart.
+When a new submission carries its own ID after a restart, a compatible GAIA
+can request one earlier human message from the same replay. The proxy offers
+only the immediately preceding question for independent verification against
+GAIA's retained proof. This fallback requires an empty local journal and
+excludes assistant answers, tools and deleted conversations. The earlier
+question cannot earn a new observation.
+The same eligibility rules apply to current and earlier messages. Worker
+names, sidechains, refusal fields, commentary and user reasoning fragments
+exclude a row from learning without changing what the client sends to the
+model.
+For example, a client resuming a long conversation can send
+`Idempotency-Key: submission-42` on the new question and reuse that value on
+its network retry. A session identifier alone applies to the whole conversation.
+The proxy verifies the original text before stripping a leading
+`<system-reminder>…</system-reminder>` from GAIA's view. A reminder by itself
+cannot establish a human submission. Provider input and replay signatures
+keep their original content.
+
+When the owner, conversation, submission ID and original user message match,
+the executor omits the earlier attempt's prompt and generated rows from the
+provider's history. The stored transcript stays intact. Identical wording
+under a fresh ID still represents a new question. On a retry after confirmed
+delivery, GAIA can reauthorize the same standing profile without making a
+second observation, issuing another turn suggestion or crediting a second
+delivery.
+
+Look for `[llm][human_turn] action=admission` at the logger's `ANY` level to
+see the result, reason, elapsed time and number of prior messages offered.
+`reason=unverified_occurrence` means no independent submission or matching
+answer established that the input was new. `[llm][gaia] action=projection`
+reports the actual profile and guidance on each provider submission.
+The exchange ID links these events. Delivery still requires a successful write.
+
+For structured inference, `Legion::LLM.structured(..., include_metadata: true)`
+adds a `metadata` hash for the terminal inference response. It includes
+`request_id`, `conversation_id`, `routing`, `stop` and `tokens`. A truncated
+reply retains the stop reason and available usage without returning partial
+content. Omitting the option keeps the existing result shape.
+
+With a compatible GAIA running, the proxy can use selected guidance on eligible
+turns. It checks the guidance again before dispatch and before reporting
+delivery. Ordinary inference still works without GAIA or a resolved human
+principal.
+
+The proxy keeps guidance out of response metadata. It skips Apollo writeback
+for guided responses and subsequent turns that inherit their history.
+Principal-specific history still supports in-memory curation, compaction
+and eviction. The proxy keeps this history out of public archives and excludes
+conversation archives from general retrieval for these callers.
+
+For JSON and streaming responses, the proxy reports applied guidance only after
+the Rack server confirms a successful write of a completed assistant reply.
+Interrupted streams, tool-only replies and servers without a
+`rack.response_finished` callback produce no delivery receipt. Native replies
+include a `response_id` in the JSON payload or final stream event.
+
+For ordinary guidance, the existing completion callback also makes the
+confirmed plain answer available to a compatible GAIA for a single comparison.
+The reader expires after delivery. It never scans conversation history.
+Interrupted, deleted, mismatched or narrated responses cannot supply plain
+comparison evidence. A second Rack completion cannot discard earlier progress.
+
+After a restart the client may supply the previous rendering with a matching
+reply ID. The host can check one bounded assistant answer against its own
+delivery receipt. It must validate the complete rendering before treating
+the new words as a copy. This comparison does not restore assistant dialogue.
+
+For plain text, GAIA can suggest one approved line, such as a clarification,
+milestone or change in behavior. The model may omit it. The proxy leaves the answer intact and
+credits the suggestion only if the exact wording appears on its own final line
+in both the provider answer and the delivered reply. This works across stream
+chunks. The receipt identifies the matching adjustment by ID. Structured
+requests and older GAIA versions skip these optional suggestions.
+
+A preference conflict check uses the verified owner, conversation and current
+applied guidance. It can report a measured output length or a successfully
+parsed JSON format. A conflict adds a warning and a confidence value. The
+check never triggers a second provider call or confirms delivery.
+
+Client request IDs keep their ordinary wire behavior when GAIA is unavailable
+or declines a turn. An admitted human turn can use a separate reply ID for
+feedback. Native inference always retains the original request ID alongside
+its response ID.
+
+The input budget includes the injected system prompt. Each provider submission
+rechecks the final messages, tool definitions and output reservation against
+the selected context limit. Use `tool_choice: { mode: :none }` to omit optional
+tools. The same setting works on the native inference endpoint.
+
+### Which GAIA guidance belongs to this turn?
+
+GAIA provides two types of context. A standing profile goes into the system
+prompt. When the partner bond qualifies, `|gaia:active|` marks this section.
+It can describe how the person works with GAIA in LegionIO and
+include supported long-term preferences. Current task advice goes into a
+separate canonical text block on a copy of the admitted user message at
+dispatch. The original user text and tool transcript stay unchanged.
+
+For example, a preference for short answers can stay in the profile across
+a conversation. A request to compare rollback options can add a check to
+that one turn. The next question about an unrelated subject does not
+receive a new rollback instruction.
+
+The proxy binds that block to the original prompt and a verified delivery.
+On a full replay, a still-authorized note can appear at the same historical
+position. A delta with a current scoped GAIA selection can retain a note
+on a plain question and answer restored from local history. An echoed
+transcript must match the latest confirmed exchanges in order. A retry
+rechecks the original parent and skips its own earlier attempts. These notes
+affect only the messages sent to the provider. Delta ingestion is unchanged,
+and replay earns no second credit. A pending client tool handoff must
+match the corresponding request, tool calls and results before it can
+continue the original work. A suggested check for the current answer can
+remain on the original user block through these pending rounds. It expires
+when the answer finishes. Replayed notes never create human observations,
+tool calls or replies. A one-time prompt to ask a question is excluded from
+historical replay.
+
+If Curator removes or rewrites the original turn, the proxy drops the linked
+note. An ambiguous replay, deleted turn or withdrawn source cannot supply the
+note. For a delta client that omits the turn, the proxy does not promote its
+note into a system-level conversation summary. Conversation bindings are
+in memory. A restart can restore GAIA's supported facts without restoring
+an old provider transcript.
+
+Keeping variable advice after the stable prefix helps prompt caching.
+Provider, model, prior context, tool definitions and rewritten history still
+affect prefix reuse. The router counts the rendered guidance against the
+input budget before provider dispatch.
+
+### Provider usage and retries
+
+The client receives the terminal provider's usage. Prompt audits and metering
+include each actual submission in `context_accounting.usage_by_submission`.
+`reported_usage` adds the available measurements across the execution and
+`usage_complete` indicates whether every submission reported input and output.
+The top-level token counts cover the responding provider, instance and model.
+A mixed-provider request has no single-provider cost. A combined estimate is
+available in the accounting context only when every submission is priced.
+
+### Ruby chat streaming
+
+Pass a block to receive each canonical chunk and keep the terminal response.
+An explicit `stream: true` also selects streaming when the caller only needs
+the final reply. An automatic model leaves explicit provider, instance and tier
+constraints in place.
+
+```ruby
+require 'legion/llm/api/stream_assembler'
+
+reply = llm_chat(message: "Summarize the report", max_tokens: 256) do |chunk|
+  print Legion::LLM::API::StreamAssembler::ChunkAdapter.delta_text(chunk.delta) if chunk.text_delta?
+end
+summary = reply.message.fetch(:content)
+```
+
+Embedding requests validate input before contacting the provider. A valid
+binary-tagged UTF-8 string is read as UTF-8 without changing the caller's
+string. The selected offering's supported vector widths apply to both fresh
+results and cache hits. Both embedding routes accept an optional positive
+`dimensions` value and keep duplicate batch items in their original positions.
+Supply `input` as a nonempty string or an array of nonempty strings. This
+implementation is text-only. Token ID arrays and mixed or malformed batches
+return HTTP 400 before dispatch. The default `encoding_format` is `float`.
+For `base64`, decode little-endian float32 words. Versions before 0.16.76
+encoded those words in big-endian order.
+Omitting `model` selects an eligible embedding provider independently from
+the chat default. An explicit model is honored unless overridden by
+`X-Legion-Model`. The provider, instance, tier and attempt headers also apply.
+
+A server tool result belongs to a particular execution. A matching name or
+an ID from another round cannot supply a missing result. The proxy rejects
+ambiguous IDs in one provider round. Interrupted or incomplete replies do
+not authorize a tool handoff.
+
+Deleting a conversation item hides it from subsequent item reads and provider
+history. Internal reconciliation retains its deletion marker. After deletion,
+explicit item references and requests for the closed conversation return 404
+across Chat, Responses, Messages and native inference in the same owner scope
+while the in-process record is retained. Repeating a deletion is idempotent.
+Responses accepts a conversation ID as a string or as an object with an
+`id` field. Replay recognition excludes deleted exchanges and checks the
+latest reply after regeneration.
+
+Messages streams close each thinking block with its signature before emitting
+the next block. A published tool call that cannot finish ends with a protocol
+error. After a completed tool, the proxy can deliver the remaining assistant
+text when the provider confirms the same terminal and exact text prefix.
+
+HTTP embeddings report one aggregate token count, including for duplicate
+inputs or a batch split into chunks. If the provider omits usage, the response
+uses zero for compatibility and its accounting record marks usage incomplete.
+Ruby `embed` and `embed_batch` return their usual hash or ordered array. Both
+methods and their `llm_embed` and `llm_embed_batch` helpers accept a block
+that receives the measured total, or `nil` when the count is unknown.
+
+For a tool-free request, use `tool_choice: { mode: :none }`. The request skips
+trigger matching and sticky runner selection. It emits no names for those
+steps and leaves prior runner selections on their existing expiry schedule.
+A provider that still requests an action cannot trigger a tool, a retry or
+a follow-up submission. An explicit named tool remains distinct from a requirement to
+use any tool. Ruby `schema:` requests keep their public shape and use the
+same provider payload and input budget as an HTTP JSON schema.
+
+Chat Completions preserves system and developer instructions in order.
+A streamed reply earns delivery credit only when its final assistant text
+matches the provider response and the transport finishes successfully.
+A completed server-tool transcript can also match the original scoped turn
+by exact signature. Failed writes and edited transcripts cannot establish
+that match.
+
+`Legion::LLM.structured` returns `valid: false` and `data: nil` for an
+interrupted, filtered or failed provider reply, even if it contains valid
+JSON. The same rule applies to the corrective response after a parse error.
+
+Client requests use Apollo’s global knowledge scope. A login identifier or
+conversation tag does not authorize a private database lookup. Existing
+process-bound retrieval remains available to internal work. GAIA guidance
+and scoped conversation state remain separate from general retrieval.
+
+Both Responses registrations accept a returned `function_call` item and its
+matching `function_call_output`. Replay each output with the original
+`call_id`. A replayed server result remains part of the history.
+
+The compatibility routes accept the same inline image forms as the current
+Chat and Messages APIs. Media and tool-result turns stay outside human
+observations. A later standalone user question remains eligible.
+
+Call `legion_list_all_tools` with `{"extension":"*"}` or omit `extension` to
+include every registered extension. Both forms preserve full registry names
+and respect the optional `deferred` filter.
+
+### Routing and generation controls
+
+Native inference, Chat Completions, Responses and Messages apply
+`X-Legion-Provider`, `X-Legion-Instance`, `X-Legion-Model`, `X-Legion-Tier`
+and `X-Legion-Max-Attempts` before selecting a provider. The last header sets
+a positive attempt limit up to the configured maximum. Invalid headers and
+unsatisfiable routing constraints return an HTTP error before streaming starts.
+
+The native endpoint and `DaemonClient.inference` accept canonical
+`thinking` options. For example, `{ enabled: false }` disables reasoning
+when supported. A provider can treat `{ enabled: true, budget: 1024 }` as
+a hint. Omitting the option leaves the existing policy in effect.
+`include_thinking` controls response content separately.
+
+The native endpoint keeps explicit provider, instance and model controls.
+Headers override them individually. A body tier is a hint. Send
+`X-Legion-Tier` to require a particular tier. Protocol body models on the compatibility
+endpoints follow the configured body hint policy. The router reserves the
+requested output budget and checks structured output support before dispatch.
+
+Preferred context ranges use the caller’s input, including system instructions,
+and the reserved output. The full prompt, including server guidance and tool
+results, must still fit the selected model’s context window.
+
+`Legion::LLM::Call::DaemonClient.inference` accepts `system:`, `tokens:`,
+`generation:`, `stop:`, `stop_sequences:` and `response_format:`. Pass
+`tool_choice: { mode: :none }` to disable tool injection. It also
+forwards `max_tokens:`, `max_output_tokens:`, `max_completion_tokens:`,
+`num_predict:`, `temperature:`, `top_p:`, `top_k:`, `seed:`,
+`frequency_penalty:` and `presence_penalty:` when supplied. These options
+leave the ordinary CLI request unchanged.
+
+Daemon inference is non-streaming. Use `instance:`, `instance_id:` or
+`provider_instance:` to select a specific instance. The `tier:` option is
+a native body hint. A positive `maximum_attempts:` or `max_attempts:` sets
+the standard attempt header, subject to the daemon’s limit. The client also
+forwards `history_mode:`, `schema:` and `json_schema:`. An `idempotency_key:`
+can identify a repeated human observation. Each request still runs through
+normal dispatch and accounting. Conflicting instance or attempt options,
+raw routing overrides and stream requests raise `ArgumentError`.
+
+If the configured daemon requires a human credential, pass `bearer_token:`
+to `DaemonClient.inference`. It goes directly to that daemon in the HTTP
+Authorization header. Use HTTPS outside loopback. The option is unnecessary
+for a local daemon with authentication disabled. Use the final
+`response_id` as `in_reply_to:` on the next related human turn.
+
+### Pending tool calls
+
+Native inference and Chat Completions expose only pending client functions in
+`tool_calls`. The function name and JSON argument string remain under
+`function`. Native clients should check `requires_tool_result` and verify
+`source: "client"` and `status: "pending"` on each call before executing a
+declared function. Completed server work appears as transcript text in JSON replies
+and as activity events on the native stream. A failed server tool remains
+server-owned. Clients should never execute transcript entries.
+
+Streaming uses the tool declarations for the active provider round. Only
+confirmed client functions can start streaming arguments before execution
+ownership is settled. Server calls wait for the executor's activity events.
+
 ### Prompt audit capture
+
+Upgrade all Ledger consumers to a version that recognizes matching
+`exchange_id` and `message_context.exchange_id` values before deploying
+this producer. Older consumers can collapse separately executed requests
+or reject their events when a client repeats an ID.
+
+The proxy preserves each distinct HTTP client request ID in `request_id`,
+`message_context.request_id` and the `x-legion-llm-request-id` header.
+When a client uses its conversation ID as its request ID, the event fields
+and header continue to carry the server exchange ID.
+
+The server assigns an exchange ID before preflight. The prompt, usage,
+tool and failure events carry it in both exchange fields. Fleet carries
+it in the message context. Use that ID to reference a specific parent
+execution. Provider retries and server tool rounds within the execution
+share the same ID, as do redeliveries. A separate HTTP submission gets
+its own ID even when it repeats a client tool result. Ruby callers without
+an HTTP path keep their existing request references.
+
+For a terminal failure, the audit and metering events distinguish a rejection
+before dispatch (`status: rejected`, `provider_submitted: false`) from an
+attempted execution (`status: failed`, `provider_submitted: true`). Rejected
+input stays out of both events. The proxy omits unknown usage and preserves the
+original API error. A successful retry follows the normal success path.
+
+Ledger versions that store an error in a response row can still mark the
+request as `responded` and default absent numeric fields to zero. Check the
+response's `error` status before interpreting those fields as measured usage.
 
 Prompt audit capture is a projection, not a replacement for inference history:
 
@@ -795,112 +1164,54 @@ message IDs. The separate embedding/RAG content hash is unchanged.
 The post-response timeline records `published`, `spooled`, `disabled`, or `dropped`.
 `spooled` means transport retained the event for later delivery; it does not
 claim broker acceptance or successful delivery.
-GAIA observes the constructed local audit event even if delivery is disabled
-or dropped; additional transport-only compaction can make that local projection
-differ from the transmitted one. Consumers should use the transmitted `capture`
-metadata rather than assuming every event contains the full request.
+The proxy publishes prompt audits for human requests without using model output
+as evidence of a person's preferences. For other profiles, GAIA can observe the
+local event even when transport is disabled or drops the event. Transport can
+compact the payload further. Check the transmitted `capture` metadata for the
+fields that reached the consumer.
 
 ### Routing
 
-legion-llm includes a dynamic weighted routing engine that dispatches requests across local, fleet, OpenAI-compatible, cloud, and frontier tiers based on caller intent, priority rules, time schedules, cost multipliers, and real-time provider health. Routing is enabled by default; set `routing.enabled: false` to bypass routing and call the configured provider directly.
+Each inference request has a router. It checks live provider availability,
+policy, capabilities and the input and output budget before selecting a
+provider instance and model. The router prefers eligible offerings in their
+configured context range. It ranks by effective weight and uses the request
+seed to break ties. A retry keeps the original constraints and skips targets
+already tried.
 
-#### Routing Tiers
+#### Routing tiers
 
-```
-┌─────────────────────────────────────────────────────────┐
-│              Legion::LLM Router (per-node)               │
-│                                                          │
-│  Tier 1: LOCAL  → Ollama on this machine (direct HTTP)   │
-│          Zero network overhead, no Transport              │
-│                                                          │
-│  Tier 2: FLEET  → provider-owned lex-llm-* responders     │
-│          Shared lex-llm fleet envelopes over AMQP         │
-│                                                          │
-│  Tier 3: CLOUD  → Bedrock / Azure / Gemini               │
-│  Tier 4: FRONTIER → Anthropic / OpenAI                   │
-│          Existing provider API calls                     │
-└─────────────────────────────────────────────────────────┘
-```
+| Tier | Example target |
+|------|----------------|
+| `direct` | A directly configured provider instance |
+| `local` | A model running on the local machine |
+| `fleet` | A remote worker reached over AMQP |
+| `cloud` | A managed inference service |
+| `frontier` | A provider offering configured for the frontier tier |
 
-| Tier | Target | Use Case |
-|------|--------|----------|
-| `local` | Ollama on localhost | Privacy-sensitive, offline, or low-latency workloads |
-| `fleet` | Shared hardware via provider-owned lex-llm responders over AMQP | Larger vLLM/Ollama models on dedicated GPU servers |
-| `openai_compat` | OpenAI-compatible provider instances | Self-hosted or proxy endpoints with OpenAI-compatible APIs |
-| `cloud` | API providers (Bedrock, Azure, Gemini) | Managed cloud inference |
-| `frontier` | API providers (Anthropic, OpenAI) | Frontier models, full-capability inference |
+#### Ruby constraints
 
-Fleet dispatch is built into `legion-llm`, but fleet consumption is provider-owned. `Fleet::Dispatcher` publishes shared `lex-llm` protocol-v2 `FleetRequest` envelopes to keys such as `llm.fleet.inference.qwen3-6-27b.ctx32000` or `llm.fleet.embed.nomic-embed-text`; the enabled provider gem actor consumes the request, validates the signed token and idempotency key through `Legion::Extensions::Llm::Fleet::ProviderResponder`, calls its local provider instance through the canonical `lex-llm` provider methods, and replies with shared `FleetResponse` or `FleetError` envelopes. Keep `routing.tiers.fleet.routing_style` set to `shared_lane` for the default pooled model lanes, or set it to `offering_lane` for exact provider-instance lanes such as `llm.fleet.offering.vllm-gpu-01.qwen3-6.inference`.
-
-#### Intent-Based Dispatch
-
-Pass an `intent:` hash to route based on privacy, capability, or cost requirements:
+An `intent:` hash describes the task. Use an explicit `tier:`, `provider:`,
+`instance:` or `model:` to constrain selection. Automatic model selection
+preserves the other constraints.
 
 ```ruby
-# Route to local tier for strict privacy
-result = llm_chat("Summarize this PII data", intent: { privacy: :strict })
+reply = llm_chat("Summarize this report", tier: :local)
+puts reply.message.fetch(:content)
 
-# Route to cloud for reasoning tasks
-result = llm_chat("Solve this proof", intent: { capability: :reasoning })
-
-# Minimize cost — prefers local/fleet over cloud
-result = llm_chat("Translate this", intent: { cost: :minimize })
-
-# Explicit tier override (bypasses rules)
-result = llm_chat("Translate this", tier: :cloud, model: "claude-sonnet-4-6")
+reply = Legion::LLM.chat(
+  message: "Translate this paragraph",
+  provider: :openai,
+  model: "auto",
+  maximum_attempts: 2
+)
+puts reply.routing[:model]
 ```
 
-Same parameters work on `Legion::LLM.chat` and `llm_session`:
-
-```ruby
-chat = Legion::LLM.chat(intent: { privacy: :strict, capability: :basic })
-session = llm_session(tier: :local)
-```
-
-#### Intent Dimensions
-
-| Dimension | Values | Default | Effect |
-|-----------|--------|---------|--------|
-| `privacy` | `:strict`, `:normal` | `:normal` | `:strict` -> never cloud (via constraint rules) |
-| `capability` | `:basic`, `:moderate`, `:reasoning` | `:moderate` | Higher prefers larger/cloud models |
-| `cost` | `:minimize`, `:normal` | `:normal` | `:minimize` prefers local/fleet |
-
-#### Routing Resolution — RANKING v2
-
-`Router.request_lane(**routing_payload)` returns one lane hash from the live `Inventory` catalog
-or `nil`. The catalog is a `Concurrent::Map` of 5-part lane ids
-(`tier:provider:instance:type:model`) populated by `lex-llm-*` discovery actors. No recomputation
-on read.
-
-**Selection algorithm:**
-```
-1. Hard filters applied (provider/instance/model/tier constraints from routing_payload).
-2. Soft filter: lanes with lane_weight ≤ 0 excluded (open circuit or policy-denied).
-3. Max-weight bucket selected (all lanes with the highest lane_weight value).
-4. One lane sampled uniformly within the bucket (seeded RNG for reproducibility).
-5. Returns the lane, or nil if no lanes survive filters.
-```
-
-**RANKING v2 lane_weight formula:**
-```
-lane_weight = tier_weight × provider_weight × instance_weight × model_weight × health_multiplier
-```
-
-All weights default to 100. The health multiplier is:
-- `1.0` — closed circuit (full weight)
-- `0.5` — half-open (reduced weight; cautious retry)
-- `-100_000_000` — open circuit (effectively disabled; excluded by soft filter)
-
-Weights are operator-tunable via settings and take effect immediately (no restart required).
-Surfaced in `/api/llm/providers/<provider>/models` as `lane_weight`.
-
-**Escalation:** "try again with the failed lane excluded." The executor calls `request_lane` in a
-`while remaining.positive?` loop, appending each tried lane to `tried_lanes`. This replaces the
-old pre-built escalation chain.
-
-**Errors:**
-- `Errors::NoLaneAvailable` (HTTP 400) — all filters excluded everything before the first attempt.
-- `Errors::EscalationExhausted` (HTTP 503 + `Retry-After`) — attempts exhausted mid-flight.
+For a multi-turn request, pass the ordered conversation to
+`Legion::LLM.chat(messages: history)`. A routing rejection raises
+`Legion::LLM::Errors::RoutingRejected` and exposes the reason through
+`error.rejection.kind`.
 
 #### Settings
 
@@ -920,7 +1231,6 @@ Add routing configuration under the `llm` key:
           "timeout_seconds": 30,
           "timeouts": { "embed": 10, "chat": 30, "generate": 30, "default": 30 }
         },
-        "openai_compat": { "providers": ["openai"] },
         "cloud": { "providers": ["bedrock", "azure", "gemini"] },
         "frontier": { "providers": ["anthropic", "openai"] }
       },
@@ -1001,7 +1311,8 @@ tracker.adjustment(:anthropic)     # -> Integer (priority offset)
 tracker.register_handler(:gpu_utilization) { |data| ... }
 ```
 
-When routing is disabled, `chat`, `llm_chat`, and `llm_session` bypass route resolution and behave like direct provider calls.
+The inference pipeline still checks provider availability, capabilities and
+the request budget when optional routing rules are disabled.
 
 #### Local Model Discovery
 
@@ -1039,25 +1350,18 @@ When a routing rule targets a local Ollama model that isn't pulled or won't fit 
 
 ### Model Escalation
 
-When an LLM call fails (API error, timeout, or quality issue), the escalation system automatically retries with more capable models. If all attempts fail, `Legion::LLM::EscalationExhausted` is raised.
+The router can retry an eligible request after a provider error. Inspect the
+response routing data to see which model finished the request and the attempts
+that preceded it.
 
 ```ruby
-# Enable escalation and ask in one call
-response = Legion::LLM.chat(
-  message: "Generate a SQL query for user analytics",
-  escalate: true,
-  max_escalations: 3,
-  quality_check: ->(r) { r.content.include?('SELECT') }
-)
-
-# Check if escalation occurred (true only when more than one attempt was made)
-response.escalated?          # => true if >1 attempt was made
-response.escalation_history  # => [{model:, provider:, tier:, outcome:, failures:, duration_ms:}, ...]
-response.final_resolution    # => Resolution that succeeded
-response.escalation_chain    # => EscalationChain used for this call
+response = Legion::LLM.chat(message: "Generate a SQL query for user analytics")
+puts response.message.fetch(:content)
+puts response.routing[:model]
+attempts = Array(response.routing[:route_attempts])
 ```
 
-Raises `Legion::LLM::EscalationExhausted` if all attempts are exhausted.
+An exhausted route raises `Legion::LLM::Errors::RoutingRejected`.
 
 Configure globally in settings:
 
@@ -1117,20 +1421,19 @@ A complete example of a LEX extension that uses LLM for intelligent processing:
 module Legion::Extensions::SmartAlerts::Runners
   module Evaluate
     def evaluate(alert_data:, **_opts)
-      session = llm_session(model: 'us.anthropic.claude-sonnet-4-6-v1')
-      session.with_instructions(<<~PROMPT)
+      instructions = <<~PROMPT
         You are an alert triage system. Given alert data, determine:
         1. Severity (critical, warning, info)
         2. Whether it requires immediate human attention
         3. Suggested remediation steps
       PROMPT
 
-      result = session.ask("Evaluate this alert: #{alert_data.to_json}")
+      result = Legion::LLM.chat(message: Legion::JSON.dump(alert_data), system: instructions)
 
       {
-        evaluation: result.content,
+        evaluation: result.message.fetch(:content),
         timestamp: Time.now.utc,
-        model: 'us.anthropic.claude-sonnet-4-6-v1'
+        model: result.routing[:model]
       }
     end
   end
@@ -1226,16 +1529,14 @@ bundle exec rubocop -A
 | `legion-settings` | Configuration defaults and file overrides |
 | `legion-transport` (>= 1.4.31) | Encoded-payload validation and AMQP transport for fleet dispatch, metering, and audit |
 | `lex-knowledge` | Optional knowledge chunking integration when loaded |
-| `lex-llm` (>= 0.8.10) | Shared Canonical types, immutable `Routing::RequestRequirements`, Inventory/Selection contracts, canonical fleet controls, and streaming terminal preservation |
-| `pdf-reader` | PDF extraction support |
+| `lex-llm` (>= 0.8.14) | Shared Canonical types, immutable `Routing::RequestRequirements`, Inventory/Selection contracts, canonical fleet controls, and streaming terminal preservation |
+| Poppler (`pdftotext`) | PDF text extraction support; install the host package separately |
 | `tzinfo` (>= 2.0) | IANA timezone conversion for schedule windows |
 
-For the coordinated LLM release, publish shared `lex-llm` first, the provider
-gems next, and `legion-llm` last. The current targets are `lex-llm 0.8.8`,
-`lex-llm-vllm 0.4.9`, `lex-llm-anthropic 0.3.8`, and `lex-llm-bedrock 0.5.10`.
-These companion versions are published. All CI runs resolve published gems;
-temporary companion commit pins have been removed. Release depends on CI passing
-against those published dependencies.
+Publish `lex-llm` 0.8.14 or later before releasing this version of `legion-llm`.
+CI and security checks use the same immutable `lex-llm` commit. For local
+development, Bundler can use the sibling `../extensions-ai/lex-llm` checkout.
+Packaged installs resolve the gemspec dependency from RubyGems.
 
 ## License
 

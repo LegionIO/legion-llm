@@ -1,7 +1,11 @@
 # frozen_string_literal: true
 
 require 'uri'
+require 'legion/extensions/llm/canonical'
+require 'legion/logging/helper'
 require 'legion/llm/errors'
+require 'legion/llm/inference/request'
+require 'legion/llm/routing/header_constraints'
 
 module Legion
   module LLM
@@ -12,6 +16,54 @@ module Legion
         # duplicate that lived in AnthropicMessages, OpenAIChat, and
         # OpenAIResponses (P6 dedup).
         module SharedExtractors
+          ROUTING_HEADERS = Legion::LLM::Routing::HeaderConstraints::HEADER_KEYS.values.map do |name|
+            "HTTP_#{name.upcase.tr('-', '_')}"
+          end.freeze
+
+          # The canonical bridge carries only routing headers, never the Rack
+          # environment. The request owner validates all five together.
+          def self.routing_headers(env:, **)
+            env.slice(*ROUTING_HEADERS).reject { |_, value| value.to_s.b.strip.empty? }
+          end
+
+          def self.tier_hint(value:, **)
+            return if value.nil?
+            raise Legion::LLM::Errors::InvalidRequest, 'tier must be a string' unless value.is_a?(String) || value.is_a?(Symbol)
+
+            value.to_sym
+          end
+
+          def self.inference_controls(body:, env:, provider: nil, instance: nil, model: nil, **)
+            headers = routing_headers(env: env)
+            headers['HTTP_X_LEGION_PROVIDER'] ||= provider if provider
+            headers['HTTP_X_LEGION_INSTANCE'] ||= instance if instance
+            headers['HTTP_X_LEGION_MODEL'] ||= model if model
+            controls = generation_controls(body: body).merge(routing_headers: headers, client_model: body[:model])
+            controls[:tool_choice] = extract_tool_choice(body[:tool_choice]) unless body[:tool_choice].nil?
+            controls
+          end
+
+          # All HTTP entry points translate the same choice before routing.
+          # "any" requires some tool. A named tool called "any" stays named.
+          def extract_tool_choice(raw, **)
+            return if raw.nil?
+
+            choice = raw.is_a?(Hash) ? raw.transform_keys(&:to_sym) : nil
+            mode = choice ? choice[:choice] || choice[:mode] || choice[:type] : raw
+            if choice && %w[function tool named].include?(mode.to_s)
+              function = choice[:function]
+              name = choice[:name] || (function[:name] || function['name'] if function.is_a?(Hash))
+              raise Legion::LLM::Errors::InvalidRequest, 'tool_choice requires a nonempty name' unless name.is_a?(String) && !name.strip.empty?
+
+              return { type: :function, name: name }
+            end
+
+            raise Legion::LLM::Errors::InvalidRequest, 'tool_choice requires a nonempty mode' unless (mode.is_a?(String) || mode.is_a?(Symbol)) && !mode.to_s.strip.empty?
+
+            mode = mode.to_s == 'any' ? :required : mode.to_sym
+            choice&.key?(:calls) ? { mode: mode, calls: choice[:calls] } : mode
+          end
+
           # Client-wire params spellings per canonical member (03 O03a).
           # Canonical::Params accepts canonical keys and types ONLY; the
           # client-dialect spellings are translated at this edge, never in the
@@ -37,10 +89,160 @@ module Legion
           # First non-nil client-wire spelling for a canonical member.
           def param_spelling(body, member)
             PARAM_SPELLINGS.fetch(member).each do |key|
-              value = body[key] || body[key.to_s]
+              value = body.fetch(key) { body[key.to_s] }
               return value unless value.nil?
             end
             nil
+          end
+
+          SAMPLING_FIELDS = %i[temperature top_p top_k frequency_penalty presence_penalty seed].freeze
+
+          class << self
+            include Legion::Logging::Helper
+
+            # Every HTTP surface uses the same canonical parameters. Keep an
+            # omitted limit absent so Request.build can apply its configured one.
+            def generation_params(body:, **)
+              body = body.transform_keys(&:to_sym)
+              nested = control_object(body[:generation], :generation)
+              values = nested.slice(*SAMPLING_FIELDS).merge(body.slice(*SAMPLING_FIELDS).compact)
+              values[:max_tokens] = output_limit(body)
+              values[:stop_sequences] = stops(body)
+              values[:response_format] = output_format(body)
+              values.compact!
+              return if values.empty?
+
+              build_generation_params(values)
+            end
+
+            def generation_controls(body:, **)
+              project_generation(params: generation_params(body: body))
+            end
+
+            # Native input uses canonical thinking fields. Other dialects have
+            # their own translators. include_thinking is a response option.
+            def native_thinking(body:, **)
+              return if body[:thinking].nil?
+
+              value = control_object(body[:thinking], :thinking)
+              members = Legion::Extensions::Llm::Canonical::Thinking::Config.members
+              raise Legion::LLM::Errors::InvalidRequest, 'Invalid thinking configuration' if value.except(:metadata).compact.empty? || (value.keys - members).any?
+
+              Legion::Extensions::Llm::Canonical::Request.normalize_thinking!(value, 'native thinking')
+            rescue ArgumentError => e
+              raise Legion::LLM::Errors::InvalidRequest, 'Invalid thinking configuration', cause: e
+            end
+
+            def project_generation(params:, **)
+              fields = normalize_canonical_params(params)
+              return {} unless fields
+
+              generation = fields.slice(*SAMPLING_FIELDS).compact
+              sequences = normalize_stop_sequences(fields[:stop_sequences] || fields[:stop])
+              controls = {}
+              controls[:tokens] = { max: fields[:max_tokens] } if fields[:max_tokens]
+              controls[:generation] = generation unless generation.empty?
+              controls[:stop] = { sequences: sequences } unless sequences.empty?
+              format = normalize_response_format(fields[:response_format])
+              controls[:response_format] = format if format
+              controls
+            end
+
+            private
+
+            def build_generation_params(values)
+              Legion::Extensions::Llm::Canonical::Params.build(**values)
+            rescue ArgumentError => e
+              raise Legion::LLM::Errors::InvalidRequest, e.message, cause: e
+            end
+
+            def control_object(value, field)
+              return {} if value.nil?
+              raise Legion::LLM::Errors::InvalidRequest, "#{field} must be an object" unless value.is_a?(Hash)
+
+              value.transform_keys(&:to_sym)
+            end
+
+            def output_limit(body)
+              tokens = control_object(body[:tokens], :tokens)
+              limit = param_spelling(body, :max_tokens)
+              limit = tokens[:max] if limit.nil?
+              return if limit.nil?
+              raise Legion::LLM::Errors::InvalidRequest, 'max_tokens must be a positive integer' unless limit.is_a?(Integer) && limit.positive?
+
+              limit
+            end
+
+            def stops(body)
+              value = param_spelling(body, :stop_sequences)
+              if value.is_a?(Hash)
+                value = control_object(value, :stop)[:sequences]
+                raise Legion::LLM::Errors::InvalidRequest, 'stop.sequences is required' if value.nil?
+              end
+              return value if value.nil? || value.is_a?(String) || (value.is_a?(Array) && value.all?(String))
+
+              raise Legion::LLM::Errors::InvalidRequest, 'stop must be a string or an array of strings'
+            end
+
+            # Preserve the Chat envelope already consumed by compatible
+            # renderers. Responses and Messages carry the same schema inline.
+            def output_format(body)
+              formats = body.values_at(:response_format, :output_format)
+              %i[text output_config].each { |key| formats << control_object(body[key], key)[:format] }
+              unless body[:schema].nil?
+                definition = Legion::LLM::Inference::Request.schema_definition(schema: body[:schema])
+                formats << { type: 'json_schema', json_schema: definition }
+              end
+              unless body[:json_schema].nil?
+                wrapped = control_object(body[:json_schema], :json_schema)
+                wrapped = { schema: wrapped } unless wrapped.key?(:schema)
+                formats << { type: 'json_schema', json_schema: wrapped }
+              end
+              value = formats.compact.first
+              return if value.nil?
+
+              value = { type: value } if value.is_a?(String) || value.is_a?(Symbol)
+              format = control_object(value, :response_format)
+              case format[:type].to_s
+              when 'text', 'json_object' then format
+              when 'json' then format.key?(:schema) ? schema_format(format) : { type: 'json_object' }
+              when 'json_schema' then schema_format(format)
+              else raise Legion::LLM::Errors::InvalidRequest, 'unsupported response format'
+              end
+            end
+
+            def schema_format(format)
+              wrapper = format.key?(:json_schema) ? control_object(format[:json_schema], :json_schema) : format.except(:type)
+              raise Legion::LLM::Errors::InvalidRequest, 'json_schema.schema must be an object' unless wrapper[:schema].is_a?(Hash)
+              raise Legion::LLM::Errors::InvalidRequest, 'json_schema.name must be a nonempty string' if wrapper.key?(:name) && !(wrapper[:name].is_a?(String) && !wrapper[:name].strip.empty?)
+              raise Legion::LLM::Errors::InvalidRequest, 'json_schema.strict must be a boolean' unless [nil, true, false].include?(wrapper[:strict])
+
+              { type: 'json_schema', json_schema: wrapper }
+            end
+          end
+
+          # Chat and Responses fold instructions into one ordered system
+          # string. Leave the original wire items intact for turn admission.
+          def split_chat_messages(messages:, **)
+            instructions = []
+            dialogue = []
+            messages.each do |item|
+              raise Legion::LLM::Errors::InvalidRequest, 'each Chat message must be an object' unless item.is_a?(Hash)
+
+              message = item.transform_keys(&:to_sym)
+              role = message[:role].to_s
+              case role
+              when 'system', 'developer'
+                text = extract_system_text(message[:content])
+                instructions << text unless text.to_s.empty?
+              when 'user', 'assistant', 'tool'
+                dialogue << yield(message, role.to_sym)
+              else
+                raise Legion::LLM::Errors::InvalidRequest, 'unsupported Chat message role'
+              end
+            end
+
+            [dialogue, instructions.empty? ? nil : instructions.join("\n\n")]
           end
 
           # Map client content parts to canonical content blocks (03 O03a).
@@ -315,6 +517,7 @@ module Legion
           end
 
           def apply_canonical_params_to_inference(request_kwargs, canonical_params, canonical_metadata:)
+            request_kwargs[:routing_headers] = canonical_metadata[:routing_headers]
             # Protocol clients normally resend history; only explicit ingress
             # metadata identifies a server-managed incremental delivery.
             history_mode = canonical_metadata.fetch(:history_mode, :replay)
@@ -322,29 +525,7 @@ module Legion
             raise ArgumentError, "history_mode must be :delta or :replay, got #{history_mode.inspect}" unless %i[delta replay].include?(history_mode)
 
             request_kwargs[:history_mode] = history_mode
-            params = normalize_canonical_params(canonical_params)
-            return request_kwargs unless params
-
-            max_tokens = params[:max_tokens]
-            request_kwargs[:tokens] = { max: max_tokens } if max_tokens
-
-            generation = params.slice(
-              :temperature,
-              :top_p,
-              :top_k,
-              :frequency_penalty,
-              :presence_penalty,
-              :seed
-            ).compact
-            request_kwargs[:generation] = generation unless generation.empty?
-
-            stop_sequences = normalize_stop_sequences(params[:stop_sequences] || params[:stop])
-            request_kwargs[:stop] = { sequences: stop_sequences } unless stop_sequences.empty?
-
-            response_format = normalize_response_format(params[:response_format])
-            request_kwargs[:response_format] = response_format if response_format
-
-            request_kwargs
+            request_kwargs.merge!(Legion::LLM::API::ClientTranslators::SharedExtractors.project_generation(params: canonical_params))
           end
 
           def normalize_canonical_params(value)
@@ -369,6 +550,11 @@ module Legion
 
             value
           end
+
+          # Keep the established public translator methods and use the same
+          # normalizers at ingress before an executor exists.
+          module_function :extract_tool_choice, :param_spelling, :normalize_canonical_params, :normalize_stop_sequences, :normalize_response_format
+          public :extract_tool_choice, :param_spelling, :normalize_canonical_params, :normalize_stop_sequences, :normalize_response_format
         end
       end
     end

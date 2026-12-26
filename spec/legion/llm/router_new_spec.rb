@@ -530,7 +530,7 @@ RSpec.describe Legion::LLM::Router, :ssot_v3 do
       it 'adds response_format serialized bytes when provided' do
         Legion::Settings[:llm][:router][:input_framing_overhead_tokens] = 0
         rf = { type: :json_schema, schema: { name: 'result', type: 'object' } }
-        serialized = Legion::JSON.dump(rf).bytesize
+        serialized = Legion::JSON.dump({ type: 'json_schema', json_schema: { schema: rf[:schema] } }).bytesize
 
         router_with    = build_router(response_format: rf, messages: [])
         router_without = build_router(response_format: nil, messages: [])

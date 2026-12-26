@@ -28,7 +28,7 @@ RSpec.describe Legion::LLM::Inference::Steps::StickyRunners, tool_registry: true
   let(:instance) { klass.new }
 
   def fake_request(conv_id)
-    double(conversation_id: conv_id)
+    double(conversation_id: conv_id, tools_disabled?: false)
   end
 
   describe '#step_sticky_runners' do

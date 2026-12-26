@@ -48,8 +48,13 @@ module Legion
 
       attr_reader :affinity_strength_bps, :last_rejection
 
-      def initialize(request:, operation:, body_model:, **)
+      def initialize(request:, operation:, body_model:, **options)
         requirements_initialize(request: request, operation: operation, body_model: body_model)
+
+        # Preferred ranges describe the caller's workload. Eligibility and
+        # dispatch still include every system and turn addition on every lane.
+        caller_system = options.fetch(:caller_system, request.system)
+        @injected_context_bytes = requirements_text_bytes(request.system) - requirements_text_bytes(caller_system) + options.fetch(:injected_turn_bytes, 0)
 
         # Attempt state (absorbed from inference/routing_session.rb — D9).
         @exclusions       = []
@@ -130,6 +135,12 @@ module Legion
       # ------------------------------------------------------------------
       def next_lane(**)
         selection_for(current_inventory)
+      end
+
+      # Inspect one live generation with the same checks as lane selection.
+      # No ranking, lease or attempt is needed to list the candidates.
+      def candidate_evaluations(**)
+        evaluate_snapshot(snapshot: current_inventory, model_pin: @model_pin)
       end
 
       # Read-only eligibility probe: reuse selection's axes and soft-hint fallback
@@ -287,7 +298,7 @@ module Legion
           routing_seed:                @routing_seed,
           routing_affinities:          [],
           affinity_strength_bps:       @affinity_strength_bps,
-          context_budget:              @context_budget,
+          context_budget:              @dispatch_context_floor - @injected_context_bytes,
           preferred_context_range_for: ->(lane) { preferred_context_range_for(lane: lane) }
         )
       end
@@ -327,8 +338,8 @@ module Legion
           pin_state:            filter_pins(lane: lane, provider_pin: @provider_pin, instance_pin: @instance_pin,
                                             model_pin: model_pin, tier_constraint: @tier_pin),
           policy_state:         filter_policy(lane: lane, whitelist: policy[:whitelist], blacklist: policy[:blacklist]),
-          capability_state:     evaluate_capabilities(lane: lane, required_capabilities: @required_capabilities),
-          context_state:        evaluate_context(lane: lane, budget: @context_budget),
+          capability_state:     evaluate_capabilities(lane: lane, required_capabilities: @dispatch_capabilities),
+          context_state:        evaluate_context(lane: lane, budget: @dispatch_budgets.fetch(lane.lane_id, @dispatch_context_floor), headroom_ppm: @context_headroom_ppm),
           dimension_state:      evaluate_dimensions(lane: lane, requested_dimensions: @requested_embedding_dimensions),
           availability_state:   filter_availability(instance: instance),
           exclusion_state:      filter_exclusions(lane: lane, exclusions: exclusions),

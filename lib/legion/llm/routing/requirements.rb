@@ -28,6 +28,25 @@ module Legion
                     :provider_pin, :instance_pin, :model_pin, :tier_pin,
                     :body_model_hint_decision, :routing_seed, :maximum_attempts
 
+        # Later rounds contain tool results and continuation instructions
+        # that did not exist at ingress. Reuse the original reservation and
+        # byte bound without selecting or consuming another lane.
+        def check_dispatch_context!(lane:, request:, **)
+          bound = requirements_input_bound(request: request, framing_overhead: @framing_overhead)
+          budget = bound + @required_output_tokens
+          # Keep the attempted lane's actual budget for diagnostics without
+          # charging other lanes for its catalogue.
+          @dispatch_budgets[lane.lane_id] = budget
+          evaluate_context(lane: lane, budget: budget, headroom_ppm: @context_headroom_ppm)
+        end
+
+        # Completed tool exchanges are required on every replacement. Carry
+        # their transferable bytes into eligibility before spending an attempt.
+        def record_tool_round!(messages:, **)
+          @dispatch_capabilities = (@required_capabilities | [:tools]).freeze
+          @dispatch_context_floor += requirements_message_bytes(messages: messages)
+        end
+
         private
 
         def requirements_initialize(request:, operation:, body_model:, **)
@@ -38,10 +57,12 @@ module Legion
 
           operation = Legion::Extensions::Llm::Taxonomies.normalize_operation(value: operation)
           settings = request.routing_settings_snapshot
+          @framing_overhead = settings.input_framing_overhead_tokens
+          @context_headroom_ppm = settings.context_headroom_ppm
           trusted = request.trusted_constraints
           hint = requirements_body_model_hint_decision(body_model: body_model, trusted_model: trusted.model, settings: settings)
-          input_bound = requirements_input_bound(request: request, framing_overhead: settings.input_framing_overhead_tokens)
-          output_limit = request.tokens[:max] if request.tokens.is_a?(Hash)
+          input_bound = requirements_input_bound(request: request, framing_overhead: @framing_overhead)
+          output_limit = request.tokens[:max] if operation != :embed && request.tokens.is_a?(Hash)
           output_tokens = output_limit.nil? ? 0 : Integer(output_limit)
           dimensions = request.extra[:embedding_dimensions] if operation == :embed
 
@@ -60,9 +81,12 @@ module Legion
           )
           @operation = requirements.operation
           @required_capabilities = requirements.required_capabilities
+          @dispatch_capabilities = @required_capabilities
+          @dispatch_budgets = {}
           @input_bound = requirements.input_bound
           @required_output_tokens = requirements.required_output_tokens
           @context_budget = requirements.context_budget
+          @dispatch_context_floor = @context_budget
           @requested_embedding_dimensions = requirements.requested_embedding_dimensions
           @modality = requirements.modality
           @provider_pin = requirements.provider_pin
@@ -82,7 +106,7 @@ module Legion
           caps << :thinking if request.thinking&.enabled? ||
                                requirements_messages_contain_type?(messages: request.messages, type: :thinking)
           caps << :vision if requirements_messages_contain_type?(messages: request.messages, type: :image)
-          format = request.response_format
+          format = request.dispatch_response_format
           if format.is_a?(Hash) && (%w[json_object json_schema].include?(format[:type].to_s) ||
                                    (format[:schema].is_a?(Hash) && !format[:schema].empty?))
             caps << :structured_output
@@ -93,8 +117,8 @@ module Legion
         def requirements_tools?(request:)
           return true if request.tools.is_a?(Array) && !request.tools.empty?
 
-          choice = request.tool_choice
-          return true if choice.is_a?(Hash) && choice[:mode] && !%w[auto none].include?(choice[:mode].to_s)
+          choice = request.tool_choice_mode
+          return true if choice && !%w[auto none].include?(choice.to_s)
           return true if request.messages.any? { |message| message.role == :tool || (message.tool_calls && !message.tool_calls.empty?) }
 
           requirements_messages_contain_type?(messages: request.messages, type: :tool_use) ||
@@ -115,14 +139,19 @@ module Legion
         # Provider-neutral byte upper bound; no tokenizer or provider guesses.
         def requirements_input_bound(request:, framing_overhead:)
           total = requirements_text_bytes(request.system)
-          request.messages.each do |message|
-            total += requirements_content_bytes(message.content)
-            total += requirements_serialized_bytes(message.tool_calls) unless requirements_empty?(message.tool_calls)
-          end
-          [request.tools, request.tool_choice, request.thinking, request.response_format, request.extra].each do |value|
+          total += requirements_message_bytes(messages: request.messages)
+          [request.tools, request.tool_choice, request.thinking, request.dispatch_response_format, request.extra].each do |value|
             total += requirements_serialized_bytes(value) unless requirements_empty?(value)
           end
           total + framing_overhead
+        end
+
+        def requirements_message_bytes(messages:, **)
+          messages.sum do |message|
+            bytes = requirements_content_bytes(message.content)
+            bytes += requirements_serialized_bytes(message.tool_calls) unless requirements_empty?(message.tool_calls)
+            bytes
+          end
         end
 
         def requirements_text_bytes(value)

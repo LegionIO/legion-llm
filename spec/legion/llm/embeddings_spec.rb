@@ -321,6 +321,176 @@ RSpec.describe Legion::LLM::Call::Embeddings, :ssot_v3 do
   end
 
   describe '.generate chunking (offering context contract, §21.1)' do
+    it 'does not budget generated tokens for embeddings when the shared request has a chat limit' do
+      request = Legion::LLM::Inference::Request.build_for_test(routing_seed: seed, messages: [], tokens: { max: 64_000 })
+      embed = Legion::LLM::Router.new(request: request, operation: :embed, body_model: nil)
+      chat = Legion::LLM::Router.new(request: request, operation: :chat, body_model: nil)
+      expect(embed.required_output_tokens).to eq(0)
+      expect(embed.context_budget).to eq(0)
+      expect(chat.required_output_tokens).to eq(64_000)
+    end
+
+    it 'fits dense text inside the selected context and reassembles one vector per original input' do
+      observed = []
+      publish_embed(model: 'small-embed', tier: :direct, context: 512, dims: [2]) do |_op, _args, kwargs, _block|
+        inputs = Array(kwargs.fetch(:text))
+        observed << inputs
+        raise Legion::Extensions::Llm::ContextLengthExceededError, 'the input length exceeds the context length' if inputs.any? { |input| input.split.size > 512 }
+
+        { embedding: inputs.map { |input| { 'first' => [1.0, 0.0], 'last' => [0.0, 1.0] }.fetch(input, [0.5, 0.5]) } }
+      end
+      dense = ('a ' * 600).strip
+      results = described_class.generate_batch(texts: ['first', dense, 'last'], dimensions: 2, routing_seed: seed)
+      expect(observed.size).to eq(1)
+      expect(observed.first[1...-1].join).to eq(dense)
+      expect(results.map { |result| result[:index] }).to eq([0, 1, 2])
+      expect(results.map { |result| result[:vector] }).to eq([[1.0, 0.0], [0.5, 0.5], [0.0, 1.0]])
+      expect(results[1][:chunks]).to be > 1
+      expect(results.map { |result| result.dig(:embedding_provenance, :space_id) }.uniq.size).to eq(1)
+    end
+
+    it 'includes the full prefix in the byte budget and preserves UTF-8 and whitespace across boundaries' do
+      publish_embed(model: 'unicode-embed', context: 512)
+      prefix = '検索: '
+      Legion::Settings[:llm][:embedding][:prefix_registry]['unicode-embed'] = { query: prefix }
+      Legion::Settings[:llm][:router][:context_headroom_ppm] = 875_000
+      text = "  #{'東京🌐' * 110}\n\n#{'x ' * 151}  "
+      result = described_class.generate(text: text, task: :query, routing_seed: seed)
+      chunks = Array(@dispatched.fetch(0).fetch(:text))
+      expect(chunks.size).to eq(result[:chunks])
+      expect(chunks).to all(start_with(prefix))
+      expect(chunks.map(&:bytesize)).to all(be <= 448)
+      expect(chunks).to all(be_valid_encoding)
+      expect(chunks.map { |chunk| chunk.delete_prefix(prefix) }.join).to eq(text)
+    end
+
+    it 'rejects even an unprefixed byte when the selected context rounds down to zero' do
+      publish_embed(model: 'tiny-budget', context: 512)
+      Legion::Settings.with_overlay(llm: { router: { context_headroom_ppm: 1 } }) do
+        expect { described_class.generate(text: 'x', routing_seed: seed) }.to raise_error(Legion::LLM::Errors::RoutingRejected)
+        expect { described_class.generate_batch(texts: ['x'], routing_seed: seed) }.to raise_error(Legion::LLM::Errors::RoutingRejected)
+      end
+      expect(@dispatched).to be_empty
+    end
+
+    it 'dispatches an exact one-byte fit only when the prefix leaves room for the input' do
+      publish_embed(model: 'one-byte', context: 512)
+      Legion::Settings[:llm][:embedding][:prefix_registry]['one-byte'] = { query: 'q' }
+      Legion::Settings.with_overlay(llm: { router: { context_headroom_ppm: 1954 } }) do
+        expect { described_class.generate(text: 'x', task: :query, routing_seed: seed) }.to raise_error(Legion::LLM::Errors::RoutingRejected)
+        described_class.generate(text: 'x', task: :document, routing_seed: seed)
+      end
+      expect(@dispatched.map { |request| request.fetch(:text) }).to eq(['x'])
+    end
+
+    it 'rejects an input when a single code point cannot fit alongside the prefix' do
+      publish_embed(model: 'narrow-embed', context: 8)
+      Legion::Settings[:llm][:embedding][:prefix_registry]['narrow-embed'] = { document: 'prefix:' }
+      expect { described_class.generate_batch(texts: ['🌐'], dimensions: 1024, routing_seed: seed) }
+        .to raise_error(Legion::LLM::Errors::RoutingRejected)
+      expect(@dispatched).to be_empty
+    end
+
+    it 'keeps cached aggregates separate when the same input gets different boundaries' do
+      publish_embed(model: 'small-embed', context: 512)
+      cache = {}
+      allow(Legion::LLM::Cache).to receive(:set) { |key, value, **| cache[key] = value }
+      allow(Legion::LLM::Cache).to receive(:get) { |key| cache[key] }
+      request = { text: 'x' * 800, routing_seed: seed }
+      first = described_class.generate(**request)
+      Legion::Settings[:llm][:router][:context_headroom_ppm] = 500_000
+      second = described_class.generate(**request)
+      expect(first[:chunks]).to be < second[:chunks]
+      expect(second[:cache_hit]).to be(false)
+      expect(described_class.generate(**request)[:cache_hit]).to be(true)
+      expect(@dispatched.size).to eq(2)
+    end
+
+    it 'budgets binary-tagged UTF-8 at character boundaries without changing caller-owned bytes' do
+      publish_embed(model: 'binary-utf8', context: 8, dims: [2])
+      Legion::Settings[:llm][:embedding][:prefix_registry]['binary-utf8'] = { document: 'd:' }
+      text = '🌐🌐'.b.freeze
+      single = described_class.generate(text: text, routing_seed: seed)
+      batch = described_class.generate_batch(texts: [text], routing_seed: seed)
+
+      expect(text.encoding).to eq(Encoding::BINARY)
+      expect(@dispatched.map { |request| request.fetch(:text) }).to eq([['d:🌐', 'd:🌐']] * 2)
+      expect(single[:chunks]).to eq(2)
+      expect(batch.first).to include(vector: single[:vector], chunks: 2, embedding_provenance: single[:embedding_provenance])
+    end
+
+    it 'rejects malformed bytes before dispatch even when no split is necessary' do
+      publish_embed(model: 'invalid-encoding')
+      invalid = "\xFF".b.force_encoding(Encoding::UTF_8)
+      expect { described_class.generate(text: invalid, routing_seed: seed) }.to raise_error(ArgumentError, /invalid embedding input encoding/)
+      expect { described_class.generate_batch(texts: ['first', invalid.b], routing_seed: seed) }
+        .to raise_error(ArgumentError, /invalid embedding input encoding/)
+      expect(@dispatched).to be_empty
+    end
+
+    it 'rejects invalid explicit widths before integer coercion' do
+      publish_embed(model: 'invalid-dimensions', dims: [1, 2])
+      [0, -1, 1.5, false, '2'].each do |value|
+        expect { described_class.generate(text: 'one', dimensions: value) }.to raise_error(ArgumentError, /positive integer/)
+        expect { described_class.generate_batch(texts: %w[one two], dimensions: value) }.to raise_error(ArgumentError, /positive integer/)
+      end
+      expect(@dispatched).to be_empty
+    end
+
+    it 'preserves the prefix pair used by the selected attempt across a settings reload' do
+      registry = Legion::Settings[:llm][:embedding][:prefix_registry]
+      observed = []
+      publish_embed(model: 'snapshot', dims: [2]) do |_op, _args, kwargs, _block|
+        texts = Array(kwargs.fetch(:text))
+        observed << texts
+        registry['snapshot'][:document].replace('new:')
+        registry['snapshot'][:query] = 'new-query:'
+        { embedding: texts.map { [1.0, 2.0] } }
+      end
+      registry['snapshot'] = { document: +'old:', query: 'old-query:' }
+      single = described_class.generate(text: 'a', routing_seed: seed)
+      registry['snapshot'] = { document: +'old:', query: 'old-query:' }
+      batch = described_class.generate_batch(texts: %w[b c], routing_seed: seed)
+      expect(observed).to eq([['old:a'], %w[old:b old:c]])
+      expect(single.dig(:embedding_provenance, :prefixes)).to eq(document: 'old:', query: 'old-query:')
+      expect(batch.map { |entry| entry[:embedding_provenance] }).to eq([single[:embedding_provenance]] * 2)
+    end
+
+    it 'does not relabel a cached multi-chunk aggregate as a singleton after a context change' do
+      publish_embed(model: 'old-cache', context: 128, dims: [2])
+      cache = {}
+      allow(Legion::LLM::Cache).to receive(:get) { |key| cache[key] }
+      allow(Legion::LLM::Cache).to receive(:set) { |key, value, **| cache[key] = value }
+      request = { text: 'x' * 60, routing_seed: seed }
+      described_class.generate(**request)
+      cache.values.first.merge!(chunks: 2, vector: [9.0, 8.0])
+      expect(described_class.generate(**request)).to include(chunks: 1, cache_hit: false, vector: [0.1, 0.1])
+      expect(@dispatched.size).to eq(2)
+    end
+
+    it 'never caches or accepts an unrequested width outside the selected offering' do
+      publish_embed(model: 'wrong-width', dims: [2]) do |_op, _args, kwargs, _block|
+        { embedding: Array(kwargs.fetch(:text)).map { [1.0, 2.0, 3.0] } }
+      end
+      expect(Legion::LLM::Cache).not_to receive(:set)
+      expect { described_class.generate(text: 'a', routing_seed: seed) }.to raise_error(Legion::LLM::Errors::RoutingRejected)
+      expect { described_class.generate_batch(texts: %w[a b], routing_seed: seed) }.to raise_error(Legion::LLM::Errors::RoutingRejected)
+    end
+
+    it 'separates a provider-selected width from the first advertised explicit width' do
+      cache = {}
+      allow(Legion::LLM::Cache).to receive(:get) { |key| cache[key] }
+      allow(Legion::LLM::Cache).to receive(:set) { |key, value, **| cache[key] = value }
+      publish_embed(model: 'variable-width', dims: [2, 3]) do |_op, _args, kwargs, _block|
+        { embedding: Array.new(kwargs.fetch(:dimensions, 3), 1.0) }
+      end
+      request = { text: 'same', routing_seed: seed }
+      expect(described_class.generate(**request)).to include(dimensions: 3, cache_hit: false)
+      expect(described_class.generate(**request, dimensions: 2)).to include(dimensions: 2, cache_hit: false)
+      expect(described_class.generate(**request)).to include(dimensions: 3, cache_hit: true)
+      expect(cache.size).to eq(2)
+    end
+
     it 'chunks oversized input, dispatches all chunks to the one lane, and aggregates' do
       captured = nil
       publish_embed(model: 'text-embedding-3-small', context: 200_000) do |_op, _a, kwargs, _b|

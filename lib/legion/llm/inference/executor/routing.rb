@@ -80,7 +80,20 @@ module Legion
           def build_ssot_router
             operation = @request.stream == true ? :stream_chat : :chat
             body_model = @request.metadata[:client_model]
-            @router = Legion::LLM::Router.new(request: @request, operation: operation, body_model: body_model)
+            # The baseline, history and optional guidance all occupy context.
+            # Keep this projection separate from caller-owned input and audit.
+            @cached_injected_system = Legion::LLM::Inference::EnrichmentInjector.inject(
+              system: @request.system, enrichments: system_enrichments, gaia_prompt: @gaia_projection&.dig(:content) || @gaia_handoff&.profile
+            )
+            @gaia_injected_system = @cached_injected_system if @gaia_projection
+            messages = @stored_dialogue&.any? ? @stored_dialogue + @request.messages : @request.messages
+            messages = gaia_turn_messages(messages: messages) if @human_identity || @gaia_handoff
+            # A full client replay already trims older tool results at
+            # dispatch. Select a lane for the same canonical projection.
+            messages = trim_oversized_tool_results_pure(messages) if messages.any? { |row| tool_result_message?(row) }
+            routed = @request.with(system: @cached_injected_system, messages: messages, tools: @request.tools_disabled? ? [] : @request.tools)
+            @router = Legion::LLM::Router.new(request: routed, operation: operation, body_model: body_model,
+                                              caller_system: @request.system, injected_turn_bytes: @gaia_turn_bytes.to_i)
             log.debug "[llm][executor] action=ssot_router_built operation=#{operation} " \
                       "output_tokens=#{@router.required_output_tokens}"
           end
@@ -95,7 +108,7 @@ module Legion
           end
 
           def step_request_normalization
-            @exchange_id = Tracing.exchange_id
+            @exchange_id ||= Legion::LLM::Inference::Tracing.exchange_id
             Thread.current[:legion_log_exchange_id] = @exchange_id
           end
 

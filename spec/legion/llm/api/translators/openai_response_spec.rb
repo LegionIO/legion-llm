@@ -34,10 +34,7 @@ RSpec.describe Legion::LLM::API::Translators::OpenAIResponse do
     end
 
     it 'emits a base64 string of little-endian float32 when encoding_format is base64' do
-      # Every value is exactly representable in float32 so the round-trip
-      # unpack is exact (0.1 is not float32-representable and would not survive
-      # a double -> float32 -> double round-trip).
-      vector = [0.5, -0.25, 3.75, 0.0]
+      vector = [1.0, -2.5, 0.25]
       response = described_class.format_embeddings(
         [{ vector: vector }], model: 'm', encoding_format: 'base64'
       )
@@ -46,8 +43,8 @@ RSpec.describe Legion::LLM::API::Translators::OpenAIResponse do
       expect(encoded).to be_a(String)
 
       raw = encoded.unpack1('m0')
-      expect(raw).to eq(vector.pack('g*'))
-      expect(raw.unpack('g*')).to eq(vector)
+      expect(encoded).to eq('AACAPwAAIMAAAIA+')
+      expect(raw.bytes).to eq([0, 0, 128, 63, 0, 0, 32, 192, 0, 0, 128, 62])
     end
 
     it 'uses provider token counts carried on the entries' do

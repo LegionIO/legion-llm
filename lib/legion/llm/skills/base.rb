@@ -170,6 +170,7 @@ module Legion
             namespace: self.class.namespace, step_name: method_name,
             step_index: step_idx, tier: 'local', caller: caller
           )
+          context = context.merge(conversation_id: conv_id.public_id) if conv_id.is_a?(Legion::LLM::Inference::Conversation::HistoryKey)
           result = public_send(method_name, context: context)
           unless result.respond_to?(:inject) && result.respond_to?(:metadata) && result.respond_to?(:gate)
             raise Legion::LLM::Skills::StepError.new(
@@ -258,6 +259,7 @@ module Legion
         def emit_event(conv_id, event, **payload)
           return unless conv_id
 
+          conv_id = conv_id.public_id if conv_id.is_a?(Legion::LLM::Inference::Conversation::HistoryKey)
           Legion::Events.emit(event, conversation_id: conv_id, **payload)
         end
 

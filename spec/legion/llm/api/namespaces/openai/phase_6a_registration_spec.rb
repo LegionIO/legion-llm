@@ -10,6 +10,7 @@ RSpec.describe 'Phase 6A namespace registration' do
   include Rack::Test::Methods
 
   before do
+    header 'Host', 'localhost'
     allow(Legion::LLM).to receive(:started?).and_return(true)
   end
 
@@ -41,11 +42,13 @@ RSpec.describe 'Phase 6A namespace registration' do
 
   it 'mounts GET /v1/conversations/:id/items' do
     get '/v1/conversations/conv_test/items'
-    expect(last_response.status).not_to eq(404)
+    expect(last_response.status).to eq(404)
+    expect(Legion::JSON.load(last_response.body).dig(:error, :code)).to eq('conversation_not_found')
   end
 
   it 'mounts POST /v1/uploads/:id/parts' do
     post '/v1/uploads/upload_test/parts', 'data', 'CONTENT_TYPE' => 'application/octet-stream'
-    expect(last_response.status).not_to eq(404)
+    expect(last_response.status).to eq(404)
+    expect(Legion::JSON.load(last_response.body).dig(:error, :code)).to eq('upload_not_found')
   end
 end

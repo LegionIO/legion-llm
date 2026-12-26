@@ -2,6 +2,11 @@
 
 require 'securerandom'
 require 'legion/logging/helper'
+require 'legion/llm/api/anthropic/reply'
+require 'legion/llm/api/debug_formats'
+require 'legion/llm/api/client_translators/anthropic_messages'
+require 'legion/llm/api/stream_assembler'
+require 'legion/llm/inference/steps/human_turn'
 require 'legion/llm/types'
 require_relative '../translators/anthropic_request'
 require_relative '../translators/anthropic_response'
@@ -26,92 +31,82 @@ module Legion
               log.debug("[llm][api][anthropic][messages] action=received request_id=#{request_id} model=#{body[:model]}")
 
               normalized = Legion::LLM::API::Translators::AnthropicRequest.normalize(body)
+              translator = Legion::LLM::API::ClientTranslators::AnthropicMessages.new
               streaming  = normalized[:stream] == true && request.preferred_type.to_s.include?('text/event-stream')
               log.debug("[llm][api][anthropic][messages] action=normalized stream=#{streaming} messages=#{normalized[:messages].size}")
 
               require 'legion/llm/inference/request'  unless defined?(Legion::LLM::Inference::Request)
               require 'legion/llm/inference/executor' unless defined?(Legion::LLM::Inference::Executor)
 
+              conversation = Legion::LLM::API::ClientTranslators::AnthropicMessages.conversation_id(body: body, env: env)
+              server_caller = build_server_caller(source: 'anthropic_compat', path: request.path, env: env)
+              require_current_history!(conversation_id: conversation, requested_by: server_caller[:requested_by], input: body[:messages], dialect: :anthropic)
+              current = body[:messages].last unless Legion::LLM::API::DebugFormats.canonical_format?(env) || Legion::LLM::API::DebugFormats.echo_request?(env)
+              origin = Legion::LLM::Inference::Steps::HumanTurn.origin(body: body, env: env, current: current, conversation: conversation)
               pipeline_request = Legion::LLM::Inference::Request.build(
-                history_mode: body.fetch(:history_mode, :replay),
-                id:           request_id,
-                messages:     normalized[:messages],
-                system:       normalized[:system],
-                routing:      normalized[:routing],
-                tools:        Legion::LLM::API::Anthropic::Messages.build_tool_classes(tool_specs: normalized[:tools] || []),
-                caller:       build_server_caller(source: 'anthropic_compat', path: request.path, env: env),
-                stream:       streaming,
-                thinking:     body[:thinking],
-                cache:        { strategy: :default, cacheable: true }
+                history_mode:    body.fetch(:history_mode, :replay),
+                id:              request_id,
+                conversation_id: conversation,
+                metadata:        origin,
+                messages:        normalized[:messages],
+                system:          translator.extract_system_text(normalized[:system]),
+                routing:         normalized[:routing],
+                tools:           Legion::LLM::API::Anthropic::Messages.build_tool_classes(tool_specs: normalized[:tools] || []),
+                caller:          server_caller,
+                stream:          streaming,
+                thinking:        body[:thinking],
+                cache:           { strategy: :default, cacheable: true },
+                **Legion::LLM::API::ClientTranslators::SharedExtractors.inference_controls(body: body, env: env)
               )
 
               executor = Legion::LLM::Inference::Executor.new(pipeline_request)
-              model    = body[:model]
+              executor.client_closed = env['puma.connection_closed?'] if env['puma.connection_closed?']
+              model = body[:model]
 
               if streaming
+                preflight_lane = executor.stream_preflight!
+                message_id = Legion::LLM::API::Anthropic::Reply.message_id(request: pipeline_request, client_id: body[:request_id], executor: executor)
                 content_type 'text/event-stream'
                 headers 'Cache-Control'     => 'no-cache',
                         'Connection'        => 'keep-alive',
                         'X-Accel-Buffering' => 'no'
 
-                stream do |out|
-                  full_text = +''
-                  text_delta_lines = [] # buffer in-stream deltas until we know if tool calls exist
-
-                  pipeline_response = executor.call_stream do |chunk|
-                    # ANNOTATE (G3/L4-family, legacy tree): the provider
-                    # boundary yields Canonical::Chunk — for a canonical
-                    # chunk the .to_s fallback leaks the chunk's Ruby
-                    # inspect string to the client as text. The flat legacy
-                    # API tree (register_legacy) is a coordinated-wave
-                    # deletion surface; this chunk read is fixed with the
-                    # tree, not inline.
-                    text = chunk.respond_to?(:content) ? chunk.content.to_s : chunk.to_s
-                    next if text.empty?
-
-                    full_text << text
-                    delta_event = Legion::LLM::API::Translators::AnthropicResponse.format_chunk(text)
-                    text_delta_lines << "event: content_block_delta\ndata: #{Legion::JSON.dump(delta_event)}\n\n"
-                  end
-
-                  events = Legion::LLM::API::Translators::AnthropicResponse.streaming_events(
-                    pipeline_response,
-                    model:      model,
-                    request_id: request_id,
-                    full_text:  full_text
+                rendered = stream do |out|
+                  emitter = translator.events_emitter(out, request_id: message_id || request_id, model: model)
+                  assembler = Legion::LLM::API::StreamAssembler.new(
+                    emitter: emitter, request_id: request_id, model: model, initial_lane: preflight_lane || { id: 'unknown:pending' }
                   )
-
-                  # If tool calls are present and the text is just JSON arguments,
-                  # suppress the in-stream text deltas so the client only sees
-                  # tool_use content blocks — not text deltas of raw JSON.
-                  if Legion::LLM::API::Translators::AnthropicResponse.text_looks_like_tool_json?(full_text)
-                    pipeline_tools = pipeline_response.respond_to?(:tools) ? Array(pipeline_response.tools) : []
-                    text_delta_lines.clear if pipeline_tools.any?
-                  end
-
-                  text_delta_lines.each { |line| out << line }
-
-                  events.each do |event_name, payload|
-                    next if event_name == 'content_block_delta'
-
-                    out << "event: #{event_name}\ndata: #{Legion::JSON.dump(payload)}\n\n"
-                  end
+                  pipeline_response = executor.call_stream(stream_observer: assembler) { |chunk| assembler.push(chunk) }
+                  assembler.finalize(pipeline_response)
 
                   routing = pipeline_response.respond_to?(:routing) ? (pipeline_response.routing || {}) : {}
                   log.info(
                     "[llm][api][anthropic][messages] action=stream_complete request_id=#{request_id} " \
                     "model=#{routing[:model] || routing['model'] || model} stream=true"
                   )
+                  if message_id && assembler.reply_rendered? && emitter.completed_response_id == message_id
+                    Legion::LLM::API::ResponseDelivery.rendered!(env: env, executor: executor, response_id: emitter.completed_response_id) do
+                      assembler.safe_replay_snapshot[:emitted_text]
+                    end
+                    digest = emitter.progress_digest
+                    Legion::LLM::API::ResponseDelivery.rendered_transcript!(env: env, executor: executor) { digest } if digest
+                  end
+                rescue Legion::LLM::API::StreamAssembler::StreamClosed, IOError, Errno::EPIPE => e
+                  handle_exception(e, level: :warn, operation: 'llm.api.anthropic.messages.disconnect', request_id: request_id)
+                rescue Legion::LLM::LLMError => e
+                  handle_exception(e, level: :error, operation: 'llm.api.anthropic.messages.stream', request_id: request_id)
+                  Legion::LLM::API::Anthropic::Reply.stream_error!(assembler: assembler, error: e)
                 rescue StandardError => e
                   handle_exception(e, level: :error, handled: false, operation: 'llm.api.anthropic.messages.stream', request_id: request_id)
-                  out << "event: error\ndata: #{Legion::JSON.dump({ type: 'error', error: { type: 'api_error', message: e.message } })}\n\n"
                 end
+                Legion::LLM::API::ResponseDelivery.wrap(env: env, body: rendered)
               else
                 pipeline_response = executor.call
+                message_id = Legion::LLM::API::Anthropic::Reply.message_id(request: pipeline_request, client_id: body[:request_id], executor: executor)
                 formatted = Legion::LLM::API::Translators::AnthropicResponse.format(
                   pipeline_response,
                   model:      model,
-                  request_id: request_id
+                  request_id: message_id || request_id
                 )
 
                 routing = pipeline_response.respond_to?(:routing) ? (pipeline_response.routing || {}) : {}
@@ -122,8 +117,18 @@ module Legion
 
                 content_type :json
                 status 200
-                Legion::JSON.dump(formatted)
+                Legion::LLM::API::Anthropic::Reply.serialize(body: formatted, response: pipeline_response, message_id: message_id, executor: executor, env: env)
               end
+            rescue Legion::LLM::Errors::InvalidRequest => e
+              translate_invalid_request(e, dialect: :anthropic, operation: 'llm.api.anthropic.messages.invalid_request')
+            rescue Legion::LLM::Errors::InvalidHeader => e
+              translate_invalid_header(e, operation: 'llm.api.anthropic.messages.invalid_header')
+            rescue Legion::LLM::Errors::NoLaneAvailable => e
+              translate_no_lane_available(e, operation: 'llm.api.anthropic.messages.no_lane_available')
+            rescue Legion::LLM::Errors::EscalationExhausted => e
+              translate_escalation_exhausted(e, operation: 'llm.api.anthropic.messages.escalation_exhausted')
+            rescue Legion::LLM::Errors::RoutingRejected => e
+              translate_routing_rejected(e, dialect: :anthropic, operation: 'llm.api.anthropic.messages.routing_rejected')
             rescue Legion::LLM::AuthError => e
               handle_exception(e, level: :error, handled: true, operation: 'llm.api.anthropic.messages.auth')
               content_type :json

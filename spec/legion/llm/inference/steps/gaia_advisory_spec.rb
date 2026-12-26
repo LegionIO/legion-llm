@@ -83,6 +83,53 @@ RSpec.describe Legion::LLM::Inference::Steps::GaiaAdvisory do
       expect(step.enrichments).not_to have_key('gaia:advisory')
     end
 
+    it 'continues when the optional host has loaded the namespace without the service' do
+      stub_const('Legion::Gaia', Module.new)
+      step = klass.new(request)
+      step.step_gaia_advisory
+      expect(step.enrichments).to be_empty
+      expect(step.warnings).to include(match(/GAIA unavailable/))
+    end
+
+    it 'does not expose host error messages in response warnings' do
+      stub_const('Legion::Gaia', Module.new)
+      allow(Legion::Gaia).to receive(:started?).and_return(true)
+      allow(Legion::Gaia).to receive(:advise).and_raise(RuntimeError, 'private context')
+      step = klass.new(request)
+      expect(step).to receive(:handle_exception).with(an_instance_of(RuntimeError), level: :warn, operation: 'llm.pipeline.steps.gaia_advisory')
+      step.step_gaia_advisory
+      expect(step.enrichments).to be_empty
+      expect(step.warnings).to eq(['GAIA advisory unavailable'])
+    end
+
+    it 'ignores malformed advice from an incompatible host' do
+      stub_const('Legion::Gaia', Module.new)
+      allow(Legion::Gaia).to receive(:started?).and_return(true)
+      allow(Legion::Gaia).to receive(:advise).and_return('not an advisory')
+      step = klass.new(request)
+      step.step_gaia_advisory
+      expect(step.enrichments).to be_empty
+    end
+
+    it 'propagates an argument error inside an available advisor without retrying' do
+      failure = ArgumentError.new('unknown keyword: :inner_field')
+      stub_const('Legion::Gaia', Module.new)
+      allow(Legion::Gaia).to receive(:started?).and_return(true)
+      expect(Legion::Gaia).to receive(:advise).once.and_raise(failure)
+      expect { klass.new(request).step_gaia_advisory }.to(raise_error { |error| expect(error).to equal(failure) })
+    end
+
+    it 'does not recover a rejected adapter turn from client metadata' do
+      stub_const('Legion::Gaia', Module.new)
+      allow(Legion::Gaia).to receive(:started?).and_return(true)
+      expect(Legion::Gaia).not_to receive(:advise)
+      %w[api openai_compat openai_responses anthropic_compat].each do |source|
+        step = klass.new(request.with(caller: request.caller.merge(source: source)))
+        step.step_gaia_advisory
+        expect(step.enrichments).to be_empty
+      end
+    end
+
     it 'records timeline event' do
       gaia_mod = Module.new
       allow(gaia_mod).to receive(:advise).and_return({ valence: [0.5] })
@@ -179,14 +226,15 @@ RSpec.describe Legion::LLM::Inference::Steps::GaiaAdvisory do
       stub_const('Legion::Apollo::Local', apollo_local)
     end
 
-    it 'seeds @applied_signals[:advisory_id] from advisory response' do
+    it 'keeps an offered advisory out of applied signals before dispatch' do
       step = klass.new(request)
+      allow(gaia_mod).to receive(:advise).and_return(advisory_id: 'unused', tool_hint: ['example'])
       step.instance_variable_set(:@applied_signals, {
                                    advisory_id: nil, behavioral_synapse_ids: [], trace_ids: [],
         advisory_types: [], envelope_keys: [], prediction_id: nil, response_stats: {}
                                  })
       step.step_gaia_advisory
-      expect(step.instance_variable_get(:@applied_signals)[:advisory_types]).to be_a(Array)
+      expect(step.instance_variable_get(:@applied_signals)).to include(advisory_id: nil, advisory_types: [])
     end
   end
 end

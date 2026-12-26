@@ -17,7 +17,7 @@ RSpec.describe '[matrix] merged RAG context at provider dispatch', type: :reques
     Legion::Settings[:llm][:rag][:exclude_source_agents] = []
     allow_any_instance_of(Legion::LLM::Inference::Executor).to receive(:apollo_available?).and_return(true)
     allow_any_instance_of(Legion::LLM::Inference::Executor).to receive(:apollo_retrieve_general)
-      .and_return({ success: true, entries: [shared] })
+      .and_return({ success: true, entries: [shared, shared.merge(id: 'same-fact')] })
     allow_any_instance_of(Legion::LLM::Inference::Executor).to receive(:apollo_retrieve_conversation_history)
       .and_return({ success: true, entries: [shared.merge(id: 'history-shared'), history_fact, overflow] })
   end
@@ -26,6 +26,18 @@ RSpec.describe '[matrix] merged RAG context at provider dispatch', type: :reques
     Legion::LLM::Inference::Background.shutdown
     Legion::LLM::Inference::Background.start
     MatrixHelper.restore_started_state!
+  end
+
+  it 'still merges the authorized internal history with general results under one budget' do
+    request = Legion::LLM::Inference::Request.build(
+      messages: [{ role: :user, content: 'Explain the deployment decisions from the earlier conversation.' }],
+      context_strategy: :rag, conversation_id: SecureRandom.uuid
+    )
+    FakeProvider.with_scenario(:text) { Legion::LLM::Inference::Executor.new(request).call }
+    prompt = FakeProvider.calls.last.fetch(:messages).map(&:text).join("\n")
+    expect(prompt.scan(shared[:content]).size).to eq(1)
+    expect(prompt.scan(history_fact[:content]).size).to eq(1)
+    expect(prompt).not_to include(overflow[:content])
   end
 
   %i[chat responses messages].each do |dialect|
@@ -55,7 +67,7 @@ RSpec.describe '[matrix] merged RAG context at provider dispatch', type: :reques
         expect(messages).to all(be_a(Legion::Extensions::Llm::Canonical::Message))
         prompt = messages.map(&:text).join("\n")
         expect(prompt.scan(shared[:content]).size).to eq(1)
-        expect(prompt.scan(history_fact[:content]).size).to eq(1)
+        expect(prompt).not_to include(history_fact[:content])
         expect(prompt).not_to include(overflow[:content])
         expect(messages.last.text).to eq(text)
       end

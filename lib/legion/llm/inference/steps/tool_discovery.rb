@@ -78,6 +78,8 @@ module Legion
           end
 
           def build_entry_source(entry)
+            return Legion::LLM::Types::ToolDefinition.from_registry_entry(entry).source if entry[:dispatch_type] == :mcp_remote
+
             if entry[:tool_class]
               { type: :registry, tool_class: entry[:tool_class] }
             elsif entry[:extension] && entry[:runner] && entry[:function]
@@ -107,7 +109,7 @@ module Legion
                 name:        tool[:name],
                 description: tool[:description],
                 parameters:  tool[:input_schema],
-                source:      tool[:source]
+                source:      tool[:dispatch_type] == :mcp_remote ? build_entry_source(tool) : tool[:source]
               }
             end
             log_step_info(:tool_discovery, :client_tools_added, count: tools.size)

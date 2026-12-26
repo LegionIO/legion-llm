@@ -15,6 +15,8 @@ module Legion
           include Steps::StickyHelpers
 
           def step_sticky_runners
+            return if @request.tools_disabled?
+
             unless sticky_enabled?
               log_step_debug(:sticky_runners, :skipped, reason: :disabled)
               return
@@ -24,7 +26,7 @@ module Legion
               return
             end
 
-            conv_id = @request.conversation_id
+            conv_id = Legion::LLM::Inference::Conversation.history_key(request: @request)
 
             # MUST be first — before any modification to @triggered_tools
             @sticky_turn_snapshot = Inference::Conversation.messages(conv_id)
