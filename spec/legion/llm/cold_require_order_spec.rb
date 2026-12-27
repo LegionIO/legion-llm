@@ -20,26 +20,23 @@ RSpec.describe 'legion-llm cold require order' do
 
   it 'reports unavailable optional identity through a sanitized warning handler' do
     code = <<~RUBY
-      require 'legion/logging/helper'
+      require 'legion/logging'
+      Legion::Logging.setup(level: 'fatal', log_file: File::NULL, log_stdout: false, async: false, color: false)
       reports = []
       operations = %w[llm.api.shared_helpers.optional_identity_require llm.api.native.helpers.optional_identity_require]
-      observer = Module.new do
-        define_method(:handle_exception) do |error, **options|
-          if operations.include?(options[:operation])
-            raise 'wrong severity' unless options[:level] == :warn
-            raise 'wrong error type' unless error.instance_of?(LoadError)
-            raise 'unsafe diagnostic' unless error.message == 'Optional identity integration is unavailable'
-            raise 'unsafe cause' unless error.cause.nil?
-            raise 'unsafe backtrace' unless error.backtrace.nil?
-            raise 'missing error class' unless options[:error_class] == 'LoadError'
-            reports << options
-          end
-          super(error, **options)
-        end
-      end
-      Legion::Logging::Helper.prepend(observer)
+      Legion::Logging.exception_writer = ->(event, **) { reports << event }
       require 'legion/llm'
-      raise 'missing identity diagnostic' unless reports.map { |row| row[:operation] }.sort == operations.sort
+      reports.each { |row| row[:payload_summary] = Legion::JSON.load(row[:payload_summary]) if row[:payload_summary].is_a?(String) }
+      reports.select! { |row| operations.include?(row.dig(:payload_summary, :operation)) }
+      raise 'missing identity diagnostic' unless reports.map { |row| row.dig(:payload_summary, :operation) }.sort == operations.sort
+      reports.each do |row|
+        raise 'wrong severity' unless row[:level] == :warn
+        raise 'wrong error type' unless row[:exception_class] == 'LoadError'
+        raise 'unsafe diagnostic' unless row[:message] == 'Optional identity integration is unavailable'
+        raise 'unsafe backtrace' unless row[:backtrace].empty?
+        raise 'missing error class' unless row.dig(:payload_summary, :error_class) == 'LoadError'
+      end
+      raise 'unsafe payload' if Legion::JSON.dump(reports).include?('legion/identity/request')
       raise 'identity unexpectedly loaded' if defined?(Legion::Identity::Request)
       puts 'SANITIZED_COLD_OK'
     RUBY

@@ -5,32 +5,35 @@ require 'rack/test'
 require 'sinatra/base'
 
 require 'legion/llm/api/shared_helpers'
+require_relative '../../../support/exception_diagnostics'
 
 RSpec.describe Legion::LLM::API::SharedHelpers do
   include Rack::Test::Methods
 
   describe '#api_provider_latency_ms' do
+    include_context 'captured exception diagnostics'
+
     let(:helper) { Object.new.extend(described_class) }
 
     it 'keeps measured provider latency without reporting an error' do
-      response = double(timestamps: { provider_start: 1.0, provider_end: 1.25 })
-      expect(helper).not_to receive(:handle_exception)
+      response = Struct.new(:timestamps).new({ provider_start: 1.0, provider_end: 1.25 })
       expect(helper.api_provider_latency_ms(response, {})).to eq(250)
+      expect(diagnostics).to be_empty
     end
 
     it 'warns without exposing failed provider timing metadata and retains the nil fallback' do
-      ending = double('provider end')
-      failure = IOError.new('private provider timing material')
-      allow(ending).to receive(:-).and_raise(failure)
-      response = double(timestamps: { provider_start: 1, provider_end: ending })
-      expect(helper).to receive(:handle_exception) do |diagnostic, **context|
-        expect(diagnostic).not_to equal(failure)
-        expect(diagnostic.message).to eq('Provider timing metadata could not be measured')
-        expect(diagnostic.cause).to be_nil
-        expect(diagnostic.backtrace).to be_nil
-        expect(context).to eq(level: :warn, handled: true, operation: 'llm.api.provider_latency_ms', error_class: 'IOError')
+      ending = Class.new do
+        def -(_other)
+          raise IOError, 'private provider timing material'
+        end
       end
+      response = Struct.new(:timestamps).new({ provider_start: 1, provider_end: ending.new })
       expect(helper.api_provider_latency_ms(response, {})).to be_nil
+      expect(diagnostics.size).to eq(1)
+      expect(diagnostics.first).to include(exception_class: 'StandardError', message: 'Provider timing metadata could not be measured',
+                                           level: :warn, handled: true, backtrace: [])
+      expect(Legion::JSON.load(diagnostics.first.fetch(:payload_summary))).to eq(operation: 'llm.api.provider_latency_ms', error_class: 'IOError')
+      expect(Legion::JSON.dump(diagnostics)).not_to include('private provider timing material')
     end
   end
 

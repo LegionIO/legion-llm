@@ -8,14 +8,16 @@ RSpec.describe LlmSpecAuditFutures do
   it 'waits for accepted deferred work before allowing the next settings reset' do
     future = Concurrent::Promises.resolvable_future
     waiting = Queue.new
-    allow(future).to receive(:wait!).and_wrap_original do |original, timeout|
-      waiting << true
-      original.call(timeout)
-    end
     expect(tracker.track(future: future)).to equal(future)
-    worker = Thread.new { tracker.drain }
+    worker = Thread.new do
+      waiting << true
+      tracker.drain
+    end
     expect(waiting.pop(timeout: 5)).to be(true)
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5
+    Thread.pass while worker.alive? && !worker.stop? && Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
     expect(worker).to be_alive
+    expect(worker).to be_stop
     future.fulfill(:completed)
     expect(worker.value).to be(true)
   ensure
