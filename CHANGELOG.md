@@ -6,6 +6,7 @@
 - Report malformed tool-result probes through the native exception handler at warning level. Preserve the shared diagnostic interval and text fallback without retaining parser input, cause or backtrace in the diagnostic.
 - Report optional identity loading and provider timing failures at warning level using diagnostics without dependency paths or provider metadata.
 - Build the test SQLite extension from source on Ruby 4.1 previews so it uses the active interpreter's ABI.
+- Finish accepted tool-audit futures before resetting per-example settings in the test suite, preserving asynchronous production delivery.
 
 ## [0.16.110] - 2026-12-26
 
