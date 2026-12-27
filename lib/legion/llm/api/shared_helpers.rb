@@ -7,19 +7,22 @@ require 'legion/llm/types'
 require_relative '../publisher_identity'
 require 'legion/llm/api/translators/openai_response'
 
-begin
-  require 'legion/identity/request'
-  require 'legion/identity/process'
-rescue LoadError => e
-  Legion::Logging.debug("llm.api.shared_helpers legion/identity not available: #{e.message}")
-end
-
 module Legion
   module LLM
     module API
       module SharedHelpers
+        extend Legion::Logging::Helper
         include Legion::Logging::Helper
         include Legion::LLM::API::ResponseHistory
+
+        begin
+          require 'legion/identity/request'
+          require 'legion/identity/process'
+        rescue LoadError => e
+          diagnostic = LoadError.new('Optional identity integration is unavailable')
+          handle_exception(diagnostic, level: :warn, operation: 'llm.api.shared_helpers.optional_identity_require',
+                                       error_class: e.class.name)
+        end
 
         # ---------------------------------------------------------------------------
         # Request parsing
@@ -244,7 +247,8 @@ module Legion
 
           ((provider_end - provider_start) * 1000).round
         rescue StandardError => e
-          handle_exception(e, level: :debug, handled: true, operation: 'llm.api.provider_latency_ms')
+          diagnostic = StandardError.new('Provider timing metadata could not be measured')
+          handle_exception(diagnostic, level: :warn, handled: true, operation: 'llm.api.provider_latency_ms', error_class: e.class.name)
           nil
         end
 

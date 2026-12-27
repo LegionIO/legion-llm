@@ -1,5 +1,11 @@
 # Legion LLM Changelog
 
+## [0.16.111] - 2026-12-27
+
+### Fixed
+- Report malformed tool-result probes through the native exception handler at warning level. Preserve the shared diagnostic interval and text fallback without retaining parser input, cause or backtrace in the diagnostic.
+- Report optional identity loading and provider timing failures at warning level using diagnostics without dependency paths or provider metadata.
+
 ## [0.16.110] - 2026-12-26
 
 ### Fixed

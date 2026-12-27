@@ -9,6 +9,31 @@ require 'legion/llm/api/shared_helpers'
 RSpec.describe Legion::LLM::API::SharedHelpers do
   include Rack::Test::Methods
 
+  describe '#api_provider_latency_ms' do
+    let(:helper) { Object.new.extend(described_class) }
+
+    it 'keeps measured provider latency without reporting an error' do
+      response = double(timestamps: { provider_start: 1.0, provider_end: 1.25 })
+      expect(helper).not_to receive(:handle_exception)
+      expect(helper.api_provider_latency_ms(response, {})).to eq(250)
+    end
+
+    it 'warns without exposing failed provider timing metadata and retains the nil fallback' do
+      ending = double('provider end')
+      failure = IOError.new('private provider timing material')
+      allow(ending).to receive(:-).and_raise(failure)
+      response = double(timestamps: { provider_start: 1, provider_end: ending })
+      expect(helper).to receive(:handle_exception) do |diagnostic, **context|
+        expect(diagnostic).not_to equal(failure)
+        expect(diagnostic.message).to eq('Provider timing metadata could not be measured')
+        expect(diagnostic.cause).to be_nil
+        expect(diagnostic.backtrace).to be_nil
+        expect(context).to eq(level: :warn, handled: true, operation: 'llm.api.provider_latency_ms', error_class: 'IOError')
+      end
+      expect(helper.api_provider_latency_ms(response, {})).to be_nil
+    end
+  end
+
   def app
     @app ||= Class.new(Sinatra::Base) do
       set :host_authorization, permitted: :any

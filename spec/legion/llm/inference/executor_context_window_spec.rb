@@ -24,22 +24,51 @@ RSpec.describe Legion::LLM::Inference::Executor, 'context window enforcement' do
     expect(executor.send(:history_dedup_key, row, pending: {})).to eq(%w[assistant check])
   end
 
-  it 'debug-logs incomplete tool JSON without payload leakage and deduplicates it' do
-    state = described_class::ContextWindow::TOOL_RESULT_PROBE_LOG_STATE
-    state[:mutex].synchronize { state[:last_logged_at] = 0 }
-    logger = double('logger')
-    debug_messages = []
-    allow(executor).to receive(:log).and_return(logger)
-    allow(logger).to receive(:debug) { |message| debug_messages << message }
-    expect(executor).not_to receive(:handle_exception)
+  describe '#structured_tool_result?' do
+    let(:state) { described_class::ContextWindow::TOOL_RESULT_PROBE_LOG_STATE }
 
-    content = '[extensions-agentic/lex-mind-grow]'
-    expect(executor.send(:structured_tool_result?, content: content)).to be(false)
-    expect(executor.send(:structured_tool_result?, content: content)).to be(false)
+    around do |example|
+      original = state[:mutex].synchronize do
+        previous = state[:last_logged_at]
+        state[:last_logged_at] = 0
+        previous
+      end
+      example.run
+    ensure
+      state[:mutex].synchronize { state[:last_logged_at] = original }
+    end
 
-    expect(debug_messages.length).to eq(1)
-    expect(debug_messages.first).to include('action=parse_tool_result_probe_failed')
-    expect(debug_messages.first).not_to include('extensions-agentic/lex-mind-grow')
+    it 'reports incomplete JSON once without retaining parser input, cause or backtrace' do
+      content = '[private/workspace/session-material]'
+      original = Legion::JSON::ParseError.build(RuntimeError.new(content), content)
+      original.set_backtrace(["#{content}:3"])
+      allow(Legion::JSON).to receive(:parse).with(content, symbolize_names: false).and_raise(original)
+      expect(executor).to receive(:handle_exception).once do |error, **context|
+        expect(error).to be_a(Legion::JSON::ParseError)
+        expect(error).not_to equal(original)
+        expect(error.message).to eq('Tool result is not valid JSON')
+        expect(error.data).to be_nil
+        expect(error.cause).to be_nil
+        expect(error.backtrace).to be_nil
+        expect(context).to eq(level: :warn, operation: :parse_tool_result_probe,
+                              error_class: original.class.name, content_length: content.length)
+      end
+
+      2.times { expect(executor.send(:structured_tool_result?, content: content)).to be(false) }
+    end
+
+    it 'reports a later malformed result after the shared interval' do
+      expect(executor).to receive(:handle_exception).twice
+      expect(executor.send(:structured_tool_result?, content: '[incomplete')).to be(false)
+      state[:mutex].synchronize { state[:last_logged_at] -= described_class::ContextWindow::TOOL_RESULT_PROBE_LOG_INTERVAL_SECONDS }
+      expect(executor.send(:structured_tool_result?, content: '[incomplete')).to be(false)
+    end
+
+    it 'recognizes valid objects and arrays and preserves ordinary text without a diagnostic' do
+      expect(executor).not_to receive(:handle_exception)
+      ['{"result":true}', '[1,2]'].each { |content| expect(executor.send(:structured_tool_result?, content: content)).to be(true) }
+      ['ordinary output', '42', nil].each { |content| expect(executor.send(:structured_tool_result?, content: content)).to be(false) }
+    end
   end
 
   describe '#enforce_context_window' do

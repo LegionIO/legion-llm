@@ -14,17 +14,21 @@ require 'legion/llm/api/response_history'
 require 'legion/llm/publisher_identity'
 require 'legion/llm/types'
 
-begin
-  require 'legion/identity/request'
-  require 'legion/identity/process'
-rescue LoadError => e
-  Legion::Logging.debug("llm.api.native.helpers legion/identity not available: #{e.message}")
-end
-
 module Legion
   module LLM
     module API
       module Native
+        extend Legion::Logging::Helper
+
+        begin
+          require 'legion/identity/request'
+          require 'legion/identity/process'
+        rescue LoadError => e
+          diagnostic = LoadError.new('Optional identity integration is unavailable')
+          handle_exception(diagnostic, level: :warn, operation: 'llm.api.native.helpers.optional_identity_require',
+                                       error_class: e.class.name)
+        end
+
         module ClientToolMethods
           include Legion::Logging::Helper
 

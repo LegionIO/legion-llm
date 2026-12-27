@@ -576,9 +576,9 @@ module Legion
           end
 
           # A tool result that starts with [ or { is not guaranteed to be JSON, so a
-          # failed probe is an expected outcome. Log once per interval with only the
-          # error class and result size; the payload may contain filesystem paths
-          # and environment state and must not be logged.
+          # failed probe is an expected outcome. Report once per interval through
+          # the exception handler. The parser error retains the input and its
+          # cause, so publish a fresh diagnostic without either.
           def log_tool_result_probe_failure(error:, content:, **)
             now = Time.now.to_i
             state = TOOL_RESULT_PROBE_LOG_STATE
@@ -589,7 +589,9 @@ module Legion
             end
             return unless due
 
-            log.debug "[llm][executor] action=parse_tool_result_probe_failed error=#{error.class.name} length=#{content.length}"
+            diagnostic = Legion::JSON::ParseError.new('Tool result is not valid JSON')
+            handle_exception(diagnostic, level: :warn, operation: :parse_tool_result_probe,
+                                         error_class: error.class.name, content_length: content.length)
           end
           private :log_tool_result_probe_failure
 
