@@ -156,6 +156,21 @@ tail -F ~/.legionio/logs/legion.log |
   grep --line-buffered -E 'stripped [0-9]+ characters|action=(curate_turn|archive_committed|rejected|deferred|discard)'
 ```
 
+### Warning diagnostics
+
+Tool output beginning with `{` or `[` can still be ordinary text. If the JSON
+probe fails, Legion keeps the text fallback and reports a warning through
+`handle_exception`. These probe diagnostics share one 60-second interval per
+process. The next malformed result after that interval can produce another
+warning.
+
+The probe diagnostic includes the error class and content length. It excludes
+the original tool output, parser cause and backtrace. Failures during optional
+identity loading and provider timing also use sanitized warning diagnostics, keeping
+dependency paths and provider metadata out of those reports. Missing optional
+identity support and unavailable timing measurements retain their existing
+fallbacks.
+
 ### And everything else you'd expect from a production gateway
 
 Dynamic weighted routing across five tiers, automatic escalation and mid-stream provider failover, per-instance circuit breakers, capability-aware model selection, prompt compression, structured output, embeddings, fleet dispatch over AMQP, unified metering/audit on every request exit, and config-driven model-policy compliance (`model_whitelist`/`model_blacklist`, fail-closed). All of it is documented below.
