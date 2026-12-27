@@ -105,8 +105,9 @@ RSpec.describe 'Ledger execution references', type: :request do
     executor = executors.first
     context = executor.send(:fleet_message_context)
     expect(context).to include(request_id: thread_id, conversation_id: thread_id, exchange_id: match(/\Aexch_[0-9a-f]{24}\z/))
+    LLM_SPEC_AUDIT_FUTURES.drain
     expect(tools.size).to eq(1)
-    [audits.fetch(0), meters.fetch(0), tools.pop].each do |event|
+    [audits.fetch(0), meters.fetch(0), tools.pop(timeout: 5)].each do |event|
       expect(event).to include(request_id: thread_id, exchange_id: context[:exchange_id])
       expect(event[:message_context]).to include(context)
     end
