@@ -16,7 +16,8 @@ group :test do
   gem 'legion-apollo', '>= 0.5.15', require: false
   gem 'legion-data', '>= 1.11.12', require: false
   gem 'sequel'
-  gem 'sqlite3', '>= 2.0'
+  # Preview Ruby headers can differ from the precompiled SQLite extension ABI.
+  gem 'sqlite3', '>= 2.0', force_ruby_platform: RUBY_VERSION.start_with?('4.1.') && RUBY_PATCHLEVEL.negative?
 
   # Immutable CI companions and adjacent development checkouts both consume the
   # shared contract directly. Standalone installs use the gemspec dependency.
