@@ -11,11 +11,18 @@ RSpec.shared_context 'isolated Apollo archive' do
   before do
     Legion::Settings.register_library(:apollo, Legion::Apollo::Settings.default)
     allow(Legion::Data::Local).to receive(:connection).and_return(db)
-    allow(Legion::Apollo::Local).to receive(:started?).and_return(true)
+    allow(Legion::Data::Local).to receive(:connected?).and_return(true)
+    allow(Legion::Data::Local).to receive(:register_migrations) do |name:, path:|
+      Sequel::Migrator.run(db, path, table: :"schema_migrations_#{name}")
+    end
     allow(Legion::Apollo::Local).to receive(:generate_embedding).and_return([nil, nil])
-    Sequel::Migrator.run(db, Legion::Apollo::Local::MIGRATION_PATH, table: :schema_migrations_apollo_local)
-    require 'legion/apollo/local/models'
+    # Recent Apollo versions bind their query model to the connection captured at start.
+    Legion::Apollo::Local.start
+    expect(Legion::Apollo::Local).to be_started
   end
 
-  after { db.disconnect }
+  after do
+    Legion::Apollo::Local.shutdown
+    db.disconnect
+  end
 end

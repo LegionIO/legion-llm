@@ -165,7 +165,7 @@ module Legion
             thinking:         kwargs[:thinking],
             response_format:  format || { type: :text },
             context_strategy: kwargs.fetch(:context_strategy, :auto),
-            cache:            kwargs[:cache] || { strategy: :default, cacheable: true },
+            cache:            kwargs.fetch(:cache, { strategy: :default, cacheable: true }),
             fork:             kwargs[:fork],
             tokens:           tokens,
             stop:             kwargs[:stop] || { sequences: [] },

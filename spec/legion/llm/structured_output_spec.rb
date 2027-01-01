@@ -38,7 +38,7 @@ RSpec.describe Legion::LLM::Call::StructuredOutput do
       let(:response) do
         Legion::LLM::Inference::Response.build(
           request_id: 'request', conversation_id: 'thread', message: { content: '{"name":"Alice"}' },
-          routing: { provider: :vllm, instance: 'fixture', model: 'selected', tier: :direct },
+          routing: { provider: :vllm, instance: 'fixture', model: 'selected', tier: :direct, model_revision: 'sha256:abc123' },
           stop: { reason: :end_turn, sequence: 'private' }, tokens: { input: 20, output: 12, thinking_tokens: 5, total: 32, cache_read_tokens: 3 }
         )
       end
@@ -46,7 +46,7 @@ RSpec.describe Legion::LLM::Call::StructuredOutput do
       let(:metadata) do
         { request_id: 'request', conversation_id: 'thread', stop: { reason: :end_turn },
           tokens: { input: 20, output: 12, thinking: 5, total: 32, cache_read: 3 },
-          routing: { provider: :vllm, instance: 'fixture', model: 'selected' } }
+          routing: { provider: :vllm, instance: 'fixture', model: 'selected', model_revision: 'sha256:abc123' } }
       end
 
       it 'keeps the existing result shape unless the caller requests terminal metadata' do

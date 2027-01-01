@@ -90,7 +90,10 @@ RSpec.describe Legion::LLM::Inference::Executor, 'GAIA provider handoff', :ssot_
     ['Duplicate instruction.', 'Unselected instruction.', 'Wrong category.', 'private draft', 'private-fact', 'project-a'].each do |part|
       expect(text).not_to include(part)
     end
-    public_data = [response.enrichments, response.audit, response.timeline].inspect
+    material = response.audit.fetch(:effective_input).last.fetch(:material)
+    expect(Legion::JSON.dump(material)).to include('Lead with the highest risk.', 'The current task is a review.')
+    expect(Legion::JSON.dump(material)).not_to include('private draft', 'private-fact', 'Unselected instruction.')
+    public_data = [response.enrichments, response.audit.except(:effective_input), response.timeline].inspect
     ['Lead with the highest risk.', 'The current task is a review.', 'private draft', 'private-fact', 'project-a', 'advice-a'].each do |part|
       expect(public_data).not_to include(part)
     end
@@ -138,7 +141,7 @@ RSpec.describe Legion::LLM::Inference::Executor, 'GAIA provider handoff', :ssot_
       expect(request.messages.last.content).to eq(terminal[:content])
       expect(Legion::Gaia).to have_received(:observe_turn).once.with(hash_including(content: terminal[:content]))
       expect(executor.delivery_receipt.dig(:applied, :adjustment_ids)).to eq(%w[prompt preference context])
-      expect([response.enrichments, response.audit, response.timeline].inspect).not_to include('Lead with the highest risk.')
+      expect([response.enrichments, response.audit.except(:effective_input), response.timeline].inspect).not_to include('Lead with the highest risk.')
     end
 
     it 'emits a selected turn direction once, logs its actual placement and never saves it for replay' do

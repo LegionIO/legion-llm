@@ -170,22 +170,6 @@ module Legion
         temperature = kwargs.delete(:temperature)
         kwargs.delete(:urgency)
 
-        # SSOT v3 §20.1: select first, then probe the response cache by the exact
-        # Selection identity — before any callable acquisition. There is no
-        # pre-routing response cache (M2): a hit served without a Selection would
-        # outlive the lane that produced it — no inventory generation check, no
-        # metering/audit of the serving. When the SSOT inventory path is inactive
-        # the probe returns nil and the response is dispatched uncached.
-        cache_key = nil
-        ssot_cache = ssot_response_cache(message: message, model: model, provider: provider,
-                                         tier: tier, temperature: temperature, cache_opt: cache_opt,
-                                         shape: response_cache_shape(kwargs))
-        if ssot_cache
-          return ssot_cache[:response] if ssot_cache[:hit]
-
-          cache_key = ssot_cache[:key]
-        end
-
         # SSOT v3: no default provider/model and no legacy fallback. An
         # unconstrained request (no provider/model/tier pin) is a valid
         # unconstrained SSOT selection — next_lane ranks all eligible lanes.
@@ -195,13 +179,8 @@ module Legion
           intent: intent, tier: tier, provider: provider, model: model,
           escalate: escalate, max_escalations: max_escalations,
           quality_check: quality_check, caller: caller_hash,
-          temperature: temperature, **kwargs.except(:messages)
+          temperature: temperature, cache: cache_opt, **kwargs.except(:messages), &
         )
-
-        if cache_key && result.is_a?(Hash)
-          ttl = Legion::Settings[:llm][:prompt_caching][:response_cache][:ttl_seconds]
-          Cache.set(cache_key, result, ttl: ttl)
-        end
 
         log.debug("[llm][inference] chat_direct_governed.exit result_class=#{result.class}")
         result
@@ -217,19 +196,6 @@ module Legion
         temperature = kwargs.delete(:temperature)
 
         escalate = escalation_enabled? if escalate.nil?
-
-        # SSOT v3 §20.1: select first, then probe the response cache by the exact
-        # Selection identity — before any callable acquisition. There is no
-        # pre-routing response cache (M2) — see chat_direct_governed.
-        cache_key = nil
-        ssot_cache = ssot_response_cache(message: message, model: model, provider: provider,
-                                         tier: tier, temperature: temperature, cache_opt: cache_opt,
-                                         shape: response_cache_shape(kwargs))
-        if ssot_cache
-          return ssot_cache[:response] if ssot_cache[:hit]
-
-          cache_key = ssot_cache[:key]
-        end
 
         urgency = kwargs.delete(:urgency) { :normal }
         deferred = try_defer(intent: intent, urgency: urgency, model: model, provider: provider, message: message, **kwargs)
@@ -247,14 +213,9 @@ module Legion
           intent: intent, tier: tier, provider: provider, model: model,
           escalate: escalate, max_escalations: max_escalations,
           quality_check: quality_check, caller: kwargs[:caller],
-          temperature: temperature, **kwargs.except(:messages, :caller), &
+          temperature: temperature, cache: cache_opt, **kwargs.except(:messages, :caller), &
         )
         log.debug("[llm][inference] chat_direct_raw.exit result_class=#{result.class} result_nil=#{result.nil?}")
-
-        if cache_key && result.is_a?(Hash)
-          ttl = Legion::Settings[:llm][:prompt_caching][:response_cache][:ttl_seconds]
-          Cache.set(cache_key, result, ttl: ttl)
-        end
 
         result
       end
@@ -690,119 +651,6 @@ module Legion
       rescue StandardError => e
         handle_exception(e, level: :warn, operation: 'llm.inference.apply_response_guards')
         result
-      end
-
-      def cacheable?(cache_opt, temperature, message)
-        effective_temp = temperature.nil? ? Legion::Settings[:llm][:default_temperature] : temperature
-        cache_opt != false && effective_temp.to_f.zero? && message && Cache.enabled?
-      end
-
-      # SSOT v3 §20.1 operation for the chat_direct response cache probe.
-      RESPONSE_CACHE_OPERATION = :chat
-
-      # SSOT v3 §20.1: select the exact lane through a per-request RoutingSession,
-      # then probe the response cache keyed by that Selection — AFTER next_attempt
-      # returns an AttemptContext but BEFORE any callable acquisition. A cache hit
-      # therefore proves current policy/capability/context/availability eligibility
-      # and reports the exact Selection identity while avoiding provider dispatch.
-      # Returns:
-      #   { hit: true,  response: <hash>, key: <str> } on hit,
-      #   { hit: false, response: nil,   key: <str> } on miss (caller dispatches + stores),
-      #   nil when the SSOT inventory path is inactive or the request is not
-      #     cacheable (the call runs uncached — there is no pre-routing cache).
-      def ssot_response_cache(message:, model:, provider:, tier:, temperature:, cache_opt:, shape: {})
-        return nil unless cacheable?(cache_opt, temperature, message)
-
-        snapshot = Legion::Extensions::Llm::Inventory::Registry.snapshot
-        return nil unless snapshot.generation.positive?
-
-        request = ssot_cache_request(message: message, model: model, provider: provider,
-                                     tier: tier, temperature: temperature, shape: shape)
-        router = ssot_cache_router(request)
-        return nil unless router
-
-        attempt = router.next_attempt
-        return nil if attempt.is_a?(Legion::Extensions::Llm::Routing::Rejection)
-
-        key = ssot_cache_key_for(selection: attempt.selection, request: request, snapshot: snapshot)
-        cached = Cache.get(key)
-        return { hit: false, response: nil, key: key } unless cached
-
-        response = cached.dup
-        response[:meta] = (response[:meta] || {}).merge(
-          cached:   true,
-          provider: attempt.selection.provider_family,
-          model:    attempt.selection.model,
-          instance: attempt.selection.instance_id
-        )
-        log.debug "[llm][inference] action=ssot_response_cache cache=hit provider=#{attempt.selection.provider_family} model=#{attempt.selection.model}"
-        { hit: true, response: response, key: key }
-      rescue StandardError => e
-        handle_exception(e, level: :warn, handled: true, operation: 'llm.inference.ssot_response_cache')
-        nil
-      end
-
-      def ssot_cache_request(message:, model:, provider:, tier:, temperature:, shape:)
-        args = { message: message, model: model, provider: provider }
-        args[:tier] = tier if tier
-        args[:system] = shape[:system] if shape[:system]
-        args[:tools] = shape[:tools] if shape.key?(:tools)
-        args[:tool_choice] = shape[:tool_choice] if shape[:tool_choice]
-        args[:thinking] = shape[:thinking] if shape[:thinking]
-        args[:response_format] = shape[:response_format] if shape[:response_format]
-        args[:tokens] = shape[:tokens] if shape[:tokens]
-        generation = (shape[:generation] || {}).dup
-        generation[:temperature] = temperature unless temperature.nil?
-        args[:generation] = generation unless generation.empty?
-        Inference::Request.from_chat_args(**args)
-      end
-
-      # Build the cache-probe Router through the same owner as execution.
-      # Body-model metadata remains untrusted; explicit routing pins are already
-      # captured by the request's trusted constraints.
-      def ssot_cache_router(request)
-        Legion::LLM::Router.new(
-          request: request, operation: RESPONSE_CACHE_OPERATION, body_model: request.metadata[:client_model]
-        )
-      rescue StandardError => e
-        handle_exception(e, level: :warn, handled: true, operation: 'llm.inference.ssot_cache_router')
-        nil
-      end
-
-      def ssot_cache_key_for(selection:, request:, snapshot:)
-        lane = snapshot.lane(lane_id: selection.lane_id)
-        revision_evidence = lane&.model_revision_evidence
-        revision = if revision_evidence.respond_to?(:known?) && revision_evidence.known?
-                     revision_evidence.value.to_s
-                   else
-                     "instance:#{selection.instance_id}"
-                   end
-        Cache.selection_key(
-          provider_family:   selection.provider_family,
-          model:             selection.model,
-          revision:          revision,
-          operation:         selection.operation,
-          system:            request.system,
-          messages:          request.messages,
-          tools:             request.tools,
-          tool_choice:       request.tool_choice,
-          thinking:          request.thinking,
-          response_format:   request.response_format,
-          max_output_tokens: (request.tokens.is_a?(Hash) ? request.tokens[:max] : nil),
-          generation:        request.generation
-        )
-      end
-
-      def response_cache_shape(kwargs)
-        {
-          system:          kwargs[:system],
-          tools:           kwargs[:tools],
-          tool_choice:     kwargs[:tool_choice],
-          thinking:        kwargs[:thinking],
-          response_format: kwargs[:response_format],
-          tokens:          kwargs[:tokens],
-          generation:      kwargs[:generation]
-        }
       end
 
       def escalation_enabled?

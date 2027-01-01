@@ -50,7 +50,7 @@ module Legion
               metadata: {
                 request_id: result.request_id, conversation_id: result.conversation_id,
                 output_limit: limit&.dig(:data)&.slice(:requested_max_tokens, :effective_max_tokens),
-                stop: result.stop.slice(:reason), tokens: usage, routing: result.routing.slice(:provider, :instance, :model)
+                stop: result.stop.slice(:reason), tokens: usage, routing: result.routing.slice(:provider, :instance, :model, :model_revision)
               }.compact
             }
           end

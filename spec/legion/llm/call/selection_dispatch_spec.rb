@@ -293,4 +293,23 @@ RSpec.describe Legion::LLM::Call::SelectionDispatch, :ssot_v3 do
     )
     expect(handle.reference_count).to eq(0)
   end
+
+  [nil, 'revision-1'].each do |revision|
+    it "retains #{revision || 'unknown'} evidence from the exact leased publication across replacement" do
+      activate(provider_family: 'test', instance_id: 'primary',
+               drafts: [offering_draft(model: 'reader', model_revision: revision)])
+      snap = snapshot
+      selection = selection_for(snapshot: snap, provider_family: 'test', instance_id: 'primary', model: 'reader')
+      attempt = Legion::LLM::Inference::AttemptContext.build(selection: selection, snapshot: snap, attempt_number: 1)
+      lease = Legion::Extensions::Llm::Inventory::Registry.acquire(callable_handle: selection.callable_handle)
+      activate(provider_family: 'test', instance_id: 'primary',
+               drafts: [offering_draft(model: 'reader', model_revision: 'revision-2')])
+      result = described_class.call(attempt_context: attempt, arguments: { messages: [] }, dispatch_lease: lease)
+      expect(result).to be_success
+      expect(result.model_revision).to eq(revision)
+      expect(lease).not_to be_released
+    ensure
+      lease&.release
+    end
+  end
 end

@@ -65,8 +65,8 @@ RSpec.describe Legion::LLM::Cache do
   end
 
   describe 'RESPONSE_CACHE_SCHEMA_VERSION' do
-    it 'is set to 2' do
-      expect(described_class::RESPONSE_CACHE_SCHEMA_VERSION).to eq(2)
+    it 'is set to 3' do
+      expect(described_class::RESPONSE_CACHE_SCHEMA_VERSION).to eq(3)
     end
 
     it 'includes the schema version in deterministic keys' do
@@ -76,7 +76,7 @@ RSpec.describe Legion::LLM::Cache do
       }
       key_v2 = described_class.selection_key(**base)
 
-      stub_const('Legion::LLM::Cache::RESPONSE_CACHE_SCHEMA_VERSION', 3)
+      stub_const('Legion::LLM::Cache::RESPONSE_CACHE_SCHEMA_VERSION', 2)
 
       key_v3 = described_class.selection_key(**base)
       expect(key_v3).not_to eq(key_v2)

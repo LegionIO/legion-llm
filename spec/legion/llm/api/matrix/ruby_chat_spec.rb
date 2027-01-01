@@ -2,7 +2,6 @@
 
 require_relative 'matrix_helper'
 require 'legion/llm/helper'
-require 'legion/extensions/llm/openai/translator'
 require 'legion/extensions/llm/vllm/translator'
 
 RSpec.describe 'Ruby chat through the canonical router' do
@@ -176,7 +175,7 @@ RSpec.describe 'Ruby chat through the canonical router' do
           request = canonical::Request.build(messages: call.fetch(:messages), params: call.fetch(:params), stream: stream,
                                              metadata: { model: 'fast-model' })
           expect(request.params.response_format).to eq(expected)
-          expect(Legion::Extensions::Llm::Openai::Translator.new.render_request(request)[:response_format]).to eq(expected)
+          expect(MatrixHelper.openai_payload(request: request)[:response_format]).to eq(expected)
           expect(Legion::Extensions::Llm::Vllm::Translator.new.render_request(request)[:response_format]).to eq(expected)
         end
       end

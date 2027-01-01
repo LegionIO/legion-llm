@@ -510,6 +510,16 @@ Configure daemon routing under `llm.daemon`:
 }
 ```
 
+Answer caching runs after the executing Router attempt projects its Canonical input.
+Only complete synchronous text responses without tools are eligible, at temperature zero
+with caching enabled. The key includes that lane's provider, model, authoritative
+revision (or exact instance when unknown), and projected inputs. Replay retains
+producer usage separately and records no new callable invocation. Response audit
+`effective_input` exposes per-attempt material, field byte digests and observed
+callable outcomes. Transport submission and provider consumption remain unknown
+unless established by the executing transport. `execution_policy` reports the
+resolved Router attempt limit separately from physical submissions.
+
 Large async responses that overflow the cache spool to disk under
 `llm.prompt_caching.response_cache.spool_dir` (default:
 `~/.legionio/data/spool/llm_responses`).

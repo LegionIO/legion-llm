@@ -216,13 +216,16 @@ module Legion
 
         def call
           previous = set_log_context
+          start_inference_lifecycle
           log.debug "[llm][executor] action=call request_id=#{@request.id} profile=#{@profile}"
           execute_steps
           build_response
         rescue StandardError, NotImplementedError => e
+          @lifecycle_error = e
           account_failed_execution(error: e)
           raise
         ensure
+          finish_inference_lifecycle
           restore_log_context(previous: previous)
         end
 
@@ -241,14 +244,17 @@ module Legion
         # the executor and reused by the subsequent call_stream.
         def stream_preflight!
           previous = set_log_context
+          start_inference_lifecycle
           log.debug "[llm][executor] action=stream_preflight request_id=#{@request.id} profile=#{@profile}"
           execute_pre_provider_steps
           @pre_provider_steps_done = true
           ssot_v3_stream_preflight
         rescue StandardError, NotImplementedError => e
+          @lifecycle_error = e
           account_failed_execution(error: e)
           raise
         ensure
+          finish_inference_lifecycle if @lifecycle_error
           restore_log_context(previous: previous)
         end
 
@@ -257,17 +263,20 @@ module Legion
           return call unless block
 
           previous = set_log_context
+          start_inference_lifecycle
           log.debug "[llm][executor] action=call_stream request_id=#{@request.id} profile=#{@profile}"
           execute_pre_provider_steps unless @pre_provider_steps_done
           step_provider_call_stream(&block)
           execute_post_provider_steps
           build_response
         rescue StandardError, NotImplementedError => e
+          @lifecycle_error = e
           account_failed_execution(error: e)
           raise
         ensure
           release_preflight_lease
           @stream_observer = nil
+          finish_inference_lifecycle
           restore_log_context(previous: previous)
         end
 
@@ -292,6 +301,7 @@ module Legion
         def call_responses(stream: false, stream_observer: nil, **, &block)
           @stream_observer = stream_observer
           previous = set_log_context
+          start_inference_lifecycle
           log.debug "[llm][executor] action=call_responses->canonical request_id=#{@request.id} profile=#{@profile} stream=#{stream}"
 
           execute_pre_provider_steps unless @pre_provider_steps_done
@@ -303,11 +313,13 @@ module Legion
           execute_post_provider_steps
           build_response
         rescue StandardError, NotImplementedError => e
+          @lifecycle_error = e
           account_failed_execution(error: e)
           raise
         ensure
           release_preflight_lease
           @stream_observer = nil
+          finish_inference_lifecycle
           restore_log_context(previous: previous)
         end
 
@@ -1228,7 +1240,7 @@ module Legion
             input_tokens:       input_tokens,
             output_tokens:      output_tokens,
             thinking_tokens:    provider_thinking_tokens_for_accounting,
-            reported_usage:     accounting&.fetch(:tokens),
+            reported_usage:     @answer_cache_producer ? {} : accounting&.fetch(:tokens),
             latency_ms:         latency_ms,
             wall_clock_ms:      wall_clock_ms,
             cost_usd:           cost_usd,
@@ -1247,6 +1259,11 @@ module Legion
             context_accounting: finalize_context_accounting.merge(accounting ? accounting[:context] : {}),
             **routing, **outcome
           )
+          if @answer_cache_producer
+            event[:cache_hit] = true
+            event[:provider_submitted] = @submitted_attempts.to_i.positive?
+            event[:cost_usd] = 0 unless event[:provider_submitted]
+          end
           event.merge!(Legion::LLM::Inference::AuditPublisher.execution_references(request: @request, execution_id: @execution_request_id))
           @meter_publication_started = true
           Steps::Metering.publish_or_spool(event)
@@ -1595,7 +1612,7 @@ module Legion
           # Records what signals (GAIA hints, role mappings, etc) were actually applied to the final route.
           emit_final_delivery_attribution
 
-          audit = @audit.merge(context_accounting: finalize_context_accounting)
+          audit = @audit.merge(context_accounting: finalize_context_accounting).merge(execution_observations)
           # The public token envelope supplies zero defaults. Structured callers
           # need to distinguish an omitted counter from a provider reporting zero.
           if @submission_lanes && @request.response_format.is_a?(Hash) && @request.response_format[:type] == :json_schema
@@ -1661,6 +1678,11 @@ module Legion
           }.compact
           routing[:offering_id] = @resolved_offering_id if @resolved_offering_id
           routing[:offering_metadata] = @resolved_offering_metadata if @resolved_offering_metadata&.any?
+
+          if @raw_response.is_a?(Legion::Extensions::Llm::Canonical::Response)
+            revision = @raw_response.routing[:model_revision]
+            routing[:model_revision] = revision.strip if revision.is_a?(String) && !revision.strip.empty?
+          end
 
           routing_audit = @audit[:'routing:provider_selection']
           if routing_audit.is_a?(Hash) && routing_audit[:data].is_a?(Hash)
@@ -1744,6 +1766,8 @@ module Legion
         end
 
         def build_response_cache
+          return { hit: true, replay: true, producer: @answer_cache_producer } if @answer_cache_producer
+
           return {} unless @extracted_tokens
 
           cache_read  = @extracted_tokens.respond_to?(:cache_read_tokens) ? @extracted_tokens.cache_read_tokens.to_i : 0

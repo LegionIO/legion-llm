@@ -10,7 +10,7 @@ module Legion
       extend Legion::Logging::Helper
       extend ::Legion::Cache::Helper
 
-      RESPONSE_CACHE_SCHEMA_VERSION = 2
+      RESPONSE_CACHE_SCHEMA_VERSION = 3
 
       module_function
 

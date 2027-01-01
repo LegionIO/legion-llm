@@ -1,5 +1,13 @@
 # Legion LLM Changelog
 
+## [0.16.113] - 2027-01-01
+
+### Fixed
+- Bind answer caching and final Canonical input evidence to the executing Router attempt. Keep replay provenance separate from current execution accounting.
+- Preserve authoritative revision evidence across provider families and remove unscoped service calibration reads.
+- Record request-local inference lifecycle outcomes without treating preflight or replay as provider submission.
+- Exercise the provider payload renderer and the isolated Apollo connection in the integration suite across supported gem versions.
+
 ## [0.16.111] - 2026-12-27
 
 ### Fixed

@@ -21,7 +21,7 @@ module Legion
           provider_instance reply_to request_id routing_key signed_token timeout timeout_seconds
           trace_context ttl
         ].freeze
-        LEGACY_FIELDS = %i[schema_version request_type fleet_correlation_id].freeze
+        LEGACY_FIELDS = %i[schema_version request_type fleet_correlation_id submit_once].freeze
 
         module_function
 

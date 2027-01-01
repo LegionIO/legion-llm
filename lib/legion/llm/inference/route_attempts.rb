@@ -3,6 +3,8 @@
 require 'legion/extensions/llm/fleet/protocol'
 require 'legion/extensions/llm/taxonomies'
 require 'legion/logging/helper'
+require 'digest'
+require 'legion/llm/cache'
 
 module Legion
   module LLM
@@ -35,11 +37,76 @@ module Legion
 
         private
 
+        def execution_observations
+          result = {}
+          result[:effective_input] = @effective_inputs.dup.freeze if @effective_inputs
+          result[:cache_producer] = @answer_cache_producer if @answer_cache_producer
+          if @router
+            trusted = @request.trusted_constraints
+            result[:execution_policy] = {
+              maximum_router_attempts: @router.maximum_attempts,
+              trusted_constraints: {
+                provider: trusted.provider, instance_id: trusted.instance_id, model: trusted.model,
+                tier: trusted.tier, maximum_attempts: trusted.maximum_attempts
+              }.freeze,
+              callable_invocations: @callable_invocations.to_i, physical_submissions: nil
+            }.freeze
+          end
+          result
+        end
+
+        def start_inference_lifecycle
+          return if @lifecycle_started
+
+          @lifecycle_started = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC)
+          log.unknown { "[llm][inference] action=start #{Legion::JSON.dump(inference_lifecycle_context)}" }
+        end
+
+        def finish_inference_lifecycle
+          return if !@lifecycle_started || @lifecycle_finished
+
+          @lifecycle_finished = true
+          outcome = if @lifecycle_error
+                      @submitted_attempts.to_i.positive? ? :uncertain : :unsubmitted_error
+                    elsif @answer_cache_producer
+                      :cache_replay
+                    elsif @raw_response.is_a?(Legion::Extensions::Llm::Canonical::Response)
+                      @raw_response.stop_reason || :unknown
+                    else
+                      @submitted_attempts.to_i.positive? ? :uncertain : :unsubmitted
+                    end
+          elapsed = ((::Process.clock_gettime(::Process::CLOCK_MONOTONIC) - @lifecycle_started) * 1000).round(3)
+          log.unknown do
+            "[llm][inference] action=complete #{Legion::JSON.dump(inference_lifecycle_context.merge(
+                                                                    outcome: outcome, error: @lifecycle_error&.class&.name, elapsed_ms: elapsed,
+                                                                    callable_invocations: @callable_invocations.to_i, physical_submissions: nil,
+                                                                    usage_by_submission: @usage_by_submission, stop: @raw_response&.stop_reason
+                                                                  ))}"
+          end
+        end
+
+        def inference_lifecycle_context
+          attempt = @current_attempt_context if @current_attempt_context.is_a?(Legion::LLM::Inference::AttemptContext)
+          caller = @request.caller
+          Legion::LLM::Inference::AuditPublisher.execution_references(request: @request, execution_id: @execution_request_id).merge(
+            request_id: @request.id, conversation_id: @request.conversation_id, exchange_id: @execution_request_id || @exchange_id,
+            caller: caller.is_a?(Hash) ? caller.slice(:source, :origin, :path, :role) : caller,
+            operation: attempt&.selection&.operation || @router&.operation || (@request.stream ? :stream_chat : :chat),
+            provider: @resolved_provider, instance: @resolved_instance, model: @resolved_model,
+            attempt: attempt&.attempt_number || @effective_inputs&.last&.dig(:attempt), timestamps: @timestamps,
+            references: @request.extra.slice(:task_id, :parent_id, :master_id, :chain_id, :relationship_id).merge(
+              @request.metadata.slice(:task_id, :parent_id, :master_id, :chain_id, :relationship_id)
+            )
+          )
+        end
+
         def fleet_dispatch?
           @resolved_tier == :fleet && Legion::Settings[:llm][:fleet][:dispatch][:enabled] != false
         end
 
         def dispatch_provider_request(capability:, operation:, messages:, stream_block: nil)
+          @effective_input_index = nil
+          @effective_input_submitted = false
           raw_options = native_dispatch_options
           if stream_block && @stream_observer
             declared = raw_options.fetch(:tools, {}).values.select { |definition| client_passthrough_source?(definition.source) }
@@ -54,6 +121,12 @@ module Legion
                                                 else
                                                   [messages, raw_options]
                                                 end
+          capture_effective_input(messages: dispatch_messages, options: dispatch_options) if @request && @current_attempt_context
+          cache_key = ssot_cache_key_for(messages: dispatch_messages, options: dispatch_options) if @request && !stream_block
+          if cache_key && (cached = ssot_response_cache(key: cache_key))
+            finish_effective_input(outcome: :cache_replay)
+            return cached
+          end
           stream_block = observe_stream_usage(consumer: stream_block) if stream_block
           if fleet_dispatch?
             fleet_operation = ssot_v3_fleet_operation(operation)
@@ -75,7 +148,127 @@ module Legion
             @submitted_text_tokens = ContextAccounting.estimate_message_tokens(dispatch_messages) +
                                      ContextAccounting.estimate_text_tokens(dispatch_options[:system])
             remember_usage(usage: response.usage) if response.is_a?(Legion::Extensions::Llm::Canonical::Response)
+            finish_effective_input(outcome: fleet_dispatch? ? :origin_completed_worker_input_unknown : :callable_completed)
+            if cache_key && cacheable_answer?(response: response)
+              selection = @current_attempt_context.selection
+              producer = response.with(routing: {
+                provider: selection.provider_family, instance: selection.instance_id, model: selection.model,
+                model_revision: effective_model_revision
+              }.compact)
+              Legion::LLM::Cache.set(cache_key, producer.to_h)
+            end
           end
+        rescue StandardError, NotImplementedError
+          finish_effective_input(outcome: @effective_input_submitted ? :uncertain : :unsubmitted)
+          raise
+        end
+
+        # Cache identity comes only from the attempt already admitted by this Router.
+        def ssot_cache_key_for(messages:, options:)
+          return unless @current_attempt_context && !fleet_dispatch? && @current_attempt_context.selection.operation == :chat
+          return if @request.stream || options[:schema] || @native_tool_loop_round.to_i.positive?
+
+          choice = @request.cache
+          return if choice == false || (choice.is_a?(Hash) && choice[:cacheable] == false)
+          return unless Legion::LLM::Cache.enabled? && !messages.empty? && options.fetch(:tools, {}).empty?
+          return if messages.any? { |row| row.role == :tool || row.tool_calls&.any? }
+          return unless @request.response_format.is_a?(Hash) && @request.response_format[:type].to_s == 'text'
+          return if messages.any? { |row| Array(row.content).any? { |block| block.is_a?(Legion::Extensions::Llm::Canonical::ContentBlock) && (block.tool_use? || block.tool_result?) } }
+
+          params = options[:params].to_h
+          temperature = options[:temperature] || params[:temperature] || Legion::Settings[:llm][:default_temperature]
+          return unless temperature.to_f.zero?
+
+          selection = @current_attempt_context.selection
+          revision = effective_model_revision
+          revision = revision ? "revision:#{revision}" : "instance:#{selection.instance_id}"
+          Legion::LLM::Cache.selection_key(
+            provider_family: selection.provider_family, model: selection.model, revision: revision,
+            operation: selection.operation, system: nil, messages: messages.map { |row| row.to_h.slice(:role, :content, :name, :tool_calls, :tool_call_id, :cache_control, :metadata) },
+            tools: nil, generation: options, response_format: @request.response_format
+          )
+        end
+
+        def cacheable_answer?(response:)
+          return false unless response.is_a?(Legion::Extensions::Llm::Canonical::Response)
+          return false unless %i[end_turn stop_sequence].include?(response.stop_reason) && response.tool_calls.empty?
+          return false unless response.text.is_a?(String) && !response.text.empty?
+
+          response.metadata.none? { |key, value| value && %w[partial error cancelled refusal fallback cache_hit cached_response].include?(key.to_s) }
+        end
+
+        def ssot_response_cache(key:)
+          stored = Legion::LLM::Cache.get(key)
+          return unless stored.is_a?(Hash)
+
+          producer = Legion::Extensions::Llm::Canonical::Response.from_hash(stored)
+          return unless cacheable_answer?(response: producer)
+
+          @answer_cache_producer = { routing: producer.routing, usage: producer.usage&.to_h, effective_input: :unknown }
+          # Keep the producer's usage as provenance, never fresh measured usage.
+          producer.with(usage: nil, metadata: { cache_hit: true })
+        rescue ArgumentError, TypeError, KeyError => e
+          handle_exception(e, level: :warn, operation: 'llm.cache.rehydrate')
+          nil
+        end
+
+        def effective_model_revision
+          return unless @current_attempt_context
+
+          evidence = @current_attempt_context.lane.model_revision_evidence
+          revision = evidence.value.strip if evidence.known? && evidence.value.is_a?(String)
+          revision unless revision.nil? || revision.empty?
+        end
+
+        def capture_effective_input(messages:, options:)
+          @effective_inputs ||= []
+          attempt = @current_attempt_context
+          selection = attempt.selection
+          payload = Legion::JSON.dump({ messages: messages.map(&:to_h), options: options })
+          material = Legion::JSON.load(payload)
+          fields = []
+          effective_text_fields(value: material, path: [], fields: fields)
+          observation = {
+            request_id: @request.id, execution_id: @execution_request_id || @request.id,
+            attempt: attempt&.attempt_number, tool_round: @native_tool_loop_round.to_i,
+            operation: selection.operation, lane_id: selection.lane_id, instance: selection.instance_id, model: selection.model,
+            provider: selection.provider_family, inventory_generation: attempt&.inventory_generation,
+            model_revision: effective_model_revision,
+            serialization: 'legion-json-v1', sha256: Digest::SHA256.hexdigest(payload),
+            material: material, text_fields: fields, outcome: :unsubmitted,
+            transport_submission: :unknown, provider_consumption: :unknown
+          }.compact
+          @effective_inputs << freeze_effective_input(value: observation)
+          @effective_input_index = @effective_inputs.length - 1
+        end
+
+        def effective_text_fields(value:, path:, fields:)
+          case value
+          when Hash
+            value.each { |key, child| effective_text_fields(value: child, path: path + [key], fields: fields) }
+          when Array
+            value.each_with_index { |child, index| effective_text_fields(value: child, path: path + [index], fields: fields) }
+          when String
+            fields << { path: path, bytes: value.bytesize, sha256: Digest::SHA256.hexdigest(value), encoding: value.encoding.name }
+          end
+        end
+
+        def freeze_effective_input(value:)
+          case value
+          when Hash then value.each do |key, child|
+            key.freeze
+            freeze_effective_input(value: child)
+          end
+          when Array then value.each { |child| freeze_effective_input(value: child) }
+          end
+          value.freeze
+        end
+
+        def finish_effective_input(outcome:)
+          return unless @effective_inputs && @effective_input_index
+
+          current = @effective_inputs[@effective_input_index]
+          @effective_inputs[@effective_input_index] = current.merge(outcome: outcome).freeze
         end
 
         # REMOVED: dispatch_responses_request
@@ -120,6 +313,9 @@ module Legion
         end
 
         def mark_submission!
+          @callable_invocations = @callable_invocations.to_i + 1 unless fleet_dispatch?
+          @effective_input_submitted = true
+          finish_effective_input(outcome: fleet_dispatch? ? :origin_dispatch : :callable_invoked)
           @submitted_attempts = @submitted_attempts.to_i + 1
           # A retry can move the request to another instance or model.
           # Record the lane at submission even if it never reports usage.
@@ -291,7 +487,10 @@ module Legion
             # lex-llm Message for sync/stream chat), so normalize it here —
             # the native tool loop and response translation are written
             # against Canonical::Response.
-            return Legion::LLM::Call::Dispatch.normalize_response(sd_result.value)
+            response = Legion::LLM::Call::Dispatch.normalize_response(sd_result.value)
+            routing = response.routing.except(:model_revision, 'model_revision')
+            routing[:model_revision] = sd_result.model_revision if sd_result.model_revision
+            return response.with(routing: routing)
           end
 
           record_route_attempt(
@@ -328,6 +527,10 @@ module Legion
           selected_lane = fleet_selected_lane(operation)
           log.info "[llm][route_attempts] action=fleet_dispatch provider=#{@resolved_provider} model=#{@resolved_model} lane=#{selected_lane} operation=#{operation}"
           payload = fleet_dispatch_request(messages, idempotency_key, dispatch_options: dispatch_options)
+          if @effective_input_index
+            current = @effective_inputs.fetch(@effective_input_index)
+            @effective_inputs[@effective_input_index] = current.merge(idempotency_key: idempotency_key.dup.freeze, worker_input: :unknown).freeze
+          end
           mark_submission!
           result = Fleet::Dispatcher.dispatch(
             operation:       operation,

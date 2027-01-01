@@ -157,26 +157,16 @@ RSpec.describe Legion::LLM::Inference::Steps::GaiaAdvisory do
       Legion::Settings[:llm][:gaia][:advisory_enabled] = true
     end
 
-    context 'when calibration weights exist in Apollo Local' do
-      before do
+    [false, true].each do |reverse|
+      it "does not query either partner's calibration, reverse=#{reverse}" do
+        entries = [{ content: '{"weights":{"tone_adjustment":0.3}}' }, { content: '{"weights":{"tone_adjustment":0.8}}' }]
         apollo_local = double('Apollo::Local', started?: true)
-        allow(apollo_local).to receive(:query).and_return({
-                                                            success: true,
-                                                            results: [{
-                                                              content: '{"weights":{"tone_adjustment":0.3,"verbosity_adjustment":0.8}}'
-                                                            }]
-                                                          })
+        allow(apollo_local).to receive(:query).and_return(success: true, results: reverse ? entries.reverse : entries)
         stub_const('Legion::Apollo::Local', apollo_local)
-      end
-
-      it 'includes calibration_weights in advisory enrichment' do
         step = klass.new(request)
         step.step_gaia_advisory
-
-        advisory_data = step.enrichments['gaia:advisory'][:data]
-        expect(advisory_data[:calibration_weights]).to eq(
-          tone_adjustment: 0.3, verbosity_adjustment: 0.8
-        )
+        expect(apollo_local).not_to have_received(:query)
+        expect(step.enrichments['gaia:advisory'][:data]).not_to have_key(:calibration_weights)
       end
     end
 

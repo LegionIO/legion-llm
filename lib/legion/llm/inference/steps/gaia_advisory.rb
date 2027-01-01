@@ -67,11 +67,7 @@ module Legion
             # The audit and response receive operational hints only. Human guidance
             # comes from the scoped GAIA projection, never a second Apollo lookup.
             advisory = public_advisory(advisory: advisory)
-            unless @human_identity
-              enrich_advisory_with_partner_context(advisory)
-              calibration_weights = fetch_calibration_weights
-              advisory[:calibration_weights] = calibration_weights if calibration_weights
-            end
+            enrich_advisory_with_partner_context(advisory) unless @human_identity
 
             @enrichments['gaia:advisory'] = {
               content:   advisory_summary(advisory),
@@ -516,29 +512,6 @@ module Legion
             else
               :infrequent
             end
-          end
-
-          def fetch_calibration_weights
-            unless apollo_local_available?
-              log_step_debug(:gaia_advisory, :calibration_skipped, reason: :apollo_unavailable)
-              return nil
-            end
-
-            result = ::Legion::Apollo::Local.query(
-              text: 'bond calibration weights',
-              tags: %w[bond calibration weights]
-            )
-            unless result[:success] && result[:results]&.any?
-              log_step_debug(:gaia_advisory, :calibration_skipped, reason: :no_results)
-              return nil
-            end
-
-            raw = Legion::JSON.load(result[:results].first[:content])
-            log_step_debug(:gaia_advisory, :calibration_loaded)
-            raw[:weights]
-          rescue StandardError => e
-            handle_exception(e, level: :warn, operation: 'llm.pipeline.steps.gaia_advisory.fetch_partner_weights')
-            nil
           end
 
           def classify_advisory_types(advisory)
