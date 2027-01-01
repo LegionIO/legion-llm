@@ -13,6 +13,14 @@ module Legion
           module Conversations
             extend Legion::Logging::Helper
 
+            def self.update_metadata(history_key:, body:, **)
+              changes = body[:metadata] || {}
+              previous = Legion::LLM::Inference::Conversation.read_metadata(history_key) || {}
+              title = changes.fetch(:title, previous[:title])
+              model = changes.fetch(:model) { body.fetch(:model, previous[:model]) }
+              Legion::LLM::Inference::Conversation.store_metadata(history_key, title: title, model: model)
+            end
+
             def self.registered(app)
               log.debug('[llm][api][namespaces][openai][conversations] registering routes')
 
@@ -20,13 +28,14 @@ module Legion
                 require_llm!
                 body = parse_request_body
                 conv_id = "conv_#{SecureRandom.hex(16)}"
+                history_key = Legion::LLM::Inference::Conversation.history_key(conversation_id: conv_id, requested_by: identity_caller_hash(env)[:requested_by])
 
                 model = body[:model].to_s
                 title = body.dig(:metadata, :title)
                 meta  = body[:metadata] || {}
 
-                Inference::Conversation.create_conversation(conv_id)
-                Inference::Conversation.store_metadata(conv_id, title: title, model: model.empty? ? nil : model)
+                Legion::LLM::Inference::Conversation.create_conversation(history_key)
+                Legion::LLM::Inference::Conversation.store_metadata(history_key, title: title, model: model.empty? ? nil : model)
 
                 log.debug("[llm][api][openai][conversations] action=create conv_id=#{conv_id} model=#{model}")
 
@@ -47,23 +56,17 @@ module Legion
               app.get '/v1/conversations/:id' do
                 require_llm!
                 conv_id = params[:id]
+                history_key = Legion::LLM::Inference::Conversation.history_key(conversation_id: conv_id, requested_by: identity_caller_hash(env)[:requested_by])
 
-                unless Inference::Conversation.conversation_exists?(conv_id)
+                unless Legion::LLM::Inference::Conversation.conversation_exists?(history_key)
                   halt 404, { 'Content-Type' => 'application/json' },
                        Legion::JSON.dump({ error: { message: "Conversation '#{conv_id}' not found.",
                                                     type: 'invalid_request_error', code: 'conversation_not_found' } })
                 end
 
-                meta = Inference::Conversation.read_metadata(conv_id) || {}
+                meta = Legion::LLM::Inference::Conversation.read_metadata(history_key) || {}
 
-                # Tombstone check — conversation was deleted via DELETE /:id
-                if meta[:title] == '__deleted__'
-                  halt 404, { 'Content-Type' => 'application/json' },
-                       Legion::JSON.dump({ error: { message: "Conversation '#{conv_id}' not found.",
-                                                    type: 'invalid_request_error', code: 'conversation_not_found' } })
-                end
-
-                msg_count = Inference::Conversation.messages(conv_id).size
+                msg_count = Legion::LLM::Inference::Conversation.messages(history_key, visible_only: true).size
 
                 log.debug("[llm][api][openai][conversations] action=get conv_id=#{conv_id} messages=#{msg_count}")
 
@@ -85,19 +88,17 @@ module Legion
               app.post '/v1/conversations/:id' do
                 require_llm!
                 conv_id = params[:id]
-                body    = parse_request_body
+                history_key = Legion::LLM::Inference::Conversation.history_key(conversation_id: conv_id, requested_by: identity_caller_hash(env)[:requested_by])
+                body = parse_request_body
 
-                unless Inference::Conversation.conversation_exists?(conv_id)
+                unless Legion::LLM::Inference::Conversation.conversation_exists?(history_key)
                   halt 404, { 'Content-Type' => 'application/json' },
                        Legion::JSON.dump({ error: { message: "Conversation '#{conv_id}' not found.",
                                                     type: 'invalid_request_error', code: 'conversation_not_found' } })
                 end
 
-                new_meta = body[:metadata] || {}
-                title    = new_meta[:title]
-                model    = new_meta[:model] || body[:model]
-
-                Inference::Conversation.store_metadata(conv_id, title: title, model: model)
+                saved = Legion::LLM::API::Namespaces::OpenAI::Conversations.update_metadata(history_key: history_key, body: body)
+                halt 404, openai_error('Conversation not found.', type: 'invalid_request_error', code: 'conversation_not_found', status_code: 404) unless saved
                 log.debug("[llm][api][openai][conversations] action=update conv_id=#{conv_id}")
 
                 content_type :json
@@ -106,7 +107,7 @@ module Legion
                   {
                     id:       conv_id,
                     object:   'conversation',
-                    metadata: new_meta
+                    metadata: body[:metadata] || {}
                   }
                 )
               rescue StandardError => e
@@ -117,16 +118,14 @@ module Legion
               app.delete '/v1/conversations/:id' do
                 require_llm!
                 conv_id = params[:id]
+                history_key = Legion::LLM::Inference::Conversation.history_key(conversation_id: conv_id, requested_by: identity_caller_hash(env)[:requested_by])
 
-                unless Inference::Conversation.conversation_exists?(conv_id)
+                unless Legion::LLM::Inference::Conversation.tombstone_conversation(conversation_id: history_key)
                   halt 404, { 'Content-Type' => 'application/json' },
                        Legion::JSON.dump({ error: { message: "Conversation '#{conv_id}' not found.",
                                                     type: 'invalid_request_error', code: 'conversation_not_found' } })
                 end
 
-                # Tombstone strategy: mark this specific conversation as deleted.
-                # GET /:id checks for tombstone and treats it as gone.
-                Inference::Conversation.store_metadata(conv_id, title: '__deleted__')
                 log.debug("[llm][api][openai][conversations] action=delete conv_id=#{conv_id}")
 
                 content_type :json

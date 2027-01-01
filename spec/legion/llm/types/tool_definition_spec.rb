@@ -4,6 +4,18 @@ require 'spec_helper'
 
 RSpec.describe Legion::LLM::Types::ToolDefinition do
   describe '.build' do
+    it 'preserves valid names and distinguishes long names independent of registration order' do
+      prefix = 'z' * Legion::LLM::Types::TOOL_NAME_MAX_LENGTH
+      names = [prefix, "#{prefix}_alpha", "#{prefix}_beta", 'Read_Unit-3']
+      projected = names.map { |name| described_class.build(name: name).name }
+      expect(projected.first).to eq(prefix)
+      expect(projected.last).to eq('Read_Unit-3')
+      expect(projected.uniq.size).to eq(names.size)
+      expect(projected).to all(match(/\A[a-zA-Z0-9_-]{1,64}\z/))
+      expect(names.reverse.map { |name| described_class.build(name: name).name }).to eq(projected.reverse)
+      expect(projected.map { |name| described_class.sanitize_tool_name(name) }).to eq(projected)
+    end
+
     it 'creates a definition with name, description, parameters, and source' do
       td = described_class.build(name: 'test_tool', description: 'A test', parameters: { type: 'object' })
       expect(td.name).to eq('test_tool')

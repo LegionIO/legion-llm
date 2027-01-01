@@ -19,10 +19,10 @@ module Legion
         # Immutable dispatch result. `value` holds the provider return separately
         # from the normalized `outcome`; the outcome never embeds the body.
         class Result
-          attr_reader :value, :outcome
+          attr_reader :value, :outcome, :model_revision
 
-          def self.success(value:)
-            new(value:   value,
+          def self.success(value:, model_revision: nil)
+            new(value: value, model_revision: model_revision,
                 outcome: Legion::Extensions::Llm::Routing::ProviderOutcome.new(
                   kind: :success, reason: 'provider call completed'
                 ))
@@ -34,7 +34,8 @@ module Legion
             new(value: nil, outcome: outcome)
           end
 
-          def initialize(value:, outcome:)
+          def initialize(value:, outcome:, model_revision: nil)
+            @model_revision = model_revision
             @value = value
             @outcome = outcome
             freeze
@@ -48,7 +49,7 @@ module Legion
         # Argument validation and protected-key extraction (programming errors)
         # happen BEFORE handle acquisition and the provider-error rescue, so an
         # ArgumentError never becomes a normalized provider failure.
-        def self.call(attempt_context:, arguments:, dispatch_lease: nil, &block)
+        def self.call(attempt_context:, arguments:, dispatch_lease: nil, on_submit: nil, **, &block)
           raise ArgumentError, 'arguments must be a Hash' unless arguments.is_a?(Hash)
 
           selection = attempt_context.selection
@@ -75,10 +76,12 @@ module Legion
           callable = lease.callable
 
           begin
+            model_revision = selected_model_revision(attempt_context: attempt_context)
+            on_submit&.call
             value = invocation.call(callable)
             raise consumer_error if consumer_error
 
-            Result.success(value: value)
+            Result.success(value: value, model_revision: model_revision)
           rescue StandardError => e
             log.warn("[llm][selection_dispatch] action=dispatch_failed class=#{e.class.name} " \
                      "message=#{e.message.to_s[0, Legion::Settings[:llm][:logging][:dispatch_preview_chars]]}")
@@ -90,6 +93,16 @@ module Legion
             lease.release if owned_lease && !lease.released?
           end
         end
+
+        # Only the exact selected publication can attest to a serving revision.
+        def self.selected_model_revision(attempt_context:)
+          evidence = attempt_context.lane.model_revision_evidence
+          return unless evidence.known? && evidence.value.is_a?(String)
+
+          revision = evidence.value.strip
+          revision.freeze unless revision.empty?
+        end
+        private_class_method :selected_model_revision
 
         def self.daemon_fault?(error)
           error.is_a?(::NoMethodError) || error.is_a?(::ArgumentError) ||

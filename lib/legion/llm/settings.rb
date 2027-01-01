@@ -429,10 +429,11 @@ module Legion
 
       def self.budget_defaults
         {
-          session_max_tokens:  nil,
-          session_warn_tokens: nil,
-          daily_max_tokens:    nil,
-          session_usd:         0.0
+          session_max_tokens:       nil,
+          session_warn_tokens:      nil,
+          session_exempt_instances: [],
+          daily_max_tokens:         nil,
+          session_usd:              0.0
         }
       end
 

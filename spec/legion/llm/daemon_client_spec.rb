@@ -570,11 +570,83 @@ RSpec.describe Legion::LLM::DaemonClient do
   # inference
   # ──────────────────────────────────────────────
   describe '.inference' do
+    context 'with a daemon credential' do
+      let(:client) { Legion::LLM::Call::DaemonClient }
+      let(:token) { 'fixture.header.signature' }
+
+      it 'sends one direct authenticated request and returns the server response ID' do
+        allow(client).to receive(:daemon_url).and_return('https://daemon.example.test')
+        http = instance_double(Net::HTTP)
+        expect(Net::HTTP).to receive(:new).with('daemon.example.test', 443, nil).and_return(http)
+        expect(http).to receive(:use_ssl=).with(true)
+        allow(http).to receive(:open_timeout=)
+        expect(http).to receive(:read_timeout=).with(30)
+        expect(http).to receive(:request).once do |request|
+          expect(request.path).to eq('/api/llm/inference')
+          expect(request['Authorization']).to eq("Bearer #{token}")
+          expect(request.body).not_to include(token)
+          expect(Legion::JSON.load(request.body)).to eq(
+            messages: [{ role: 'user', content: 'next' }], tools: [], request_id: 'turn-2',
+            conversation_id: 'conversation', in_reply_to: 'resp_1'
+          )
+          body = { data: { request_id: 'turn-2', response_id: 'resp_2', content: 'ok' } }
+          instance_double(Net::HTTPOK, code: '200', body: Legion::JSON.dump(body))
+        end
+
+        result = client.inference(
+          messages: [{ role: 'user', content: 'next' }], request_id: 'turn-2', conversation_id: 'conversation',
+          in_reply_to: 'resp_1', bearer_token: token, timeout: 30, unknown: 'ignored'
+        )
+        expect(result[:data]).to include(request_id: 'turn-2', response_id: 'resp_2')
+      end
+
+      it 'rejects remote plaintext before handing credentials to HTTP' do
+        allow(client).to receive(:daemon_url).and_return('http://daemon.example.test')
+        expect(Net::HTTP).not_to receive(:new)
+        expect { client.inference(messages: [], bearer_token: token) }.to raise_error(ArgumentError, /HTTPS/)
+      end
+
+      it 'rejects invalid headers without including the supplied credential in the error' do
+        allow(client).to receive(:daemon_url).and_return('http://127.0.0.1:4567')
+        expect(Net::HTTP).not_to receive(:new)
+        ['', "bad\r\nheader", "Bearer #{token}"].each do |invalid|
+          expect { client.inference(messages: [], bearer_token: invalid) }.to raise_error(ArgumentError, 'Invalid daemon bearer token')
+        end
+      end
+    end
+
     before do
       Legion::Settings[:llm][:daemon].merge!(url: 'http://localhost:4000')
     end
 
     context 'when daemon returns 200 with content' do
+      it 'forwards only supported inference controls and keeps zero values' do
+        messages = [{ role: 'user', content: 'Pick a color.' }]
+        controls = {
+          system: 'Identify a color.', max_tokens: 137, temperature: 0, seed: 0, stop: ['END'],
+          response_format: { type: 'json_object' }, tool_choice: { mode: :none }
+        }
+        payload = { messages: messages, tools: [] }.merge(controls)
+        response = double('Response', code: '200', body: Legion::JSON.dump({ data: { content: '{}' } }))
+        expect(described_class).to receive(:http_post).with('/api/llm/inference', payload, timeout: 15).and_return(response)
+        result = described_class.inference(messages: messages, timeout: 15, **controls, headers: { ignored: true }, private_tag: 'ignored')
+        expect(result[:status]).to eq(:ok)
+      end
+
+      [true, false].each do |pending|
+        it "preserves an explicit handoff decision of #{pending} and the correlated reply" do
+          data = { request_id: 'turn-2', response_id: 'reply-2', requires_tool_result: pending }
+          response = double('Response', code: '200', body: Legion::JSON.dump({ data: data }))
+          expected = {
+            messages: [{ role: 'user', content: 'Continue' }], tools: [], request_id: 'turn-2',
+            conversation_id: 'thread', in_reply_to: 'reply-1'
+          }
+          expect(described_class).to receive(:http_post).with('/api/llm/inference', expected, timeout: 15).and_return(response)
+          result = described_class.inference(**expected, timeout: 15)
+          expect(result.fetch(:data)).to include(data)
+        end
+      end
+
       it 'returns status :ok with structured data' do
         payload = { data: { content: 'The answer is 42', tool_calls: [], stop_reason: 'end_turn',
                             model: 'claude-sonnet-4-6', input_tokens: 10, output_tokens: 5 } }
@@ -585,6 +657,8 @@ RSpec.describe Legion::LLM::DaemonClient do
         result = described_class.inference(messages: [{ role: 'user', content: 'hello' }])
         expect(result[:status]).to eq(:ok)
         expect(result[:data][:content]).to eq('The answer is 42')
+        expect(result[:data]).not_to have_key(:requires_tool_result)
+        expect(result[:data]).not_to have_key(:response_id)
         expect(result[:data][:tool_calls]).to eq([])
         expect(result[:data][:stop_reason]).to eq('end_turn')
         expect(result[:data][:model]).to eq('claude-sonnet-4-6')

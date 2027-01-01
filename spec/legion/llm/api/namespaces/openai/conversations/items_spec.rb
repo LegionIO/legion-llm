@@ -121,8 +121,11 @@ RSpec.describe 'Namespaces::OpenAI::Conversations::Items' do
       get "/v1/conversations/#{conv_id}/items"
       expect(Legion::JSON.load(last_response.body)[:data].map { |item| item[:id] }).not_to include(target_id)
       get "/v1/conversations/#{conv_id}/items/#{target_id}"
-      expect(last_response.status).to eq(200)
-      expect(Legion::JSON.load(last_response.body)).to include(id: target_id, content: 'Delete me')
+      expect(last_response.status).to eq(404)
+      expect(Legion::JSON.load(last_response.body).dig(:error, :code)).to eq('item_not_found')
+      expect(last_response.body).not_to include('Delete me')
+      original = Legion::LLM::Inference::Conversation.raw_messages(conv_id).find { |row| row[:id] == target_id }
+      expect(original).to include(__deleted__: true)
     end
 
     it 'returns 404 for unknown item' do

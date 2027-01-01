@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'spec_helper'
+require_relative '../../../support/exception_diagnostics'
 
 RSpec.describe Legion::LLM::Inference::Executor, 'context window enforcement' do
   let(:request) do
@@ -16,6 +17,55 @@ RSpec.describe Legion::LLM::Inference::Executor, 'context window enforcement' do
   before do
     allow(Legion::LLM::Router).to receive(:routing_enabled?).and_return(true)
     allow(Legion::LLM::Audit).to receive(:emit_prompt)
+  end
+
+  it 'warns on a malformed serialized tool call and keeps the ordinary text key' do
+    row = { role: :assistant, content: 'check', tool_calls: [{ id: 'call-1', name: 'count', arguments: 3 }] }
+    expect(executor).to receive(:handle_exception).with(an_instance_of(ArgumentError), level: :warn, operation: :history_dedup_key)
+    expect(executor.send(:history_dedup_key, row, pending: {})).to eq(%w[assistant check])
+  end
+
+  describe '#structured_tool_result?' do
+    include_context 'captured exception diagnostics'
+
+    let(:state) { described_class::ContextWindow::TOOL_RESULT_PROBE_LOG_STATE }
+
+    around do |example|
+      original = state[:mutex].synchronize do
+        previous = state[:last_logged_at]
+        state[:last_logged_at] = 0
+        previous
+      end
+      example.run
+    ensure
+      state[:mutex].synchronize { state[:last_logged_at] = original }
+    end
+
+    it 'reports incomplete JSON once without retaining parser input, cause or backtrace' do
+      content = '{"unclosed":"private/workspace/session-material"'
+      expect { Legion::JSON.parse(content, symbolize_names: false) }.to raise_error(Legion::JSON::ParseError)
+      2.times { expect(executor.send(:structured_tool_result?, content: content)).to be(false) }
+      expect(diagnostics.size).to eq(1)
+      expect(diagnostics.first).to include(exception_class: 'Legion::JSON::ParseError', message: 'Tool result is not valid JSON',
+                                           level: :warn, backtrace: [])
+      expect(Legion::JSON.load(diagnostics.first.fetch(:payload_summary))).to eq(operation: 'parse_tool_result_probe',
+                                                                                 error_class: 'Legion::JSON::ParseError', content_length: content.length)
+      expect(Legion::JSON.dump(diagnostics)).not_to include('private/workspace/session-material', 'unclosed')
+    end
+
+    it 'reports a later malformed result after the shared interval' do
+      expect(executor.send(:structured_tool_result?, content: '[incomplete')).to be(false)
+      state[:mutex].synchronize { state[:last_logged_at] -= described_class::ContextWindow::TOOL_RESULT_PROBE_LOG_INTERVAL_SECONDS }
+      expect(executor.send(:structured_tool_result?, content: '[incomplete')).to be(false)
+      expect(diagnostics.size).to eq(2)
+      expect(diagnostics).to all(include(level: :warn, message: 'Tool result is not valid JSON'))
+    end
+
+    it 'recognizes valid objects and arrays and preserves ordinary text without a diagnostic' do
+      ['{"result":true}', '[1,2]'].each { |content| expect(executor.send(:structured_tool_result?, content: content)).to be(true) }
+      ['ordinary output', '42', nil].each { |content| expect(executor.send(:structured_tool_result?, content: content)).to be(false) }
+      expect(diagnostics).to be_empty
+    end
   end
 
   describe '#enforce_context_window' do
@@ -171,6 +221,36 @@ RSpec.describe Legion::LLM::Inference::Executor, 'context window enforcement' do
       expect(result.first.content[2].metadata).to eq(origin: 'second')
       expect(result.last).to equal(tool)
       expect(Legion::JSON.dump(tool)).to eq(original)
+    end
+  end
+
+  describe 'a replayed MCP result' do
+    let(:call) { Legion::Extensions::Llm::Canonical::ToolCall.build(name: 'report', id: 'shared', source: :mcp, status: :success, result: 'first') }
+    let(:action) { Legion::Extensions::Llm::Canonical::Message.build(role: :assistant, content: '', tool_calls: [call]) }
+    let(:result) { Legion::Extensions::Llm::Canonical::Message.build(role: :tool, tool_call_id: call.id, name: call.name, content: call.result) }
+
+    it 'retains unpaired, mismatched and ambiguous calls even when an ID occurs again' do
+      incomplete = action.with(tool_calls: [call, call.with(id: 'other')])
+      inputs = [[action], [action, result.with(content: 'different')], [action, result.with(name: 'other')], [incomplete, result],
+                [action, result.with(tool_call_id: 'other')], [action, result, result], [action, action, result],
+                [action.with(tool_calls: [call.with(source: :client)]), result], [action.with(tool_calls: [call.with(status: :pending)]), result]]
+      inputs.each do |rows|
+        expect(executor.send(:trim_oversized_tool_results_pure, rows).first).to equal(rows.first)
+      end
+    end
+
+    it 'keeps separate diagnostics and matches reversed results within the current batch only' do
+      error = { type: 'mcp_tool_execution_error', content: 'second', code: 4 }
+      failed = call.with(id: 'different', result: 'second', status: :error, error: error)
+      first = action.with(tool_calls: [call, failed])
+      next_call = call.with(arguments: { page: 2 }, result: 'third')
+      rows = [first, result.with(tool_call_id: failed.id, content: failed.result), result, action.with(tool_calls: [next_call]), result.with(content: 'third')]
+      original = Legion::JSON.dump(rows)
+      sent = executor.send(:trim_oversized_tool_results_pure, rows)
+      expect(sent.first.tool_calls).to eq([call.with(result: nil), failed.with(result: nil, error: error.except(:content))])
+      expect(sent[3].tool_calls).to eq([next_call.with(result: nil)])
+      expect(sent.values_at(1, 2, 4).map(&:text)).to eq(%w[second first third])
+      expect(Legion::JSON.dump(rows)).to eq(original)
     end
   end
 end

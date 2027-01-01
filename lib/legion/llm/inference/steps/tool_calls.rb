@@ -90,11 +90,13 @@ module Legion
               if @pending_tool_history
                 lex_normalized = (source[:lex] || source[:extension] || '').delete_prefix('lex-').tr('-', '_')
                 runner_key     = source[:type] == :extension ? "#{lex_normalized}_#{source[:runner]}" : nil
-                result_string  = result[:result].is_a?(String) ? result[:result] : Legion::JSON.dump(result[:result] || {})
+                raw = result[:result].nil? ? {} : result[:result]
+                result_string = raw.is_a?(String) ? raw : Legion::JSON.dump(raw)
                 @pending_tool_history_mutex.synchronize do
                   @pending_tool_history << {
                     tool_call_id:  tool_call_id,
                     pending_index: @pending_tool_history.size,
+                    submission:    @submitted_attempts,
                     tool_name:     tool_name,
                     args:          tc.arguments,
                     result:        result_string,
@@ -176,107 +178,33 @@ module Legion
           end
 
           def client_passthrough_tool_call?(tool_call)
-            client_passthrough_source?(find_tool_source(tool_call_value(tool_call, :name)))
+            client_passthrough_source?(find_tool_source(tool_call.name))
           end
 
           def client_passthrough_tool_loop_result(result, tool_calls, round)
-            # DO NOT overwrite result[:tool_calls] with just client tools.
-            # The provider response already contains ALL tool calls (LegionIO + client).
-            # The translator needs to see both:
-            #   - LegionIO tools with results → server_tool_use + server_tool_result
-            #   - Client tools without results → tool_use (passthrough)
+            # This is the client partition for this provider round. Successful
+            # and failed server executions already have typed receipts in
+            # @pending_tool_history. Skipped calls have no execution receipt.
+            pending = tool_calls.map { |call| call.with(source: :client, status: :pending) }
+            result = result.with(tool_calls: pending, stop_reason: pending.empty? ? :error : :tool_use)
 
-            # Populate :result on LegionIO tool calls from @pending_tool_history.
-            # These tools already executed server-side, but the result hash
-            # doesn't have the results yet. Without this, format_stop_reason
-            # sees LegionIO tools with nil results → returns 'pause_turn' →
-            # causes Claude Code to auto-send a follow-up → duplicate responses.
-            updated_tool_calls = Array(tool_call_value(result, :tool_calls)).map do |tc|
-              next tc if client_passthrough_tool_call?(tc)
-
-              tc_id = tool_call_value(tc, :id)
-              tc_name = tool_call_value(tc, :name)
-              entry = @pending_tool_history&.find { |e| e[:tool_call_id] == tc_id || e[:tool_name] == tc_name }
-              next tc unless entry && entry[:result]
-
-              tc = tool_call_with_execution_result(tc, entry)
-              log.debug("[llm][tool_loop] action=populate_legionio_result tool=#{tc_name} " \
-                        "tc_id=#{tc_id} result_length=#{entry[:result].to_s.length}")
-              tc
-            end
-            result = response_with_tool_calls(result, updated_tool_calls)
-
-            # Only emit events for client passthrough tools here.
-            tool_calls.each do |tool_call|
-              next unless client_passthrough_tool_call?(tool_call)
-
-              normalized = normalize_native_tool_call(tool_call)
-              emit_tool_call_event(normalized, round)
-              emit_tool_result_event(
-                Executor::ToolResultEvent.new(
-                  result:       "Passthrough to client: #{normalized[:name]}",
-                  tool_call_id: normalized[:id],
-                  tool_name:    normalized[:name],
-                  started_at:   Time.now,
-                  status:       :success
+            # The client still owns execution. A handoff has no result or
+            # measured duration until the client actually returns one.
+            pending.each do |tool_call|
+              started_at = Time.now
+              deliver_tool_event do
+                @tool_event_handler&.call(
+                  type: :tool_call, tool_call_id: tool_call.id, tool_name: tool_call.name,
+                  arguments: tool_call.arguments, round: round, started_at: started_at
                 )
-              )
+              end
+              @deferred_tool_audits << {
+                tc_id: tool_call.id, tc_name: tool_call.name, started_at: started_at,
+                status: :pending, source: { type: :client }
+              }
             end
             log.debug "[llm][executor] action=native_tool_loop.complete rounds=#{round} reason=client_passthrough"
             result
-          end
-
-          # G3: the tool loop operates on canonical objects only — member
-          # reads, no Hash-index fallback (the fallback branch was the
-          # split-world seam).
-          def tool_call_value(tool_call, field)
-            tool_call.public_send(field)
-          end
-
-          def response_with_tool_calls(result, tool_calls)
-            result.with(tool_calls: tool_calls)
-          end
-
-          def tool_call_with_execution_result(tool_call, entry)
-            typed_call = entry[:typed_call]
-            source = typed_call&.source || tool_call_value(tool_call, :source)
-            # 0.8.0 core: Canonical::ToolCall.source is the closed dispatch-type
-            # enum, not the legacy routing hash. The routing details
-            # (tool_class/lex/runner) were consumed at dispatch time; the
-            # canonical record keeps only the type (mirrors
-            # API::DebugFormats.canonical_tool_call).
-            source = canonical_source_symbol(source) if tool_call.is_a?(Legion::Extensions::Llm::Canonical::ToolCall)
-            status = entry[:error] ? :error : :success
-            duration_ms = typed_call&.duration_ms || tool_call_value(tool_call, :duration_ms)
-
-            if tool_call.respond_to?(:with_result)
-              base = tool_call.respond_to?(:with) ? tool_call.with(source: source, metadata: tool_call.metadata.merge(typed_call&.metadata || {})) : tool_call
-              return base.with_result(
-                result:      entry[:result],
-                status:      status,
-                duration_ms: duration_ms,
-                finished_at: typed_call&.finished_at
-              )
-            end
-
-            if tool_call.respond_to?(:with)
-              return tool_call.with(
-                source:      source,
-                status:      status,
-                duration_ms: duration_ms,
-                result:      entry[:result],
-                error:       (entry[:result] if entry[:error])
-              )
-            end
-
-            tool_call.merge(
-              result:      entry[:result],
-              'result'    => entry[:result],
-              source:      source,
-              status:      status,
-              duration_ms: duration_ms,
-              error:       (entry[:result] if entry[:error])
-            ).compact
           end
 
           # Legacy dispatch-routing source hash → canonical dispatch-type enum.

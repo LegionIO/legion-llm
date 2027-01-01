@@ -53,6 +53,21 @@ module Legion
           Legion::JSON.dump(body)
         end
 
+        def translate_invalid_request(error, dialect:, operation:, **)
+          handle_exception(error, level: :warn, handled: true, operation: operation)
+          body = case dialect
+                 when :openai
+                   { error: { type: 'invalid_request_error', message: error.message, param: nil, code: nil } }
+                 when :anthropic
+                   { type: 'error', error: { type: 'invalid_request_error', message: error.message } }
+                 else
+                   { error: { code: 'invalid_request', message: error.message } }
+                 end
+          content_type :json
+          status 400
+          Legion::JSON.dump(body)
+        end
+
         def translate_invalid_header(error, operation:, **)
           handle_exception(error, level: :warn, handled: true, operation: operation)
           body = {

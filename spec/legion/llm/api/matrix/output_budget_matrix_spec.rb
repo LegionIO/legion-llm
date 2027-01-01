@@ -2,7 +2,6 @@
 
 require_relative 'matrix_helper'
 require 'legion/extensions/llm/vllm/translator'
-require 'legion/extensions/llm/openai/translator'
 require 'legion/extensions/llm/bedrock/translator'
 
 RSpec.describe '[matrix] configured output budgets', type: :request do
@@ -53,7 +52,7 @@ RSpec.describe '[matrix] configured output budgets', type: :request do
     expect(dispatches.map { |request| request.params.max_tokens }).to eq(expected_limits)
     dispatches.zip(expected_limits).each do |request, limit|
       expect(Legion::Extensions::Llm::Vllm::Translator.new.render_request(request)[:max_tokens]).to eq(limit)
-      expect(Legion::Extensions::Llm::Openai::Translator.new.render_request(request)[:max_tokens]).to eq(limit)
+      expect(MatrixHelper.openai_payload(request: request)[:max_tokens]).to eq(limit)
       bedrock = Legion::Extensions::Llm::Bedrock::Translator.new.render_request(request, target: :converse)
       expect(bedrock.dig(:inference_config, :max_tokens)).to eq(limit)
     end

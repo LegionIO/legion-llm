@@ -61,10 +61,16 @@ module Legion
               provider:        opts[:provider],
               model_id:        opts[:model_id],
               offering_id:     opts[:offering_id]
-            }.compact
+            }.merge(opts.slice(:provider_instance, :dispatch_path, :route_attempts, :route_attempt_details)).compact
           end
 
           def token_fields(opts)
+            # Legacy meter consumers use zero for an unreported thinking
+            # subset. The submission records preserve exact field presence.
+            if (measured = opts[:reported_usage])
+              return measured.empty? ? {} : { thinking_tokens: 0 }.merge(measured)
+            end
+
             input    = opts.fetch(:input_tokens, 0)
             output   = opts.fetch(:output_tokens, 0)
             thinking = opts.fetch(:thinking_tokens, 0)
@@ -102,6 +108,7 @@ module Legion
           def operational_fields(opts)
             {
               status:             opts[:status],
+              finish_reason:      opts[:finish_reason],
               error:              opts[:error],
               provider_submitted: opts[:provider_submitted]
             }.compact

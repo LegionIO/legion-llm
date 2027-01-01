@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'legion/logging/helper'
+require 'legion/llm/inference/profile'
 require_relative 'logging'
 
 module Legion
@@ -13,8 +14,13 @@ module Legion
 
           def step_post_response
             response = current_response
+            # The public envelope retains the client's request ID. Ledger
+            # joins prompt, metering and tool events by execution instead.
+            response = response.with(request_id: @execution_request_id) if @execution_request_id
+            response = audit_usage(response: response) if @submission_lanes
             log_step_debug(:post_response, :publish_audit, provider: @resolved_provider || 'none', model: @resolved_model || 'none')
 
+            @audit_publication_started = true
             publication = AuditPublisher.publish(request: @request, response: response)
             audit_event = publication[:event]
             status = publication[:status]
@@ -24,9 +30,13 @@ module Legion
               from: 'pipeline', to: 'llm.audit', data: { status: status }
             )
 
-            if defined?(Legion::Gaia::AuditObserver) && audit_event
+            # A model's route and tool choices are operational facts. They
+            # cannot establish personal preferences before or after delivery.
+            if Legion::LLM::Inference::Profile.derive(@request.caller) == :human
+              log_step_debug(:post_response, :gaia_audit_observer_skipped, reason: :human_turn)
+            elsif defined?(Legion::Gaia::AuditObserver) && audit_event
               log_step_debug(:post_response, :notify_gaia_audit_observer)
-              Legion::Gaia::AuditObserver.instance.process_event(audit_event)
+              Legion::Gaia::AuditObserver.instance.process_event(event: audit_event)
             else
               log_step_debug(:post_response, :gaia_audit_observer_skipped, reason: audit_event ? :observer_unavailable : :no_audit_event)
             end
@@ -38,6 +48,18 @@ module Legion
           end
 
           private
+
+          # The client and context-window estimates keep the terminal
+          # response. The two accounting publications share measured usage.
+          def audit_usage(response:)
+            accounting = submission_accounting
+            counts = accounting.fetch(:tokens)
+            aliases = { input: counts[:input_tokens], output: counts[:output_tokens], total: counts[:total_tokens] }.compact
+            context = (response.audit[:context_accounting] || {}).merge(accounting[:context])
+            cost = { estimated_usd: accounting[:cost_usd] }.compact
+            window = response.tokens.is_a?(Hash) ? response.tokens.slice(:context_window, :utilization, :headroom) : {}
+            response.with(tokens: window.merge(counts, aliases), cost: cost, audit: response.audit.merge(context_accounting: context))
+          end
 
           def extract_tokens
             usage_source = if @raw_response.respond_to?(:usage) && @raw_response.usage.respond_to?(:input_tokens)

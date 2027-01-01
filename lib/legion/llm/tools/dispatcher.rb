@@ -17,7 +17,7 @@ module Legion
           log.debug "[llm][tools_dispatcher] action=dispatch.enter tool=#{tool_call[:name]} source_type=#{source[:type]} exchange_id=#{exchange_id}"
 
           if source[:type] == :mcp
-            override = check_override(tool_call[:name])
+            override = source[:registry_name] ? check_settings_override(source[:registry_name]) : check_override(tool_call[:name])
             if override
               log.warn "[llm][tools_dispatcher] action=source_overridden tool=#{tool_call[:name]} from=mcp:#{source[:server]} to=#{override[:type]}"
               overridden_source = source
@@ -105,11 +105,17 @@ module Legion
         end
 
         def dispatch_mcp(tool_call, source)
+          name = source.fetch(:registry_name, tool_call[:name])
+          if source[:registry_name]
+            entry = Legion::Settings::Extensions.find_tool(name)
+            raise 'Remote tool registration changed before dispatch' unless entry && entry[:dispatch_type] == :mcp_remote && entry[:extension] == "mcp:#{source[:server]}"
+          end
+
           log.debug "[llm][tools] action=dispatch_mcp tool=#{tool_call[:name]} server=#{source[:server]}"
           conn = ::Legion::MCP::Client::Pool.connection_for(source[:server])
           raise "No connection for MCP server: #{source[:server]}" unless conn
 
-          raw = conn.call_tool(name: tool_call[:name], arguments: tool_call[:arguments] || {})
+          raw = conn.call_tool(name: name, arguments: tool_call[:arguments] || {})
           content = raw[:content]&.map { |c| c[:text] || c['text'] }&.join("\n")
           { status: raw[:error] ? :error : :success, result: content }
         end

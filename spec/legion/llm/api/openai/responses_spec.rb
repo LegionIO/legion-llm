@@ -104,7 +104,7 @@ RSpec.describe Legion::LLM::API::OpenAI::Responses do
     end
 
     it 'includes tool calls in output when present' do
-      tc = double('ToolCall', id: 'call_1', name: 'search', arguments: { query: 'test' })
+      tc = Legion::Extensions::Llm::Canonical::ToolCall.build(id: 'call_1', name: 'search', arguments: { query: 'test' }, source: :client, status: :pending)
       response_with_tools = double(
         'PipelineResponse',
         routing: { model: 'gpt-4o' },
@@ -126,7 +126,8 @@ RSpec.describe Legion::LLM::API::OpenAI::Responses do
       pipeline_response = double(
         'PipelineResponse',
         routing: { model: 'gpt-4o' },
-        tokens:  Legion::LLM::Usage.new(input_tokens: 12, output_tokens: 7)
+        tokens:  Legion::LLM::Usage.new(input_tokens: 12, output_tokens: 7),
+        stop:    { reason: :end_turn }
       )
       executor = double('Executor')
       out = +''
@@ -156,13 +157,15 @@ RSpec.describe Legion::LLM::API::OpenAI::Responses do
       pipeline_response = double(
         'PipelineResponse',
         routing: { model: 'gpt-5.4' },
-        tokens:  { input_tokens: 8, output_tokens: 5 }
+        tokens:  { input_tokens: 8, output_tokens: 5 },
+        stop:    { reason: :end_turn }
       )
       executor = double('Executor')
       out = +''
 
       allow(executor).to receive(:respond_to?).with(:call_responses).and_return(true)
-      allow(executor).to receive(:call_responses) do |body:, stream:, &block|
+      allow(executor).to receive(:call_responses) do |body:, stream:, stream_observer:, &block|
+        expect(stream_observer).to be_a(Legion::LLM::API::StreamAssembler)
         block.call('hi')
         expect(body).to eq(input: 'say hi', stream: true)
         expect(stream).to be(true)
@@ -182,7 +185,7 @@ RSpec.describe Legion::LLM::API::OpenAI::Responses do
     end
 
     it 'streams function_call output items from the final pipeline response' do
-      tool_call = double('ToolCall', id: 'call_git_1', name: 'git', arguments: { command: 'status' })
+      tool_call = Legion::Extensions::Llm::Canonical::ToolCall.build(id: 'call_git_1', name: 'git', arguments: { command: 'status' }, source: :client, status: :pending)
       pipeline_response = double(
         'PipelineResponse',
         routing: { model: 'gpt-4o' },

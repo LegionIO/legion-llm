@@ -18,6 +18,7 @@ require 'legion/json'
 require_relative 'support/transport_stub'
 require 'legion/llm'
 require_relative 'support/ssot_v3_snapshot_factory'
+require_relative 'support/deferred_tool_audits'
 
 def native_dispatch_result(content: 'test response', input_tokens: 10, output_tokens: 5, tool_calls: [])
   canonical = Legion::Extensions::Llm::Canonical
@@ -186,16 +187,17 @@ def merge_llm_settings(overrides)
 end
 
 RSpec.configure do |config|
-  # Curation outlives Executor#call. Finish accepted work while this example's
+  # Curation and tool audits outlive Executor#call. Finish accepted work while this example's
   # mocks/settings still exist, before the next example resets the settings
   # loader. Concurrent loader initialization can otherwise erase registered
   # defaults and make unrelated routing examples fail intermittently.
   config.after(:each) do
-    next if Legion::LLM::Inference::Background.stats[:state] == :idle
+    unless Legion::LLM::Inference::Background.stats[:state] == :idle
+      raise 'inference background work did not drain before fixture teardown' unless Legion::LLM::Inference::Background.shutdown
 
-    raise 'inference background work did not drain before fixture teardown' unless Legion::LLM::Inference::Background.shutdown
-
-    Legion::LLM::Inference::Background.start
+      Legion::LLM::Inference::Background.start
+    end
+    LLM_SPEC_AUDIT_FUTURES.drain
   end
 
   config.before(:each) do

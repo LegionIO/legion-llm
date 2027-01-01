@@ -1,24 +1,28 @@
 # frozen_string_literal: true
 
 require 'legion/logging/helper'
+require 'legion/logging'
+require 'legion/llm/api/response_history'
 require 'legion/llm/types'
 require_relative '../publisher_identity'
 require 'legion/llm/api/translators/openai_response'
-
-begin
-  require 'legion/identity/request'
-  require 'legion/identity/process'
-rescue LoadError => e
-  Object.new.extend(Legion::Logging::Helper).handle_exception(
-    e, level: :debug, handled: true, operation: 'llm.api.shared_helpers.optional_identity_require'
-  )
-end
 
 module Legion
   module LLM
     module API
       module SharedHelpers
+        extend Legion::Logging::Helper
         include Legion::Logging::Helper
+        include Legion::LLM::API::ResponseHistory
+
+        begin
+          require 'legion/identity/request'
+          require 'legion/identity/process'
+        rescue LoadError => e
+          diagnostic = LoadError.new('Optional identity integration is unavailable')
+          handle_exception(diagnostic, level: :warn, operation: 'llm.api.shared_helpers.optional_identity_require',
+                                       error_class: e.class.name)
+        end
 
         # ---------------------------------------------------------------------------
         # Request parsing
@@ -243,7 +247,8 @@ module Legion
 
           ((provider_end - provider_start) * 1000).round
         rescue StandardError => e
-          handle_exception(e, level: :debug, handled: true, operation: 'llm.api.provider_latency_ms')
+          diagnostic = StandardError.new('Provider timing metadata could not be measured')
+          handle_exception(diagnostic, level: :warn, handled: true, operation: 'llm.api.provider_latency_ms', error_class: e.class.name)
           nil
         end
 
@@ -552,17 +557,6 @@ module Legion
             requested_by: identity_caller_hash(env).fetch(:requested_by),
             client:       caller_client_string(env)
           }
-
-          # Carry parent request reference for ledger enrichment (avoids DB queries at emit time)
-          if (turn_metadata = env['HTTP_X_CODEX_TURN_METADATA'])
-            begin
-              parsed = Legion::JSON.load(turn_metadata)
-              caller_hash[:parent_request_ref] = parsed['turn_id'] if parsed['turn_id']
-              caller_hash[:codex_turn_metadata] = parsed
-            rescue StandardError => e
-              handle_exception(e, level: :debug, handled: true, operation: 'llm.api.build_server_caller.turn_metadata')
-            end
-          end
 
           caller_hash.merge(safe_caller_fields)
         end

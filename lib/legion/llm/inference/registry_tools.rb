@@ -2,6 +2,7 @@
 
 require 'legion/logging/helper'
 require 'legion/settings/extensions'
+require 'legion/mcp/tool_names'
 
 module Legion
   module LLM
@@ -22,6 +23,7 @@ module Legion
             deferred = Legion::Settings::Extensions::Filter.apply_tool_filters(entries, { deferred: true }).freeze
             {
               entries:       entries,
+              names:         Legion::MCP::ToolNames.assign(entries: entries).freeze,
               by_name:       entries.to_h { |entry| [entry.fetch(:name), entry] }.freeze,
               always_loaded: always,
               deferred:      deferred,

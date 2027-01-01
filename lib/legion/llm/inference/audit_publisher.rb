@@ -66,12 +66,15 @@ module Legion
           # Ledger column sources (official_record_writer reads these keys directly).
           routing = response.routing.is_a?(Hash) ? response.routing : {}
           event[:finish_reason] = finish_reason_value(response)
-          event[:provider_instance] = hash_value(routing, :instance)
-          event[:dispatch_path] = hash_value(routing, :tier)
+          attempts = Array(hash_value(routing, :route_attempts))
+          event.merge!(terminal_failure(reason: event[:finish_reason], submitted: attempts.any?))
+          event[:provider_instance] = hash_value(attempts.last, :provider_instance) || hash_value(routing, :instance)
+          event[:dispatch_path] = hash_value(attempts.last, :dispatch_path) || hash_value(routing, :dispatch_path)
           event[:latency_ms] = hash_value(routing, :latency_ms)
-          event[:route_attempts] = Array(hash_value(routing, :route_attempts)).size
-          event[:route_attempt_details] = hash_value(routing, :route_attempts) if hash_value(routing, :route_attempts)
+          event[:route_attempts] = attempts.size
+          event[:route_attempt_details] = attempts unless attempts.empty?
           event[:escalation_chain] = hash_value(routing, :escalation_chain) if hash_value(routing, :escalation_chain)
+          event.merge!(execution_references(request: request, execution_id: response.request_id, context: event[:message_context]))
           event[:request_content_hash] = request_digest
           event[:response_content_hash] = content_hash(msg_content)
           provider_metrics = extract_provider_metrics(provider_payload)
@@ -91,6 +94,15 @@ module Legion
         rescue StandardError => e
           handle_exception(e, level: :warn)
           { event: event, status: :dropped }
+        end
+
+        # A completed dispatch can return a failed canonical reply. Record
+        # the outcome separately from delivery of that provider attempt.
+        def terminal_failure(reason:, submitted:, **)
+          return {} unless reason.to_s == 'error'
+
+          { status: 'failed', finish_reason: 'error', provider_submitted: submitted,
+            error: { category: 'execution', code: reason.to_s, provider_submitted: submitted } }
         end
 
         def finish_reason_value(response)
@@ -194,6 +206,25 @@ module Legion
             Legion::LLM::AuditProjection.mark_projection(capture: capture, reason: :message_limit)
           end
           retained.map(&:to_h)
+        end
+
+        # Some direct callers supply the thread identifier for every turn.
+        # It identifies the conversation but cannot identify an execution.
+        def thread_request?(request:, **)
+          request.id.is_a?(String) && request.id == request.conversation_id && !request.id.strip.empty?
+        end
+
+        # Keep the established request ID on events and transport headers.
+        # The exchange identifies one execution across both publications.
+        def execution_references(request:, execution_id:, context: nil, **)
+          return {} unless execution_id
+
+          http = request.caller.is_a?(Hash) && request.caller[:path]
+          return {} unless http || (execution_id != request.id && thread_request?(request: request))
+
+          public_id = http && request.id == request.conversation_id ? execution_id : request.id
+          context ||= { conversation_id: request.conversation_id }.compact
+          { request_id: public_id, exchange_id: execution_id, message_context: context.merge(request_id: public_id, exchange_id: execution_id) }
         end
 
         def build_message_context(request:, response:)

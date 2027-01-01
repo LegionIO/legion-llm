@@ -17,11 +17,12 @@ RSpec.describe Legion::LLM::Inference::Steps::TokenBudget do
     end
   end
 
-  def build_executor(messages: [{ role: :user, content: 'hello world' }], system: nil, extra: {})
+  def build_executor(messages: [{ role: :user, content: 'hello world' }], system: nil, extra: {}, routing: {})
     request = Legion::LLM::Inference::Request.build(
       messages: messages,
       system:   system,
-      extra:    extra
+      extra:    extra,
+      routing:  routing
     )
     executor_class.new(request)
   end
@@ -75,6 +76,17 @@ RSpec.describe Legion::LLM::Inference::Steps::TokenBudget do
         Legion::LLM::Metering::Tokens.record(input_tokens: 300, output_tokens: 250)
         ex = build_executor
         expect { ex.step_token_budget }.to raise_error(Legion::LLM::TokenBudgetExceeded, /session token budget exceeded/)
+      end
+
+      it 'bypasses only the session gate for an explicitly exempt local instance' do
+        Legion::Settings[:llm][:budget] = {
+          session_max_tokens:       500,
+          session_exempt_instances: [{ provider: 'vllm', instance_id: 'helios-0001' }]
+        }
+        Legion::LLM::Metering::Tokens.record(input_tokens: 300, output_tokens: 250)
+        ex = build_executor(routing: { provider: :vllm, instance: 'helios-0001' })
+
+        expect { ex.step_token_budget }.not_to raise_error
       end
     end
 

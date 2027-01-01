@@ -1,9 +1,7 @@
 # frozen_string_literal: true
 
 require 'spec_helper'
-require 'legion/apollo'
-require 'sequel'
-require 'sequel/extensions/migration'
+require_relative '../../support/isolated_apollo_archive'
 
 RSpec.describe Legion::LLM::Context::Curator, 'confirmed archival' do
   let(:conversation_id) { 'archive-confirmation' }
@@ -118,19 +116,10 @@ RSpec.describe Legion::LLM::Context::Curator, 'confirmed archival' do
   end
 
   context 'with the published Apollo implementation and a real SQLite database' do
-    let(:db) { Sequel.sqlite }
-
-    before do
-      Legion::Settings.register_library(:apollo, Legion::Apollo::Settings.default)
-      allow(Legion::Apollo::Local).to receive(:started?).and_return(true)
-      allow(Legion::Apollo::Local).to receive(:db).and_return(db)
-      # Embedding generation is independent of the persistence acknowledgment.
-      allow(Legion::Apollo::Local).to receive(:generate_embedding).and_return([nil, nil])
-    end
-
-    after { db.disconnect }
+    include_context 'isolated Apollo archive'
 
     it 'retains history when the real ingest returns a missing-table failure' do
+      db.disconnect # The in-memory database reopens without the schema.
       observed = []
       allow(Legion::Apollo::Local).to receive(:ingest).and_wrap_original do |original, **payload|
         original.call(**payload).tap { |result| observed << result }
@@ -143,6 +132,7 @@ RSpec.describe Legion::LLM::Context::Curator, 'confirmed archival' do
     end
 
     it 'keeps the executor conversation rows when real SQLite archival fails' do
+      db.disconnect
       stored = messages.map { |message| Legion::LLM::Inference::Conversation.append(conversation_id, **message) }
       request = Legion::LLM::Inference::Request.build(messages: messages, conversation_id: conversation_id)
       executor = Legion::LLM::Inference::Executor.new(request)
@@ -154,16 +144,14 @@ RSpec.describe Legion::LLM::Context::Curator, 'confirmed archival' do
     end
 
     it 'drops history only after the real archive row is persisted, including deduplicated writes' do
-      Sequel::Migrator.run(db, Legion::Apollo::Local::MIGRATION_PATH, table: :schema_migrations_apollo_local)
-
       2.times do
         plan = curator.prepare_archive(messages: messages, conversation_id: conversation_id)
         expect(curator.persist_archive(payload: plan[:payload], backend: plan[:backend])).to be true
         expect(plan[:retained_messages]).to eq(messages.last(1))
       end
 
-      expect(db[:local_knowledge].count).to eq(1)
-      row = db[:local_knowledge].first
+      expect(archive_rows.count).to eq(1)
+      row = archive_rows.first
       expect(row[:content]).to include(messages[0][:content], messages[1][:content])
       expect(Legion::JSON.load(row[:tags])).to include('llm_conversation_history', "conversation:#{conversation_id}")
     end

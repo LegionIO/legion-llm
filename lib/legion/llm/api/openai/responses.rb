@@ -2,6 +2,10 @@
 
 require 'securerandom'
 require 'legion/logging/helper'
+require 'legion/llm/api/debug_formats'
+require 'legion/llm/api/openai/reply'
+require 'legion/llm/api/stream_assembler'
+require 'legion/llm/inference/steps/human_turn'
 require 'legion/llm/types'
 require 'legion/llm/api/client_translators/openai_responses'
 
@@ -11,6 +15,7 @@ module Legion
       module OpenAI
         module Responses
           extend Legion::Logging::Helper
+          extend Legion::LLM::API::ClientTranslators::SharedExtractors
 
           def self.registered(app)
             log.debug('[llm][api][openai][responses] registering POST /v1/responses + /api/llm/inference/v1/responses')
@@ -30,18 +35,14 @@ module Legion
               request_id = "resp_#{SecureRandom.hex(16)}"
 
               input = body[:input]
-              messages = case input
-                         when Array
-                           Responses.normalize_input_array(input)
-                         when String
-                           [{ role: 'user', content: input }]
-                         else
-                           halt 400, { 'Content-Type' => 'application/json' },
-                                Legion::JSON.dump({ error: { message: 'input is required (string or array)',
-                                                             type: 'invalid_request_error', code: nil } })
-                         end
+              unless input.is_a?(Array) || input.is_a?(String)
+                halt 400, { 'Content-Type' => 'application/json' },
+                     Legion::JSON.dump({ error: { message: 'input is required (string or array)',
+                                                  type: 'invalid_request_error', code: nil } })
+              end
 
-              messages = [{ role: 'system', content: body[:instructions].to_s }] + messages if body[:instructions]
+              translator = Legion::LLM::API::ClientTranslators::OpenAIResponses.new
+              system, messages = translator.build_system_and_messages(input: input, instructions: body[:instructions])
 
               model = body[:model] || Legion::Settings[:llm][:default_model] || 'default'
               streaming = body[:stream] == true
@@ -55,13 +56,7 @@ module Legion
 
               tool_declarations = Responses.build_tool_declarations(body[:tools])
 
-              ext_provider = env['HTTP_X_LEGION_PROVIDER'] || body[:provider]
-              ext_tier     = env['HTTP_X_LEGION_TIER']     || body[:tier]
-              ext_instance = env['HTTP_X_LEGION_INSTANCE'] || body[:instance]
-
-              routing = { provider: ext_provider, instance: ext_instance, model: model }.compact
-              extra   = {}
-              extra[:tier] = ext_tier.to_sym if ext_tier
+              controls = Legion::LLM::API::OpenAI::Responses.inference_controls(body: body, env: env, model: model)
 
               log.info(
                 "[llm][api][openai][responses] action=accepted request_id=#{request_id} " \
@@ -69,47 +64,72 @@ module Legion
               )
 
               effective_caller = build_server_caller(source: 'openai_responses', path: request.path, env: env)
+              conversation = Legion::LLM::API::ClientTranslators::OpenAIResponses.conversation_id(body: body, env: env)
+              require_current_history!(conversation_id: conversation, requested_by: effective_caller[:requested_by], input: input)
+              current = (input.is_a?(Array) ? input.last : input) unless Legion::LLM::API::DebugFormats.canonical_format?(env) || Legion::LLM::API::DebugFormats.echo_request?(env)
+              origin = Legion::LLM::Inference::Steps::HumanTurn.origin(body: body, env: env, current: current, conversation: conversation)
+              reply = Legion::LLM::API::OpenAI::Reply.new(request_id: request_id, caller: effective_caller, origin: origin, client_id: nil)
 
               require 'legion/llm/inference/request' unless defined?(Legion::LLM::Inference::Request)
               require 'legion/llm/inference/executor' unless defined?(Legion::LLM::Inference::Executor)
 
               inference_request = Legion::LLM::Inference::Request.build(
-                history_mode: history_mode,
-                id:           request_id,
-                messages:     messages,
-                routing:      routing,
-                tools:        tool_declarations,
-                caller:       effective_caller,
-                stream:       streaming,
-                cache:        { strategy: :default, cacheable: true },
-                extra:        extra.empty? ? {} : extra
+                history_mode:    history_mode,
+                id:              request_id,
+                messages:        messages,
+                system:          system,
+                tools:           tool_declarations,
+                caller:          effective_caller,
+                conversation_id: conversation,
+                metadata:        body[:previous_response_id] ? origin.merge(external_refs: { previous_response: body[:previous_response_id] }) : origin,
+                stream:          streaming,
+                cache:           { strategy: :default, cacheable: true },
+                **controls
               )
 
               executor = Legion::LLM::Inference::Executor.new(inference_request)
+              executor.client_closed = env['puma.connection_closed?'] if env['puma.connection_closed?']
 
               if streaming
+                preflight = executor.stream_preflight!
                 content_type 'text/event-stream'
                 headers 'Cache-Control'     => 'no-cache',
                         'Connection'        => 'keep-alive',
                         'X-Accel-Buffering' => 'no'
 
-                stream do |out|
-                  Responses.stream_response(out, executor, request_id: request_id, model: model, upstream_body: body)
+                rendered = stream do |out|
+                  Legion::LLM::API::OpenAI::Responses.stream_response(
+                    out, executor, request_id: reply.wire_id, model: model, upstream_body: body, env: env, reply: reply,
+                    initial_lane: preflight
+                  )
+                rescue Legion::LLM::API::StreamAssembler::StreamClosed, IOError, Errno::EPIPE => e
+                  handle_exception(e, level: :warn, operation: 'llm.api.openai.responses.disconnect', request_id: request_id)
                 rescue StandardError => e
                   handle_exception(e, level: :error, handled: false, operation: 'llm.api.openai.responses.stream', request_id: request_id)
                   out << Legion::LLM::API::ClientTranslators::OpenAIResponses.format_sse_event(
-                    event: 'error', payload: { type: 'server_error', message: e.message }
+                    event: 'error', payload: { type: 'server_error', message: 'The request could not be completed.' }
                   )
                 end
+                Legion::LLM::API::ResponseDelivery.wrap(env: env, body: rendered)
               else
                 pipeline_response = executor.call_responses(body: body, stream: false)
-                response_body = Responses.format_response(pipeline_response, request_id: request_id, model: model)
+                response_body = Legion::LLM::API::OpenAI::Responses.format_response(pipeline_response, request_id: reply.wire_id, model: model)
 
                 log.info("[llm][api][openai][responses] action=complete request_id=#{request_id} model=#{response_body[:model]}")
                 content_type :json
                 status 200
-                Legion::JSON.dump(response_body)
+                reply.serialize(body: response_body, response: pipeline_response, executor: executor, env: env)
               end
+            rescue Legion::LLM::Errors::InvalidRequest => e
+              translate_invalid_request(e, dialect: :openai, operation: 'llm.api.openai.responses.invalid_request')
+            rescue Legion::LLM::Errors::InvalidHeader => e
+              translate_invalid_header(e, operation: 'llm.api.openai.responses.invalid_header')
+            rescue Legion::LLM::Errors::NoLaneAvailable => e
+              translate_no_lane_available(e, operation: 'llm.api.openai.responses.no_lane_available')
+            rescue Legion::LLM::Errors::EscalationExhausted => e
+              translate_escalation_exhausted(e, operation: 'llm.api.openai.responses.escalation_exhausted')
+            rescue Legion::LLM::Errors::RoutingRejected => e
+              translate_routing_rejected(e, dialect: :openai, operation: 'llm.api.openai.responses.routing_rejected')
             rescue Legion::LLM::AuthError => e
               handle_exception(e, level: :error, handled: true, operation: 'llm.api.openai.responses.auth')
               halt 401, { 'Content-Type' => 'application/json' },
@@ -129,49 +149,23 @@ module Legion
             end
           end
 
+          def self.inference_controls(body:, env:, model:, **)
+            provider = env['HTTP_X_LEGION_PROVIDER'] || body[:provider]
+            tier = env['HTTP_X_LEGION_TIER'] || body[:tier]
+            instance = env['HTTP_X_LEGION_INSTANCE'] || body[:instance]
+            controls = Legion::LLM::API::ClientTranslators::SharedExtractors.inference_controls(
+              body: body, env: env, provider: provider, instance: instance
+            )
+            hint = Legion::LLM::API::ClientTranslators::SharedExtractors.tier_hint(value: tier)
+            controls.merge(routing: { provider: provider, instance: instance, model: model }.compact, extra: { tier: hint }.compact)
+          end
+
           def self.normalize_input_array(input)
-            messages = []
-            pending_tool_calls = []
-
-            input.each do |item|
-              item = item.transform_keys(&:to_sym) if item.respond_to?(:transform_keys)
-              case item[:type]&.to_s
-              when 'function_call'
-                pending_tool_calls << {
-                  id:        item[:call_id] || item[:id],
-                  name:      item[:name].to_s,
-                  arguments: item[:arguments].is_a?(String) ? item[:arguments] : Legion::JSON.dump(item[:arguments] || {})
-                }
-              when 'function_call_output'
-                flush_pending_tool_calls(messages, pending_tool_calls)
-                messages << { role: 'tool', tool_call_id: item[:call_id], content: item[:output].to_s }
-              else
-                flush_pending_tool_calls(messages, pending_tool_calls)
-                role = item[:role]&.to_s
-                next unless role
-
-                role = 'system' if role == 'developer'
-
-                content = item[:content]
-                content = content.to_s if content && !content.is_a?(Array)
-                messages << { role: role, content: content }.compact
-              end
-            end
-            flush_pending_tool_calls(messages, pending_tool_calls)
-            messages
+            Legion::LLM::API::ClientTranslators::OpenAIResponses.new.normalize_input_array(input: input)
           end
 
           def self.flush_pending_tool_calls(messages, pending)
-            return if pending.empty?
-
-            messages << {
-              role:       'assistant',
-              content:    '',
-              tool_calls: pending.map do |tc|
-                { id: tc[:id], type: 'function', function: { name: tc[:name], arguments: tc[:arguments] } }
-              end
-            }
-            pending.clear
+            Legion::LLM::API::ClientTranslators::OpenAIResponses.new.flush_pending_tool_calls(messages: messages, pending: pending)
           end
 
           def self.build_tool_declarations(tools)
@@ -226,156 +220,29 @@ module Legion
             }
           end
 
-          def self.stream_response(out, executor, request_id:, model:, upstream_body: nil)
-            created_at = Time.now.to_i
-            seq = 0
-            in_progress_response = { id: request_id, object: 'response', created_at: created_at,
-                                     status: 'in_progress', model: model, output: [], usage: nil }
-
-            # response.created — envelope matches gateway format: { type:, response:, sequence_number: }
-            out << sse_event('response.created', {
-                               type:            'response.created',
-                               sequence_number: seq += 1,
-                               response:        in_progress_response
-                             })
-
-            out << sse_event('response.in_progress', {
-                               type:            'response.in_progress',
-                               sequence_number: seq += 1,
-                               response:        in_progress_response
-                             })
-
-            msg_id = "msg_#{SecureRandom.hex(12)}"
-            out << sse_event('response.output_item.added', {
-                               type:            'response.output_item.added',
-                               sequence_number: seq += 1,
-                               output_index:    0,
-                               item:            { id: msg_id, type: 'message', role: 'assistant',
-                                 content: [], status: 'in_progress' }
-                             })
-
-            out << sse_event('response.content_part.added', {
-                               type:            'response.content_part.added',
-                               sequence_number: seq += 1,
-                               output_index:    0,
-                               content_index:   0,
-                               item_id:         msg_id,
-                               part:            { type: 'output_text', text: '', annotations: [] }
-                             })
-
-            full_text = +''
-
-            pipeline_response = call_streaming_executor(executor, upstream_body: upstream_body) do |chunk|
-              # ANNOTATE (G3/L4-family, legacy tree): the provider boundary
-              # yields Canonical::Chunk — for a canonical chunk the .to_s
-              # fallback leaks the chunk's Ruby inspect string to the client
-              # as text. The flat legacy API tree (register_legacy) is a
-              # coordinated-wave deletion surface; fixed with the tree, not
-              # inline.
-              text = chunk.respond_to?(:content) ? chunk.content.to_s : chunk.to_s
-              next if text.empty?
-
-              full_text << text
-              out << sse_event('response.output_text.delta', {
-                                 type:            'response.output_text.delta',
-                                 sequence_number: seq += 1,
-                                 output_index:    0,
-                                 content_index:   0,
-                                 item_id:         msg_id,
-                                 delta:           text
-                               })
+          # Share the canonical emitter with the namespaced route. The
+          # compatibility API still forwards its upstream Responses body.
+          def self.stream_response(out, executor, request_id:, model:, upstream_body: nil, env: nil, reply: nil, initial_lane: nil, **)
+            translator = Legion::LLM::API::ClientTranslators::OpenAIResponses.new
+            emitter = translator.events_emitter(out, request_id: request_id, model: model)
+            assembler = Legion::LLM::API::StreamAssembler.new(
+              emitter: emitter, request_id: request_id, model: model, initial_lane: initial_lane || { id: 'unknown:pending' }
+            )
+            response = call_streaming_executor(executor, upstream_body: upstream_body, stream_observer: assembler) do |chunk|
+              # Legacy callers can provide string deltas at the HTTP boundary.
+              chunk = Legion::Extensions::Llm::Canonical::Chunk.text_delta(request_id: request_id, delta: chunk) if chunk.is_a?(String)
+              assembler.push(chunk)
             end
-
-            routing = pipeline_response.routing || {}
-            tokens  = pipeline_response.tokens || {}
-            resolved_model = (routing[:model] || routing['model'] || model).to_s
-            usage = build_usage(tokens)
-            function_calls = build_output_tool_calls(pipeline_response)
-
-            out << sse_event('response.output_text.done', {
-                               type:            'response.output_text.done',
-                               sequence_number: seq += 1,
-                               output_index:    0,
-                               content_index:   0,
-                               item_id:         msg_id,
-                               text:            full_text
-                             })
-
-            out << sse_event('response.content_part.done', {
-                               type:            'response.content_part.done',
-                               sequence_number: seq += 1,
-                               output_index:    0,
-                               content_index:   0,
-                               item_id:         msg_id,
-                               part:            { type: 'output_text', text: full_text, annotations: [] }
-                             })
-
-            completed_item = { id: msg_id, type: 'message', role: 'assistant', status: 'completed',
-                               content: [{ type: 'output_text', text: full_text, annotations: [] }] }
-            out << sse_event('response.output_item.done', {
-                               type:            'response.output_item.done',
-                               sequence_number: seq += 1,
-                               output_index:    0,
-                               item:            completed_item
-                             })
-
-            function_calls.each_with_index do |function_call, index|
-              output_index = index + 1
-              in_progress_item = function_call.merge(status: 'in_progress', arguments: '')
-
-              out << sse_event('response.output_item.added', {
-                                 type:            'response.output_item.added',
-                                 sequence_number: seq += 1,
-                                 output_index:    output_index,
-                                 item:            in_progress_item
-                               })
-
-              out << sse_event('response.function_call_arguments.delta', {
-                                 type:            'response.function_call_arguments.delta',
-                                 sequence_number: seq += 1,
-                                 output_index:    output_index,
-                                 item_id:         function_call[:id],
-                                 delta:           function_call[:arguments]
-                               })
-
-              out << sse_event('response.function_call_arguments.done', {
-                                 type:            'response.function_call_arguments.done',
-                                 sequence_number: seq += 1,
-                                 output_index:    output_index,
-                                 item_id:         function_call[:id],
-                                 arguments:       function_call[:arguments]
-                               })
-
-              out << sse_event('response.output_item.done', {
-                                 type:            'response.output_item.done',
-                                 sequence_number: seq += 1,
-                                 output_index:    output_index,
-                                 item:            function_call
-                               })
-            end
-
-            out << sse_event('response.completed', {
-                               type:            'response.completed',
-                               sequence_number: seq + 1,
-                               response:        {
-                                 id:         request_id,
-                                 object:     'response',
-                                 created_at: created_at,
-                                 status:     'completed',
-                                 model:      resolved_model,
-                                 output:     [completed_item, *function_calls],
-                                 usage:      usage
-                               }
-                             })
-
-            log.info("[llm][api][openai][responses] action=stream_complete request_id=#{request_id} model=#{resolved_model}")
+            assembler.finalize(response)
+            log.info("[llm][api][openai][responses] action=stream_complete request_id=#{request_id}")
+            reply&.stream_finished!(assembler: assembler, emitter: emitter, executor: executor, env: env)
           end
 
-          def self.call_streaming_executor(executor, upstream_body: nil, &)
+          def self.call_streaming_executor(executor, upstream_body: nil, stream_observer: nil, **, &)
             if executor.respond_to?(:call_responses)
-              executor.call_responses(body: upstream_body, stream: true, &)
+              executor.call_responses(body: upstream_body, stream: true, stream_observer: stream_observer, &)
             else
-              executor.call_stream(&)
+              executor.call_stream(stream_observer: stream_observer, &)
             end
           end
 
@@ -383,25 +250,8 @@ module Legion
             Legion::LLM::API::ClientTranslators::OpenAIResponses.format_sse_event(event: name, payload: payload)
           end
 
-          def self.build_output_tool_calls(pipeline_response)
-            tools_data = pipeline_response.respond_to?(:tools) ? pipeline_response.tools : nil
-            return [] unless tools_data.is_a?(Array) && !tools_data.empty?
-
-            tools_data.filter_map do |tc|
-              name = tc.respond_to?(:name) ? tc.name : (tc[:name] || tc['name'])
-              args = tc.respond_to?(:arguments) ? tc.arguments : (tc[:arguments] || tc['arguments'] || {})
-              tc_id = tc.respond_to?(:id) ? tc.id : (tc[:id] || tc['id'] || "call_#{SecureRandom.hex(8)}")
-              next unless name
-
-              {
-                type:      'function_call',
-                id:        "fc_#{SecureRandom.hex(12)}",
-                call_id:   tc_id,
-                name:      name.to_s,
-                arguments: args.is_a?(String) ? args : Legion::JSON.dump(args),
-                status:    'completed'
-              }
-            end
+          def self.build_output_tool_calls(pipeline_response, **)
+            Legion::LLM::API::ClientTranslators::OpenAIResponses.new.output_tool_items(response: pipeline_response)
           end
 
           def self.extract_token(tokens, key)

@@ -21,10 +21,11 @@ module Legion
                 app.post '/v1/conversations/:id/items' do
                   require_llm!
                   conv_id = params[:id]
-                  body    = parse_request_body
+                  history_key = Legion::LLM::Inference::Conversation.history_key(conversation_id: conv_id, requested_by: identity_caller_hash(env)[:requested_by])
+                  body = parse_request_body
                   validate_required!(body, :role, :content)
 
-                  unless Inference::Conversation.conversation_exists?(conv_id)
+                  unless Legion::LLM::Inference::Conversation.conversation_exists?(history_key)
                     halt 404, { 'Content-Type' => 'application/json' },
                          Legion::JSON.dump({ error: { message: "Conversation '#{conv_id}' not found.",
                                                       type: 'invalid_request_error', code: 'conversation_not_found' } })
@@ -33,7 +34,9 @@ module Legion
                   role    = body[:role].to_sym
                   content = body[:content]
 
-                  msg = Inference::Conversation.append(conv_id, role: role, content: content)
+                  msg = Legion::LLM::Inference::Conversation.append(history_key, role: role, content: content)
+                  halt 404, openai_error('Conversation not found.', type: 'invalid_request_error', code: 'conversation_not_found', status_code: 404) unless msg
+
                   log.debug("[llm][api][openai][items] action=create conv_id=#{conv_id} item_id=#{msg[:id]} role=#{role}")
 
                   content_type :json
@@ -55,25 +58,17 @@ module Legion
                 app.get '/v1/conversations/:id/items' do
                   require_llm!
                   conv_id = params[:id]
+                  history_key = Legion::LLM::Inference::Conversation.history_key(conversation_id: conv_id, requested_by: identity_caller_hash(env)[:requested_by])
                   limit   = params[:limit]&.to_i || 100
                   after   = params[:after]
 
-                  unless Inference::Conversation.conversation_exists?(conv_id)
+                  unless Legion::LLM::Inference::Conversation.conversation_exists?(history_key)
                     halt 404, { 'Content-Type' => 'application/json' },
                          Legion::JSON.dump({ error: { message: "Conversation '#{conv_id}' not found.",
                                                       type: 'invalid_request_error', code: 'conversation_not_found' } })
                   end
 
-                  # Check conversation tombstone
-                  conv_meta = Inference::Conversation.read_metadata(conv_id) || {}
-                  if conv_meta[:title] == '__deleted__'
-                    halt 404, { 'Content-Type' => 'application/json' },
-                         Legion::JSON.dump({ error: { message: "Conversation '#{conv_id}' not found.",
-                                                      type: 'invalid_request_error', code: 'conversation_not_found' } })
-                  end
-
-                  msgs = Inference::Conversation.messages(conv_id)
-                  msgs = msgs.reject { |m| m[:__deleted__] }
+                  msgs = Legion::LLM::Inference::Conversation.messages(history_key, visible_only: true)
 
                   if after
                     idx = msgs.index { |m| m[:id] == after }
@@ -101,15 +96,16 @@ module Legion
                 app.get '/v1/conversations/:id/items/:item_id' do
                   require_llm!
                   conv_id = params[:id]
+                  history_key = Legion::LLM::Inference::Conversation.history_key(conversation_id: conv_id, requested_by: identity_caller_hash(env)[:requested_by])
                   item_id = params[:item_id]
 
-                  unless Inference::Conversation.conversation_exists?(conv_id)
+                  unless Legion::LLM::Inference::Conversation.conversation_exists?(history_key)
                     halt 404, { 'Content-Type' => 'application/json' },
                          Legion::JSON.dump({ error: { message: "Conversation '#{conv_id}' not found.",
                                                       type: 'invalid_request_error', code: 'conversation_not_found' } })
                   end
 
-                  msgs = Inference::Conversation.raw_messages(conv_id)
+                  msgs = Legion::LLM::Inference::Conversation.messages(history_key, visible_only: true)
                   msg  = msgs.find { |m| m[:id] == item_id }
 
                   unless msg
@@ -131,15 +127,16 @@ module Legion
                 app.delete '/v1/conversations/:id/items/:item_id' do
                   require_llm!
                   conv_id = params[:id]
+                  history_key = Legion::LLM::Inference::Conversation.history_key(conversation_id: conv_id, requested_by: identity_caller_hash(env)[:requested_by])
                   item_id = params[:item_id]
 
-                  unless Inference::Conversation.conversation_exists?(conv_id)
+                  unless Legion::LLM::Inference::Conversation.conversation_exists?(history_key)
                     halt 404, { 'Content-Type' => 'application/json' },
                          Legion::JSON.dump({ error: { message: "Conversation '#{conv_id}' not found.",
                                                       type: 'invalid_request_error', code: 'conversation_not_found' } })
                   end
 
-                  msg = Legion::LLM::Inference::Conversation.tombstone_item(conversation_id: conv_id, item_id: item_id)
+                  msg = Legion::LLM::Inference::Conversation.tombstone_item(conversation_id: history_key, item_id: item_id)
 
                   unless msg
                     halt 404, { 'Content-Type' => 'application/json' },

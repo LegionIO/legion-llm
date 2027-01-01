@@ -81,6 +81,58 @@ RSpec.describe Legion::LLM::Inference::ContextAccounting do
     end
   end
 
+  describe 'the submitted context', :ssot_v3 do
+    let(:inference) { Legion::LLM::Inference }
+    let(:prior) { inference::Request.canonicalize_messages([{ role: :user, content: 'Earlier question' }, { role: :assistant, content: 'Earlier answer' }]) }
+    let(:submitted) { [] }
+    let(:meter) { [] }
+    let(:audit) { [] }
+
+    before do
+      Legion::Settings[:llm][:rag][:enabled] = true
+      allow(Legion::LLM).to receive(:started?).and_return(true)
+      stub_native_provider(input_tokens: 41, output_tokens: 9)
+      allow_any_instance_of(SsotStubCallable).to receive(:chat).and_wrap_original do |original, messages, **options|
+        submitted << messages
+        original.call(messages, **options)
+      end
+      allow(inference::Steps::Metering).to receive(:publish_or_spool) { |event| meter << event }
+      allow(Legion::LLM::Audit).to receive(:emit_prompt) { |event| audit << event }
+    end
+
+    after { inference::Conversation.reset! }
+
+    %i[replay delta].each do |mode|
+      it "counts retained history and retrieval once for #{mode} without changing reported usage" do
+        input = mode == :replay ? prior : []
+        request = inference::Request.build(
+          conversation_id: SecureRandom.uuid, history_mode: mode, context_strategy: :rag, tool_choice: { mode: :none },
+          messages: [*input, { role: :user, content: 'Find the schedule' }]
+        )
+        inference::Conversation.ingest_turn(conversation_id: request.conversation_id, messages: [prior.first], generated_messages: [], assistant_message: prior.last)
+        executor = inference::Executor.new(request)
+        allow(executor).to receive(:apollo_available?).and_return(true)
+        allow(executor).to receive(:apollo_retrieve).and_return(success: true, count: 1, entries: [{ content_type: 'fact', content: 'Retrieved schedule' }])
+
+        response = executor.call
+        expect(submitted.length).to eq(1)
+        text = submitted.first.map(&:text).join
+        expect(text.scan('Earlier answer').length).to eq(1)
+        expect(text.scan('Retrieved schedule').length).to eq(1)
+        expected = described_class.estimate_message_tokens(submitted.first)
+        expect(meter.first).to include(input_tokens: 41, output_tokens: 9, total_tokens: 50)
+        [response.audit, audit.first, meter.first].each do |result|
+          accounting = result.fetch(:context_accounting)
+          expect(accounting[:tokens][:loaded_history_estimated_tokens]).to be_positive
+          expect(accounting[:tokens][:rag_injected_estimated_tokens]).to be_positive
+          expect(accounting[:tokens][:final_context_estimated_tokens]).to eq(expected)
+          expect(accounting[:reconciliation]).to include(estimated_input_tokens: expected, delta_tokens: 41 - expected)
+          expect(accounting[:events].count { |event| event[:event_type] == :provider_reconciliation }).to eq(1)
+        end
+      end
+    end
+  end
+
   describe '.estimate_json_tokens' do
     it 'estimates tokens from serialized JSON' do
       value = { name: 'test_tool', description: 'A tool' }

@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require 'digest/sha2'
 require 'securerandom'
 require 'legion/logging/helper'
 require 'legion/extensions/llm'
@@ -72,11 +73,12 @@ module Legion
               params:          params,
               thinking:        thinking,
               stream:          body[:stream] == true,
-              conversation_id: resolve_conversation_id(body, env),
+              conversation_id: self.class.conversation_id(body: body, env: env) || "conv_#{SecureRandom.hex(8)}",
               caller:          nil,
               routing:         legion_routing_from_env(env),
               metadata:        {
                 client_model:      body[:model],
+                routing_headers:   Legion::LLM::API::ClientTranslators::SharedExtractors.routing_headers(env: env),
                 anthropic_version: body[:anthropic_version],
                 history_mode:      :replay,
                 tier:              env['HTTP_X_LEGION_TIER'],
@@ -86,15 +88,52 @@ module Legion
             )
           end
 
+          def self.conversation_id(body:, env:, **)
+            env['HTTP_X_LEGION_CONVERSATION_ID'] || body[:conversation_id] || env['HTTP_THREAD_ID'] || env['HTTP_X_CLAUDE_CODE_SESSION_ID']
+          end
+
+          # Both Messages routes accept a completed call and its typed result.
+          # Neither block can become a pending request to execute a tool.
+          def self.completed_server_messages(content:, **)
+            pending = {}
+            messages = []
+            content.each do |raw|
+              next unless raw.is_a?(Hash)
+
+              block = raw.transform_keys(&:to_sym)
+              id = block[:id]
+              case block[:type].to_s
+              when 'server_tool_use'
+                return [] unless id.is_a?(String) && !id.empty? && !pending.key?(id) && block[:input].is_a?(Hash)
+                return [] unless block[:name].is_a?(String) && !block[:name].empty?
+
+                pending[id] = block
+              when 'server_tool_result'
+                action = pending.delete(id)
+                parts = block[:content]
+                return [] unless action && parts.is_a?(Array) && parts.one? && parts.first.is_a?(Hash)
+
+                row = parts.first.transform_keys(&:to_sym)
+                return [] unless row[:type].to_s == 'text' && row[:text].is_a?(String)
+
+                call = { id: id, name: action[:name], arguments: action[:input], source: :mcp,
+                         status: block[:is_error] ? :error : :success, result: row[:text] }
+                messages << { role: :assistant, content: '', tool_calls: [call] }
+                messages << { role: :tool, tool_call_id: id, name: action[:name], content: row[:text] }
+              end
+            end
+            pending.empty? ? messages : []
+          end
+
           # Build an Inference::Request from a parsed Canonical::Request +
           # the raw env (the executor still consumes Inference::Request as of
           # P4a; this is the Phase-5 bridge).
-          def build_inference_request(canonical_request, request_id:, server_caller:, modality: nil)
+          def build_inference_request(canonical_request, request_id:, server_caller:, modality: nil, origin: {}, **)
             tool_defs = build_tool_definitions(canonical_request.tools)
 
             extra = {}
             tier = canonical_request.metadata[:tier]
-            extra[:tier] = tier.to_sym if tier
+            extra[:tier] = Legion::LLM::API::ClientTranslators::SharedExtractors.tier_hint(value: tier) unless tier.nil?
             routing_explicit = canonical_request.metadata[:routing_explicit]
             extra[:routing_explicit] = routing_explicit if routing_explicit
 
@@ -123,33 +162,13 @@ module Legion
               thinking:        canonical_request.thinking,
               cache:           { strategy: :default, cacheable: true },
               extra:           extra,
-              metadata:        canonical_request.metadata
+              metadata:        canonical_request.metadata.except(:human_turn, :routing_headers).merge(origin)
             }
 
             apply_canonical_params_to_inference(request_kwargs, canonical_request.params,
                                                 canonical_metadata: canonical_request.metadata)
 
             Legion::LLM::Inference::Request.build(**request_kwargs)
-          end
-
-          # Anthropic tool_choice shapes:
-          #   {type: 'auto'}            → :auto
-          #   {type: 'any'}             → :any (force-some-tool)
-          #   {type: 'tool', name: 'X'} → {type: 'tool', name: 'X'}
-          #   {type: 'none'}            → :none
-          def extract_tool_choice(raw)
-            return nil if raw.nil?
-
-            case raw
-            when Hash
-              symbolized = raw.transform_keys(&:to_sym)
-              type = symbolized[:type].to_s
-              return symbolized if type == 'tool' && symbolized[:name]
-
-              %w[auto any none required].include?(type) ? type.to_sym : symbolized
-            when String, Symbol
-              raw.to_sym
-            end
           end
 
           # Non-streaming response formatting — pipeline_response is an
@@ -176,6 +195,24 @@ module Legion
             }
           end
 
+          # Both Messages routes project completed executions before the final
+          # assistant response and preserve the order of pending handoffs.
+          def format_content(tool_calls:, text:, thinking: nil, **)
+            blocks = []
+            completed, pending = tool_calls.partition { |tc| tc[:server_tool] && !tc[:result].nil? }
+            completed.each do |tc|
+              blocks << tool_use_block(call: tc)
+              result_block = { type: 'server_tool_result', id: tc[:id], content: [{ type: 'text', text: serialize_result(tc[:result]) }] }
+              result_block[:is_error] = true if tc[:error]
+              blocks << result_block
+            end
+
+            blocks << thinking if thinking
+            blocks << { type: 'text', text: text } unless text.empty? && !tool_calls.empty?
+            pending.each { |tc| blocks << tool_use_block(call: tc) }
+            blocks
+          end
+
           def format_error(error, status_code: 500, type: 'api_error')
             [status_code, { type: 'error', error: { type: type, message: error.respond_to?(:message) ? error.message : error.to_s } }]
           end
@@ -190,20 +227,23 @@ module Legion
           class Events
             include Legion::Logging::Helper
 
-            attr_reader :request_id
+            attr_reader :request_id, :completed_response_id
 
             def initialize(out:, request_id:, model:, conv_id: nil)
               @out = out
               @request_id = request_id
               @model = model
               @conv_id = conv_id
+              @next_block = 0
+              @wire_index = 0
+              @waiting_blocks = {}
             end
 
             def on_start(model:, request_id:, input_tokens:)
               emit('message_start', {
                      type:    'message_start',
                      message: {
-                       id:            request_id,
+                       id:            @request_id || request_id,
                        type:          'message',
                        role:          'assistant',
                        content:       [],
@@ -230,6 +270,7 @@ module Legion
                      index: block_index,
                      delta: { type: 'text_delta', text: text }
                    })
+              @progress_digest&.update(text)
             end
 
             def on_text_close(block_index:)
@@ -245,19 +286,14 @@ module Legion
             end
 
             def on_thinking_delta(block_index:, text:, signature:)
-              unless text.to_s.empty?
-                emit('content_block_delta', {
-                       type:  'content_block_delta',
-                       index: block_index,
-                       delta: { type: 'thinking_delta', thinking: text }
-                     })
-              end
-              return if signature.to_s.empty?
+              _ = signature
+              # A signature is a block snapshot. Emit it exactly once on close.
+              return if text.to_s.empty?
 
               emit('content_block_delta', {
                      type:  'content_block_delta',
                      index: block_index,
-                     delta: { type: 'signature_delta', signature: signature }
+                     delta: { type: 'thinking_delta', thinking: text }
                    })
             end
 
@@ -298,8 +334,24 @@ module Legion
             end
 
             def on_tool_call_abort(block_index:, reason:)
-              # No client-visible abort primitive in the Anthropic protocol.
-              # Partial tool call was buffered and never emitted, or discarded.
+              _ = reason
+              # The client cannot retract an opened tool. Discard a waiting
+              # block silently, but terminate a published partial call.
+              @waiting_blocks.delete(block_index)
+              incomplete_tool_error if @open_tool_index == block_index
+            end
+
+            def progress_digest(**)
+              @progress_digest&.hexdigest
+            end
+
+            def on_tool_progress(block_index:, chunk:, **)
+              # Messages replays plain status blocks together with the answer.
+              # Start from the existing preamble and retain only its digest.
+              @progress_digest ||= Digest::SHA256.new.update(block_given? ? yield : '')
+              on_text_open(block_index: block_index)
+              on_text_delta(block_index: block_index, text: chunk.delta)
+              on_text_close(block_index: block_index)
             end
 
             def on_server_tool_result(block_index:, tool_call_id:, result_text:, error: nil)
@@ -319,6 +371,17 @@ module Legion
             end
 
             def on_message_delta(stop_reason:, output_tokens:)
+              return if @failed
+              return incomplete_tool_error if @open_tool_index
+
+              # A discarded tool can leave a gap. Only completed waiting
+              # blocks may become visible in this terminal flush.
+              @waiting_blocks.keys.sort.each do |index|
+                next unless @waiting_blocks[index].last[:type] == 'content_block_stop'
+
+                write_waiting_block(index: index)
+              end
+              @waiting_blocks.clear
               # N8/M7: an absent or unmapped stop state renders as 'error',
               # never a fabricated 'end_turn' — the client must be able to
               # tell a provider-declared completion from a stop the daemon
@@ -331,20 +394,66 @@ module Legion
             end
 
             def on_done(stop_reason:, usage:, model:)
-              _ = stop_reason
               _ = usage
               _ = model
+              return if @failed
+
               emit('message_stop', { type: 'message_stop' })
+              @completed_response_id = @request_id if %i[end_turn stop_sequence].include?(stop_reason)
             end
 
             def on_error(message:, type:, status_code:)
               _ = status_code
-              emit('error', { type: 'error', error: { type: type, message: message } })
+              return if @failed
+
+              @failed = true
+              @waiting_blocks.clear
+              write_event('error', { type: 'error', error: { type: type, message: message } })
             end
 
             private
 
+            def incomplete_tool_error
+              on_error(message: 'The request could not be completed.', type: 'api_error', status_code: 500)
+            end
+
+            # Late tool ownership and final thinking signatures can hold an
+            # earlier block open. Only defer subsequent blocks, never pings.
             def emit(event_name, payload)
+              return if @failed
+              return write_event(event_name, payload) unless payload.key?(:index)
+
+              index = payload.fetch(:index)
+              if index > @next_block
+                (@waiting_blocks[index] ||= []) << payload
+                return
+              end
+
+              write_block(payload)
+              return unless event_name == 'content_block_stop'
+
+              @waiting_blocks.size.times do
+                break unless @waiting_blocks.key?(@next_block)
+
+                write_waiting_block(index: @next_block)
+              end
+            end
+
+            def write_waiting_block(index:, **)
+              @waiting_blocks.delete(index).each { |payload| write_block(payload) }
+            end
+
+            def write_block(payload)
+              write_event(payload.fetch(:type), payload.merge(index: @wire_index))
+              @open_tool_index = payload.fetch(:index) if payload[:type] == 'content_block_start' && %w[tool_use server_tool_use].include?(payload.dig(:content_block, :type))
+              return unless payload[:type] == 'content_block_stop'
+
+              @open_tool_index = nil
+              @next_block = payload.fetch(:index) + 1
+              @wire_index += 1
+            end
+
+            def write_event(event_name, payload)
               @out << "event: #{event_name}\ndata: #{Legion::JSON.dump(payload)}\n\n"
             end
           end
@@ -356,7 +465,7 @@ module Legion
             return nil if canonical_chunk.nil?
 
             case canonical_chunk.type
-            when :text_delta
+            when :text_delta, :tool_progress
               {
                 type:  'content_block_delta',
                 index: canonical_chunk.block_index || 0,
@@ -435,14 +544,6 @@ module Legion
             body
           end
 
-          def resolve_conversation_id(body, env)
-            env['HTTP_X_LEGION_CONVERSATION_ID'] ||
-              body[:conversation_id] ||
-              env['HTTP_THREAD_ID'] ||
-              env['HTTP_X_CLAUDE_CODE_SESSION_ID'] ||
-              "conv_#{SecureRandom.hex(8)}"
-          end
-
           def extract_external_refs(body, env)
             refs = {
               body_conversation_id: body[:conversation_id],
@@ -470,7 +571,7 @@ module Legion
             when :assistant
               normalize_assistant_message(content)
             when :user
-              normalize_user_message(content)
+              normalize_user_message(content: content)
             else
               [{ role: role, content: extract_text_content(content) }]
             end
@@ -492,8 +593,7 @@ module Legion
               when 'tool_use'
                 tool_calls << { id: bs[:id], name: bs[:name], arguments: bs[:input] || {} }
               when 'thinking', 'redacted_thinking', 'server_tool_use', 'server_tool_result'
-                # Preserve the existing replay policy for thinking and completed
-                # daemon activity; neither becomes a client-owned pending call.
+                # Completed server exchanges are accounted for separately.
                 next
               else
                 raise Legion::LLM::Errors::InvalidRequest, "Unsupported assistant content block type: #{type}"
@@ -502,10 +602,10 @@ module Legion
 
             msg = { role: :assistant, content: canonical_message_content(parts: text_parts) }
             msg[:tool_calls] = tool_calls if tool_calls.any?
-            [msg]
+            self.class.completed_server_messages(content: content) << msg
           end
 
-          def normalize_user_message(content)
+          def normalize_user_message(content:, **)
             return [{ role: :user, content: content }] if content.is_a?(String)
             return [{ role: :user, content: content.to_s }] unless content.is_a?(Array)
 
@@ -532,6 +632,9 @@ module Legion
             messages << { role: :user, content: canonical_message_content(parts: parts) } unless parts.empty?
             messages.empty? ? [{ role: :user, content: '' }] : messages
           end
+
+          # Both registrations split mixed user/tool-result items at the same boundaries.
+          public :normalize_user_message
 
           # Both user images and tool-result images use the same source envelope.
           def anthropic_content_block(part:)
@@ -579,14 +682,7 @@ module Legion
           end
 
           def extract_params(body)
-            params = {
-              max_tokens:     body[:max_tokens],
-              temperature:    body[:temperature],
-              top_p:          body[:top_p],
-              top_k:          body[:top_k],
-              stop_sequences: body[:stop_sequences]
-            }.compact
-            params.empty? ? nil : params
+            Legion::LLM::API::ClientTranslators::SharedExtractors.generation_params(body: body)
           end
 
           # Map an Anthropic-style thinking block ({type:, budget_tokens:}) to
@@ -645,37 +741,13 @@ module Legion
 
           def build_content(pipeline_response)
             tool_calls = extract_tool_calls(pipeline_response)
-            blocks = []
+            msg = pipeline_response.respond_to?(:message) ? pipeline_response.message : nil
+            format_content(tool_calls: tool_calls, thinking: thinking_content_block(pipeline_response), text: extract_content_text(msg))
+          end
 
-            thinking_block = thinking_content_block(pipeline_response)
-            blocks << thinking_block if thinking_block
-
-            text = pipeline_response.respond_to?(:message) ? pipeline_response.message : nil
-            text_content = extract_content_text(text)
-
-            blocks << { type: 'text', text: text_content } unless text_content.empty? && !tool_calls.empty?
-
-            tool_calls.each do |tc|
-              # Anthropic wire: tool_use.input MUST be an object. A degraded
-              # provider output (raw numeric, unparsed JSON string) coerces to
-              # `{}` rather than violating the contract. The matrix harness
-              # asserts this typing per format (P6F2).
-              input = args_as_object(tc[:arguments])
-              if tc[:server_tool]
-                blocks << { type: 'server_tool_use', id: tc[:id], name: tc[:name], input: input }
-                if tc[:result]
-                  blocks << {
-                    type:    'server_tool_result',
-                    id:      tc[:id],
-                    content: [{ type: 'text', text: serialize_result(tc[:result]) }]
-                  }
-                end
-              else
-                blocks << { type: 'tool_use', id: tc[:id], name: tc[:name], input: input }
-              end
-            end
-
-            blocks.empty? ? [{ type: 'text', text: '' }] : blocks
+          def tool_use_block(call:, **)
+            # Anthropic input is always a JSON object, including degraded output.
+            { type: call[:server_tool] ? 'server_tool_use' : 'tool_use', id: call[:id], name: call[:name], input: args_as_object(call[:arguments]) }
           end
 
           # G3: the envelope carries the provider's Canonical::Thinking —
@@ -702,12 +774,15 @@ module Legion
             tools = pipeline_response.respond_to?(:tools) ? pipeline_response.tools : nil
             return [] if tools.nil?
 
-            Array(tools).map do |tc|
+            Array(tools).filter_map do |tc|
+              next if tc.source == :client && (tc.success? || tc.error? || !tc.result.nil? || !tc.error.nil?)
+
               {
                 id:          tc.id,
                 name:        tc.name,
                 arguments:   tc.arguments,
-                result:      tc.result,
+                result:      tc.result.nil? ? tc.error : tc.result,
+                error:       tc.error || tc.error?,
                 server_tool: server_tool_source?(tc.source)
               }
             end
@@ -751,6 +826,8 @@ module Legion
               'max_tokens'
             when :content_filter
               'content_filter'
+            when :pause_turn
+              'pause_turn'
             else
               'error'
             end

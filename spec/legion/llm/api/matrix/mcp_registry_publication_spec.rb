@@ -9,14 +9,14 @@ RSpec.describe '[matrix] MCP publication after trigger matching', type: :request
   let(:app) { MatrixHelper.app_class }
   let(:schema) { { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } }
   let(:remote_tool) { { name: 'late_remote', description: 'Current remote tool', input_schema: schema } }
-  let(:connection) { instance_double(Legion::MCP::Client::Connection, tools: remote_tools) }
+  let(:connection) { instance_double(Legion::MCP::Client::Connection, tools: remote_tools, disconnect: nil) }
 
   before do
     MatrixHelper.configure_for_fake!
     Legion::Settings::Extensions.reset!
     Legion::Settings[:llm][:rag][:enabled] = false
-    allow(Legion::MCP::Client::ServerRegistry).to receive(:healthy_servers).and_return('probe' => {})
-    allow(Legion::MCP::Client::Pool).to receive(:connection_for).with('probe').and_return(connection)
+    allow(Legion::MCP::Client::Connection).to receive(:new).with(name: 'probe', transport: :stdio).and_return(connection)
+    Legion::MCP::Client::ServerRegistry.register('probe', transport: :stdio)
     # Pool.all_tools remains real: it publishes the connection's tools into the
     # framework registry after trigger matching has already captured its view.
   end
@@ -24,6 +24,7 @@ RSpec.describe '[matrix] MCP publication after trigger matching', type: :request
   after do
     Legion::LLM::Inference::Background.shutdown
     Legion::LLM::Inference::Background.start
+    Legion::MCP::Client::Pool.reset!
     Legion::MCP::Client::ServerRegistry.deregister('probe')
     Legion::Settings::Extensions.reset!
     MatrixHelper.restore_started_state!
@@ -31,9 +32,16 @@ RSpec.describe '[matrix] MCP publication after trigger matching', type: :request
 
   %i[new replacement partial_failure].each do |publication|
     context "with #{publication} publication" do
-      # The real pool commits the first entry, then handles the invalid second
-      # entry by marking the server unhealthy and returning an empty result.
-      let(:remote_tools) { publication == :partial_failure ? [remote_tool, nil] : [remote_tool] }
+      # Both pool implementations handle a connection failure after the
+      # first registration by returning an empty discovery result.
+      let(:remote_tools) do
+        next [remote_tool] unless publication == :partial_failure
+
+        Enumerator.new do |stream|
+          stream << remote_tool
+          raise Legion::MCP::Client::ConnectionError, 'Fixture interrupted after publication'
+        end
+      end
 
       before do
         if publication == :replacement

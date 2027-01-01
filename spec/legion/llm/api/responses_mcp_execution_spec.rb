@@ -74,7 +74,7 @@ RSpec.describe 'Responses MCP execution contract' do
     restored = parsed.messages.first.tool_calls.first
     expect(restored).to have_attributes(id: call.id, name: call.name, source: :mcp, arguments: {}, result: result, status: :success)
     expect(restored.metadata).to include(mcp_server_label: 'legion')
-    expect(parsed.messages[1]).to have_attributes(role: :tool, tool_call_id: call.id, content: result)
+    expect(parsed.messages[1]).to have_attributes(role: :tool, tool_call_id: call.id, name: call.name, content: result)
     expect(parsed.messages.last.content).to eq('Continue.')
   end
 
@@ -87,6 +87,47 @@ RSpec.describe 'Responses MCP execution contract' do
                             error: { type: 'mcp_tool_execution_error', content: 'inventory unavailable' })
     parsed = translator.parse_request(input: wire[:output])
     expect(parsed.messages.first.tool_calls.first.status).to eq(:error)
+  end
+
+  it 'restores an issued parallel action only when both separate receipts reproduce its arguments and results' do
+    journal = Legion::LLM::Inference::Conversation
+    message = Legion::Extensions::Llm::Canonical::Message
+    scope = journal.history_key(conversation_id: SecureRandom.uuid, requested_by: { type: :human, principal_id: 'owner' })
+    calls = [completed, completed.with(id: 'other', arguments: { key: 'second' }, result: 'second result')]
+    question = message.build(role: :user, content: 'Inspect both.')
+    answer = message.build(role: :assistant, content: 'Inventory checked.')
+    action = message.build(role: :assistant, content: '', tool_calls: calls)
+    results = calls.map { |row| message.build(role: :tool, tool_call_id: row.id, name: row.name, content: row.result) }
+    receipt = journal.ingest_turn(conversation_id: scope, messages: [question], generated_messages: [action, *results], assistant_message: answer)
+    journal.record_rendered_reply(
+      conversation_id: scope, generation: receipt[:generation], prompt_id: receipt[:request_messages].first.fetch(:id),
+      message_id: receipt[:assistant_message].fetch(:id),
+      answer_digest: journal::ReplayState.signature(message: answer)
+    )
+    state = journal.replay_state(conversation_id: scope)
+    wire = translator.format_response(response_for(completed).with(tools: calls), request_id: 'parallel', model: 'test-model')
+    items = [question.to_h, *wire[:output], { role: 'user', content: 'Next?' }]
+    rows = translator.parse_request(input: items).messages
+    restored = state.restored_tool_messages(messages: rows, history: journal.messages(scope))
+    expect(restored.map(&:role)).to eq(%i[user assistant tool tool assistant user])
+    expect(restored[1].tool_calls.map(&:id)).to eq(calls.map(&:id))
+    expect(state.replayed_prompts(messages: restored).values).to eq([0])
+
+    altered = items.map { |item| item[:id] == 'other' ? item.merge(arguments: '{}') : item }
+    changed = translator.parse_request(input: altered).messages
+    expect(state.restored_tool_messages(messages: changed, history: journal.messages(scope))).to equal(changed)
+    expect(state.replayed_prompts(messages: changed)).to be_empty
+    expect(state.restored_tool_messages(messages: rows, history: journal.messages(scope).drop(1))).to equal(rows)
+  end
+
+  it 'normalizes empty assistant output annotations but preserves actual annotations and caller content' do
+    plain = { type: 'output_text', text: 'Ready.', annotations: [] }
+    cited = plain.merge(annotations: [{ type: 'file_citation', file_id: 'fixture' }])
+    rows = [plain, cited].map { |part| { type: 'message', role: 'assistant', content: [part] } }
+    parsed = translator.parse_request(input: rows)
+    expect(parsed.messages.first.content).to eq('Ready.')
+    expect(parsed.messages.last.content.first.metadata[:annotations]).to eq(cited[:annotations])
+    expect(plain[:annotations]).to eq([])
   end
 
   it 'keeps an executed MCP result complete when the following answer reaches its token limit' do

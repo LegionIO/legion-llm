@@ -34,7 +34,8 @@ RSpec.describe 'Namespaces::OpenAI::Embeddings' do
     it 'attributes an auto-routed vector to the selected model in the body, headers, and audit' do
       result = { vector: [0.1, 0.2], model: 'selected-embedding', provider: :ollama,
                  instance: 'primary', tier: :direct, tokens: 2 }
-      allow(Legion::LLM).to receive(:embed).and_return(result)
+      allow(Legion::LLM).to receive(:embed).and_call_original
+      allow(Legion::LLM::Call::Embeddings).to receive(:generate).and_return(result)
       allow(Legion::LLM::Audit).to receive(:emit_prompt)
 
       post '/v1/embeddings', Legion::JSON.dump({ input: 'Hello', model: 'legionio' }),
@@ -103,7 +104,7 @@ RSpec.describe 'Namespaces::OpenAI::Embeddings' do
            Legion::JSON.dump({ input: %w[Hello world], model: 'legionio' }),
            'CONTENT_TYPE' => 'application/json'
       expect(last_response.status).to eq(200)
-      expect(Legion::LLM).to have_received(:embed_batch).with(%w[Hello world], model: 'legionio')
+      expect(Legion::LLM).to have_received(:embed_batch).with(%w[Hello world], model: 'legionio', caller: hash_including(source: 'openai_embeddings'))
       body = Legion::JSON.load(last_response.body)
       expect(body[:data].map { |e| e[:index] }).to eq([0, 1])
       expect(body[:data].map { |e| e[:embedding] }).to eq([[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]])

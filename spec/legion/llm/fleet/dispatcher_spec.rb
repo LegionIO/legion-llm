@@ -34,6 +34,18 @@ RSpec.describe Legion::LLM::Fleet::Dispatcher do
   end
 
   describe '.dispatch' do
+    it 'rejects the withdrawn submit_once option before publishing a fleet request' do
+      allow(described_class).to receive(:fleet_available?).and_return(true)
+      expect(Legion::LLM::Fleet::TokenIssuer).not_to receive(:issue)
+      expect(Legion::Extensions::Llm::Transport::Messages::FleetRequest).not_to receive(:new)
+      expect do
+        described_class.dispatch(operation: :chat, request: {
+                                   provider: 'test', provider_instance: 'worker', model: 'reader',
+                                   execution_contract: 'exact_offering_v1', offering_id: 'off:v1:reader', submit_once: true
+                                 })
+      end.to raise_error(ArgumentError, /submit_once is not supported/)
+    end
+
     it 'returns fleet_unavailable when fleet is not available' do
       result = described_class.dispatch(
         operation: :chat,

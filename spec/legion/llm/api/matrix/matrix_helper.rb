@@ -13,6 +13,7 @@ require 'spec_helper'
 require 'rack/test'
 require 'sinatra/base'
 require 'sinatra/namespace'
+require 'legion/extensions/llm/openai/provider'
 
 require 'legion/llm/api/namespaces/helpers'
 require 'legion/llm/api/namespaces/anthropic/messages'
@@ -65,6 +66,16 @@ module MatrixHelper
   end
 
   module_function
+
+  # Exercise the installed provider's actual payload boundary without
+  # configuring credentials or constructing a network connection.
+  def openai_payload(request:)
+    Legion::Extensions::Llm::Openai::Provider.allocate.send(
+      :render_payload, request.messages, model: request.metadata.fetch(:model),
+      tools: request.tools, stream: request.stream, params: request.params,
+      thinking: request.thinking, tool_prefs: nil, schema: nil
+    )
+  end
 
   # Real Sinatra app with all three client-format routes mounted. Reused by
   # every matrix spec. Created once per spec via `let(:app) { MatrixHelper.app_class }`.

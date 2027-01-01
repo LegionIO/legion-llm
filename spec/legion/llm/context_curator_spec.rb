@@ -77,6 +77,16 @@ RSpec.describe Legion::LLM::Context::Curator do
       end
     end
 
+    it 'recognizes search counts without matching an unnumbered comment' do
+      rows = "lib/item.rb\n" * 15
+      ['1 match', '15 matches'].each do |count|
+        result = curator.distill_tool_result({ role: :tool, content: "#{count}\n#{rows}" })
+        expect(result[:content]).to start_with('Search returned')
+      end
+      note = curator.distill_tool_result({ role: :tool, content: "No match\n#{rows}" })
+      expect(note[:content]).to start_with('Tool result')
+    end
+
     context 'bash/run_command result exceeding threshold' do
       let(:content) { "#{"line\n" * 30}exit code: 0\n" }
       let(:msg) { { role: :tool, content: content, tool_name: :bash } }
@@ -119,6 +129,12 @@ RSpec.describe Legion::LLM::Context::Curator do
   # --- thinking block eviction ---
 
   describe '#strip_thinking' do
+    it 'keeps Markdown headings supplied by the user or system' do
+      content = "## Thinking ahead\nKeep the previous format.\n## Handoff\nTuesday"
+      rows = [:user, 'user', :system].map { |role| { role: role, content: content } }
+      expect(rows.map { |row| curator.strip_thinking(row) }).to eq(rows)
+    end
+
     context 'message contains a thinking block' do
       let(:content) { "<thinking>This is my internal reasoning that should be removed.</thinking>\nFinal answer here." }
       let(:msg) { { role: :assistant, content: content } }
@@ -216,6 +232,58 @@ RSpec.describe Legion::LLM::Context::Curator do
   # --- exchange folding ---
 
   describe '#fold_resolved_exchanges' do
+    it 'preserves unresolved replies and previously retained non-English text' do
+      start = [{ role: :user, content: 'Which import is next?' }, { role: :assistant, content: 'Check the second batch.' }]
+      answer = { role: :assistant, content: 'Four records.' }
+      ['Does the batch meet our agreement?', 'The disagreement is unresolved.', 'Do you agree？', 'I do not agree.',
+       'Yes, except this time.', 'Yesterday we changed the limit.', 'The correct unit is milliseconds.',
+       '“I agree.”', '¿Es correcto el límite?', '¡Sí!', 'はい、同意します。', 'Sí, pero solo esta vez.', 'D’accord ?', '同意しますか？', 'نعم؟'].each do |text|
+        rows = start + [{ role: :user, content: text }, answer]
+        expect(curator.fold_resolved_exchanges(rows)).to eq(rows), text
+      end
+    end
+
+    it 'recognizes a closing acknowledgment without altering the original message' do
+      ['Yes, I agree.', 'Yes, I understand the release check.', 'I agree！', 'Correct.', 'Understood.', 'Agree.', 'Agreed!', 'Yes.', 'Got it.', 'I see.', 'Exactly.', 'Right.'].each do |text|
+        rows = [{ role: :user, content: text }, { role: :assistant, content: 'The decision stands.' }]
+        result = curator.fold_resolved_exchanges(rows)
+        expect(result).to contain_exactly(include(role: :system, curated: true, original_content: "#{text}\nThe decision stands.")), text
+      end
+    end
+
+    it 'requires the final user and assistant pair to resolve the question' do
+      prompt = { role: :user, content: 'Which limit applies?' }
+      answer = { role: :assistant, content: 'Yes, that is correct.' }
+      confirmed = prompt.merge(content: 'I agree.')
+      [[prompt, answer], [confirmed, answer, prompt, answer], [confirmed, answer.merge(content: 'Which batch?')],
+       [confirmed, answer.merge(content: '')], [confirmed, answer.merge(tool_calls: [{ id: 'pending' }])]].each do |rows|
+        expect(curator.fold_resolved_exchanges(rows)).to eq(rows)
+      end
+    end
+
+    it 'does not consume an incomplete first pair when a later pair can fold' do
+      user = { role: :user, content: 'Can the first check proceed?' }
+      reply = { role: :assistant, content: 'Waiting for approval.' }
+      later = [{ role: :user, content: 'Yes.' }, { role: :assistant, content: 'The second check is complete.' }]
+      [{ content: nil }, { content: '  ' }, { status: 'in_progress' }, { status: :pending }, { status: 'incomplete' },
+       { tool_calls: [{ id: 'pending' }] }, { tool_call_id: 'pending' }, { agent_id: 'automation' }, { sidechain: true }].each do |attributes|
+        first = [user, reply.merge(attributes)]
+        projection = curator.fold_resolved_exchanges(first + later)
+        expect(projection.take(2)).to eq(first), attributes.inspect
+        expect(projection.last).to include(role: :system, original_content: later.map { |row| row[:content] }.join("\n"))
+      end
+    end
+
+    it 'keeps outstanding work visible even when the user agrees and the reply is short' do
+      user = { role: :user, content: 'I agree.' }
+      ['Waiting for approval.', 'Access grant pending.', 'The tool result is still pending.', 'Awaiting tool response.', 'Pending approval.'].each do |text|
+        rows = [user, { role: :assistant, content: text }]
+        expect(curator.fold_resolved_exchanges(rows)).to eq(rows), text
+      end
+      concluded = [user, { role: :assistant, content: 'There are no pending changes.' }]
+      expect(curator.fold_resolved_exchanges(concluded)).to contain_exactly(include(role: :system, curated: true))
+    end
+
     context 'exchange_folding disabled' do
       before { Legion::Settings[:llm][:context_curation][:exchange_folding] = false }
 
@@ -284,6 +352,27 @@ RSpec.describe Legion::LLM::Context::Curator do
         expect(file_reads.length).to eq(1)
         expect(file_reads.first[:content]).to include('updated version')
       end
+    end
+
+    it 'keeps submitted questions and answers about one file while replacing old file output' do
+      history = Legion::LLM::Inference::Conversation
+      key = history.history_key(conversation_id: conversation_id, requested_by: { type: :human, principal_id: 'reader' })
+      scoped = described_class.new(conversation_id: key)
+      message = Legion::Extensions::Llm::Canonical::Message
+      %w[north south].each do |room|
+        question = message.build(role: :user, content: "Read /library/catalog.txt for the #{room} room.")
+        answer = message.build(role: :assistant, content: "I read /library/catalog.txt for the #{room} room.")
+        history.ingest_turn(conversation_id: key, messages: [question], generated_messages: [], assistant_message: answer,
+                            history_mode: :delta, submission: SecureRandom.hex(32))
+      end
+      dialogue = history.messages(key, visible_only: true)
+      initial = { role: :tool, content: 'Read /library/catalog.txt first version' }
+      updated = initial.merge(content: 'Read /library/catalog.txt current version')
+      expect(scoped.evict_superseded([initial, *dialogue, updated])).to eq([*dialogue, updated])
+      altered = dialogue.first.merge(content: 'Read /library/catalog.txt for another matter.')
+      expect(scoped.evict_superseded([altered, updated])).to eq([updated])
+      copied = altered.except(:id)
+      expect(scoped.dedup_similar([altered, copied])).to eq([copied])
     end
 
     context 'different files' do
@@ -465,6 +554,12 @@ RSpec.describe Legion::LLM::Context::Curator do
         Legion::Settings[:llm][:context_curation][:llm_model] = 'qwen3.5:latest'
       end
 
+      it 'keeps conversation text out of the tool summary model' do
+        expect(Legion::LLM).not_to receive(:chat_direct)
+        rows = %w[user assistant system].map { |role| { role: role, content: 'long text ' * 20 } }
+        expect(rows.map { |row| curator.llm_distill_tool_result(row) }).to eq(rows)
+      end
+
       it 'calls LLM and returns its response' do
         content = 'x' * 200
         msg = { role: :tool, content: content }
@@ -493,6 +588,32 @@ RSpec.describe Legion::LLM::Context::Curator do
   # --- async curation does not block caller ---
 
   describe 'stored curation records' do
+    it 'stores a changed source or projection once and allows the policy to change back' do
+      history = Legion::LLM::Inference::Conversation
+      source = history.append(conversation_id, role: :tool, content: 'a' * 500)
+      generation = history.read_snapshot(conversation_id: conversation_id).generation
+      store = lambda do |row|
+        projection = curator.distill_tool_result(row)
+        curator.send(:store_curated, curated_messages: [projection], generation: generation)
+      end
+      config = Legion::Settings[:llm][:context_curation]
+      [12, 12, 24, 24, 12, 12].each do |limit|
+        config[:tool_preview_chars] = limit
+        expect(store.call(source)).to be(true)
+      end
+      changed = source.merge(content: "#{'a' * 499}b")
+      history.replace(conversation_id, [changed])
+      2.times { expect(store.call(changed)).to be(true) }
+      rows = history.raw_messages(conversation_id)
+      summaries = rows.filter_map { |row| Legion::JSON.load(row[:content]) if row[:source_id] == source[:id] }
+      expect(summaries.size).to eq(4)
+      expect(summaries.first[:content]).not_to eq(summaries[1][:content])
+      expect(summaries[2]).to eq(summaries.first)
+      expect(summaries.last[:content]).to eq(summaries.first[:content])
+      expect(summaries.last[:original_hash]).not_to eq(summaries.first[:original_hash])
+      expect(rows.count { |row| row[:curation_marker] }).to eq(4)
+    end
+
     it 'stores a marker when a curation pass does not modify any messages' do
       snapshot = Legion::LLM::Inference::Conversation.with_history_snapshot(conversation_id: conversation_id, create: true) { |view| view }
       curator.send(:store_curated, curated_messages: [{ role: :user, content: 'short message' }],
@@ -618,6 +739,45 @@ RSpec.describe Legion::LLM::Context::Curator do
     after do
       expect(Legion::LLM::Inference::Background.shutdown).to be true
       Legion::LLM::Inference::Background.start
+    end
+
+    it 'retains long dialogue when curating older turns and reading the resulting snapshot' do
+      Legion::Settings[:llm][:context_curation][:preserve_recent_turns] = 1
+      history = Legion::LLM::Inference::Conversation
+      human = history.append(conversation_id, role: :user, content: "#{'warehouse row ' * 20}The limit is seventeen.")
+      reply = history.append(conversation_id, role: :assistant, content: "#{'sample count ' * 20}There are sixteen.")
+      latest = history.append(conversation_id, role: :user, content: 'Does the shipment qualify?')
+      generation = history.with_history_snapshot(conversation_id: conversation_id, &:generation)
+      expect(curator.curate_turn(turn_messages: [latest], assistant_response: nil, generation: generation)).to be(true)
+      expect(Legion::LLM::Inference::Background.shutdown).to be(true)
+
+      raw = history.raw_messages(conversation_id)
+      expect(raw.filter_map { |row| row[:source_id] }).to be_empty
+      projection = curator.curated_messages(raw_messages: raw)
+      expect(projection.map { |row| row[:content] }).to eq([human, reply, latest].map { |row| row[:content] })
+    end
+
+    it 'distills all earlier turns when the preserved turn ends with a tool continuation' do
+      Legion::Settings[:llm][:context_curation][:preserve_recent_turns] = 1
+      history = Legion::LLM::Inference::Conversation
+      tools = 3.times.map do |i|
+        history.append(conversation_id, role: :user, content: "question #{i}")
+        history.append(conversation_id, role: :tool, content: "long tool result #{i} " * 30)
+      end
+      history.append(conversation_id, role: :assistant, content: 'complete')
+      generation = history.with_history_snapshot(conversation_id: conversation_id, &:generation)
+      expect(curator.curate_turn(turn_messages: [tools.last], assistant_response: 'complete', generation: generation)).to be(true)
+      expect(Legion::LLM::Inference::Background.shutdown).to be(true)
+      prior = history.raw_messages(conversation_id).filter_map { |row| row[:source_id] }
+      expect(prior).to eq(tools.first(2).map { |row| row[:id] })
+
+      Legion::LLM::Inference::Background.start
+      next_turn = history.append(conversation_id, role: :user, content: 'One more question.')
+      expect(curator.curate_turn(turn_messages: [next_turn], assistant_response: nil, generation: generation)).to be(true)
+      expect(Legion::LLM::Inference::Background.shutdown).to be(true)
+
+      summaries = history.raw_messages(conversation_id).filter_map { |row| row[:source_id] }
+      expect(summaries).to eq(tools.map { |row| row[:id] })
     end
 
     it 'submits work to the async pool without blocking' do

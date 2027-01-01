@@ -145,6 +145,8 @@ module Legion
         # events). Same envelope across /v1/messages, /v1/responses, and
         # /v1/chat/completions.
         class CanonicalEvents
+          include Legion::Logging::Helper
+
           def initialize(out)
             @out = out
             @done_emitted = false
@@ -217,13 +219,18 @@ module Legion
             emit_event({ type: 'tool_call_abort', block_index: block_index, reason: reason })
           end
 
-          def on_server_tool_result(block_index:, tool_call_id:, result_text:)
+          def on_tool_progress(block_index:, chunk:, **)
+            emit_event(chunk.to_h.merge(block_index: block_index))
+          end
+
+          def on_server_tool_result(block_index:, tool_call_id:, result_text:, error: nil, **)
             emit_event({
-                         type:         'server_tool_result',
-                         block_index:  block_index,
-                         tool_call_id: tool_call_id,
-                         result:       result_text
-                       })
+              type:         'server_tool_result',
+              block_index:  block_index,
+              tool_call_id: tool_call_id,
+              result:       result_text,
+              error:        error
+            }.compact)
           end
 
           def on_keep_alive

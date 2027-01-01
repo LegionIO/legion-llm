@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require 'digest/sha2'
 require 'securerandom'
 require 'time'
 require 'legion/logging/helper'
@@ -70,6 +71,7 @@ module Legion
               routing:         legion_routing_from_env(env),
               metadata:        {
                 client_model:            body[:model],
+                routing_headers:         Legion::LLM::API::ClientTranslators::SharedExtractors.routing_headers(env: env),
                 history_mode:            :replay,
                 tier:                    env['HTTP_X_LEGION_TIER'] || body[:tier],
                 routing_explicit:        legion_routing_explicit_from_env(env),
@@ -83,13 +85,13 @@ module Legion
             )
           end
 
-          def build_inference_request(canonical_request, request_id:, server_caller:, modality: nil)
+          def build_inference_request(canonical_request, request_id:, server_caller:, modality: nil, origin: {}, **)
             tool_defs = build_tool_definitions(canonical_request.tools)
 
             extra = {}
             tier = canonical_request.metadata[:tier]
             cwd = canonical_request.metadata[:cwd]
-            extra[:tier] = tier.to_sym if tier
+            extra[:tier] = Legion::LLM::API::ClientTranslators::SharedExtractors.tier_hint(value: tier) unless tier.nil?
             extra[:cwd] = cwd if cwd
             routing_explicit = canonical_request.metadata[:routing_explicit]
             extra[:routing_explicit] = routing_explicit if routing_explicit
@@ -114,7 +116,7 @@ module Legion
               thinking:        canonical_request.thinking,
               caller:          server_caller,
               conversation_id: canonical_request.conversation_id,
-              metadata:        metadata.compact,
+              metadata:        metadata.compact.merge(origin),
               stream:          canonical_request.stream == true,
               modality:        modality,
               cache:           { strategy: :default, cacheable: true },
@@ -125,31 +127,6 @@ module Legion
                                                 canonical_metadata: canonical_request.metadata)
 
             Legion::LLM::Inference::Request.build(**request_kwargs)
-          end
-
-          # OpenAI chat-completions tool_choice shapes:
-          #   "auto" / "none" / "required"                       → sym
-          #   {type: 'function', function: {name: 'X'}}          → {type: 'function', name: 'X'}
-          #   {type: 'function', name: 'X'} (lenient passthrough)→ {type: 'function', name: 'X'}
-          def extract_tool_choice(raw)
-            return nil if raw.nil?
-
-            case raw
-            when Hash
-              symbolized = raw.transform_keys(&:to_sym)
-              type = symbolized[:type].to_s
-              if type == 'function'
-                fn = symbolized[:function].is_a?(Hash) ? symbolized[:function].transform_keys(&:to_sym) : nil
-                name = symbolized[:name] || fn&.[](:name)
-                return { type: :function, name: name.to_s } if name
-
-                symbolized
-              else
-                %w[auto none required].include?(type) ? type.to_sym : symbolized
-              end
-            when String, Symbol
-              raw.to_sym
-            end
           end
 
           def format_response(pipeline_response, model:, request_id:, include_reasoning: false)
@@ -206,7 +183,7 @@ module Legion
             return nil if canonical_chunk.nil?
 
             case canonical_chunk.type
-            when :text_delta
+            when :text_delta, :tool_progress
               chunk_envelope({ content: canonical_chunk.delta.to_s })
             when :thinking_delta
               chunk_envelope({ reasoning_content: canonical_chunk.delta.to_s })
@@ -247,6 +224,8 @@ module Legion
             include Legion::Logging::Helper
             include ServerToolTranscript
 
+            attr_reader :completed_response_id
+
             def initialize(out:, request_id:, model:, conv_id: nil, include_reasoning: true)
               @out = out
               @request_id = request_id
@@ -255,10 +234,17 @@ module Legion
               @include_reasoning = include_reasoning
               @done_emitted = false
               @server_tool_calls = {}
+              @client_tool_indices = {}
+              @rendered = Digest::SHA256.new
             end
 
-            def on_start(model:, request_id:, input_tokens:)
-              _ = model
+            def rendered_digest(**)
+              @rendered.hexdigest
+            end
+
+            def on_start(model:, request_id:, input_tokens:, **, &submitted_model)
+              @submitted_model = submitted_model
+              @model = model
               _ = request_id
               _ = input_tokens
               # Chat completions stream has no equivalent of "message_start";
@@ -273,6 +259,7 @@ module Legion
             def on_text_delta(block_index:, text:)
               _ = block_index
               emit_chunk(delta_envelope({ content: text }))
+              @rendered.update(text)
             end
 
             def on_text_close(block_index:)
@@ -303,12 +290,11 @@ module Legion
                 return
               end
 
-              # Send the initial tool_call with name. Index is 0-based across
-              # this streaming response; chat.completion.chunk references it
-              # by index in the delta.
+              # Only client calls occupy positions in delta.tool_calls.
+              @client_tool_indices[block_index] = @client_tool_indices.size
               emit_chunk(delta_envelope({
                                           tool_calls: [{
-                                            index:    block_index,
+                                            index:    @client_tool_indices.fetch(block_index),
                                             id:       tool_call[:id],
                                             type:     'function',
                                             function: {
@@ -329,7 +315,7 @@ module Legion
 
               emit_chunk(delta_envelope({
                                           tool_calls: [{
-                                            index:    block_index,
+                                            index:    @client_tool_indices.fetch(block_index),
                                             function: { arguments: partial_arguments_json }
                                           }]
                                         }))
@@ -344,6 +330,10 @@ module Legion
 
             def on_tool_call_abort(**)
               nil
+            end
+
+            def on_tool_progress(block_index:, chunk:, **)
+              on_text_delta(block_index: block_index, text: chunk.delta)
             end
 
             def on_server_tool_result(block_index:, tool_call_id:, result_text:, **)
@@ -381,6 +371,7 @@ module Legion
               emit_chunk(done_chunk)
               @out << "data: [DONE]\n\n"
               @done_emitted = true
+              @completed_response_id = done_chunk[:id] if finish_reason == 'stop'
             end
 
             def on_error(message:, type:, status_code:)
@@ -401,7 +392,7 @@ module Legion
                 id:      "chatcmpl-#{@request_id.to_s.delete('-')}",
                 object:  'chat.completion.chunk',
                 created: Time.now.to_i,
-                model:   @model,
+                model:   @submitted_model ? @submitted_model.call : @model,
                 choices: [{ index: 0, delta: delta, finish_reason: finish_reason }]
               }
             end
@@ -434,25 +425,13 @@ module Legion
           end
 
           def extract_messages_and_system(raw)
-            system_content = nil
-            messages = []
-            raw.each do |msg|
-              m = symbolize(msg)
-              role = m[:role].to_sym
-              case role
-              when :system
-                system_content = extract_system_text(m[:content])
-              when :assistant
-                entry = { role: role, content: canonicalize_content_parts(m[:content]) }
-                entry[:tool_calls] = normalize_assistant_tool_calls(m[:tool_calls]) if m[:tool_calls]
-                messages << entry
-              when :tool
-                messages << { role: role, content: canonicalize_content_parts(m[:content]), tool_call_id: m[:tool_call_id] }.compact
-              else
-                messages << { role: role, content: canonicalize_content_parts(m[:content]) }
-              end
+            split_chat_messages(messages: raw) do |message, role|
+              entry = { role: role, content: canonicalize_content_parts(message[:content]) }
+              entry[:tool_calls] = normalize_assistant_tool_calls(message[:tool_calls]) if role == :assistant && message[:tool_calls]
+              entry[:tool_call_id] = message[:tool_call_id] if role == :tool
+              entry[:name] = message[:name] if role == :tool
+              role == :tool ? entry.compact : entry
             end
-            [messages, system_content]
           end
 
           def normalize_assistant_tool_calls(tool_calls)
@@ -496,21 +475,7 @@ module Legion
           end
 
           def extract_params(body)
-            params = {
-              # Canonical member keys only — client spellings (max_output_tokens,
-              # num_predict, max_completion_tokens, stop) are translated at this
-              # edge (03 O03a).
-              max_tokens:        param_spelling(body, :max_tokens),
-              temperature:       body[:temperature],
-              top_p:             body[:top_p],
-              top_k:             body[:top_k],
-              stop_sequences:    param_spelling(body, :stop_sequences),
-              frequency_penalty: body[:frequency_penalty],
-              presence_penalty:  body[:presence_penalty],
-              response_format:   body[:response_format],
-              seed:              body[:seed]
-            }.compact
-            params.empty? ? nil : params
+            Legion::LLM::API::ClientTranslators::SharedExtractors.generation_params(body: body)
           end
 
           def extract_client_tool_passthrough(body, env)
@@ -558,14 +523,14 @@ module Legion
             tools = pipeline_response.respond_to?(:tools) ? pipeline_response.tools : nil
             return [] unless tools.respond_to?(:any?) && tools.any?
 
-            tools.each_with_index.filter_map do |tc, idx|
+            pending = tools.select { |call| pending_client_tool?(tool_call: call) }
+            pending.each_with_index.filter_map do |tc, idx|
               # G3: the envelope carries Array<Canonical::ToolCall> — member
               # reads only (the former respond_to?/Hash dual shape was the
               # split-world seam).
               name = tc.name
               args = tc.arguments
               next if name.nil?
-              next if server_tool_resolved?(tc)
 
               {
                 id:       tc.id,
@@ -579,26 +544,9 @@ module Legion
             end
           end
 
-          # The canonical ToolCall.source is the closed dispatch-type enum —
-          # a server-executed (G24) tool is registry/special/extension/mcp
-          # with a populated result.
-          def server_tool_resolved?(tool_call)
-            source = tool_call.source
-            return false if source.nil?
-            return false unless %i[special registry extension mcp].include?(source.to_sym)
-
-            !tool_call.result.nil?
-          end
-
           def server_tool_results_text(pipeline_response)
             tools = pipeline_response.respond_to?(:tools) ? pipeline_response.tools : nil
-            return '' unless tools.respond_to?(:any?) && tools.any?
-
-            tools.filter_map do |tool_call|
-              next unless server_tool_resolved?(tool_call)
-
-              server_tool_exchange_text(tool_call: tool_call)
-            end.join
+            completed_server_transcript(tools: tools)
           end
 
           # M7/N8: one finish-reason policy. A provider-declared stop maps

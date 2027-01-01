@@ -141,9 +141,14 @@ module Legion
             end
 
             app.namespace '/v1/audio' do
-              namespace('/transcriptions') { register Namespaces::OpenAI::Audio::Transcriptions }
-              namespace('/translations')   { register Namespaces::OpenAI::Audio::Translations }
-              namespace('/speech')         { register Namespaces::OpenAI::Audio::Speech }
+              register Legion::LLM::API::Namespaces::OpenAI::Audio::Transcriptions
+              register Legion::LLM::API::Namespaces::OpenAI::Audio::Translations
+              register Legion::LLM::API::Namespaces::OpenAI::Audio::Speech
+
+              # Earlier releases also applied the action name as a namespace.
+              namespace('/transcriptions') { register Legion::LLM::API::Namespaces::OpenAI::Audio::Transcriptions }
+              namespace('/translations')   { register Legion::LLM::API::Namespaces::OpenAI::Audio::Translations }
+              namespace('/speech')         { register Legion::LLM::API::Namespaces::OpenAI::Audio::Speech }
             end
 
             require_relative 'openai/vector_stores'

@@ -50,7 +50,8 @@ RSpec.describe 'Dispatch-boundary response normalization' do
   end
 
   it 'lets NativeToolLoop#extract_tool_calls consume the normalized value (the crash site)' do
-    host = Class.new { extend Legion::LLM::Inference::NativeToolLoop }
+    request = Legion::LLM::Inference::Request.from_chat_args(message: 'Use the sample tool.')
+    host = Legion::LLM::Inference::Executor.new(request)
     normalized = Legion::LLM::Call::Dispatch.normalize_response(provider_response)
 
     # extract_tool_calls requires BOTH :tool_calls and :text on the value.

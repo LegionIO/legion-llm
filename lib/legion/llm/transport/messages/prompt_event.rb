@@ -9,7 +9,7 @@ module Legion
       module Messages
         class PromptEvent < Legion::LLM::Transport::Message
           ESSENTIAL_AUDIT_FIELDS = %i[
-            request_id conversation_id task_id agent_id node_id caller identity
+            request_id conversation_id exchange_id task_id agent_id node_id caller identity
             request_type timestamp routing tokens cost provider_metrics context_accounting
             classification tracing tier message_context finish_reason
             provider model model_id provider_instance dispatch_path latency_ms route_attempts

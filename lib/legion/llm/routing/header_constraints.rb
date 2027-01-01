@@ -37,6 +37,9 @@ module Legion
 
         def self.call(headers:, settings_snapshot:)
           raw = HEADER_KEYS.transform_values { |name| fetch_header(headers, name) }
+          # An automatic model alias leaves the other explicit constraints
+          # intact. Resolve aliases from the same snapshot as the attempt cap.
+          raw[:model] = nil if raw[:model] && settings_snapshot.auto_routing_model_aliases.any? { |value| value.casecmp?(raw[:model].strip) }
           from_internal(
             provider: raw[:provider], instance_id: raw[:instance_id], model: raw[:model],
             tier: raw[:tier], maximum_attempts: raw[:maximum_attempts], settings_snapshot: settings_snapshot
@@ -79,8 +82,9 @@ module Legion
           normalized = value.dup.force_encoding(Encoding::UTF_8)
           return normalized if normalized.valid_encoding?
 
+          # An invalid byte string cannot be included in the JSON error.
           raise Legion::LLM::Errors::InvalidHeader.new(
-            header: header, got: value, valid: [],
+            header: header, got: nil, valid: [],
             message: "#{header} value must be valid UTF-8"
           )
         end
